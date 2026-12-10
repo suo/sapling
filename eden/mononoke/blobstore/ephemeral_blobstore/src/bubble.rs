@@ -149,10 +149,16 @@ impl TryFrom<Value> for BubbleId {
             Some(id) => Ok(BubbleId(id)),
             None => Err(FromValueError(v)),
         };
-        match v {
-            Value::UInt(id) => from_u64(id, v),
-            Value::Int(id) => from_u64(id as u64, v),
-            v => Err(FromValueError(v)),
+        // A MySQL client using the text protocol sends integers as text.
+        let id = match &v {
+            Value::UInt(id) => Some(*id),
+            Value::Int(id) => Some(*id as u64),
+            Value::Bytes(bytes) => std::str::from_utf8(bytes).ok().and_then(|s| s.parse().ok()),
+            _ => None,
+        };
+        match id {
+            Some(id) => from_u64(id, v),
+            None => Err(FromValueError(v)),
         }
     }
 }
@@ -245,6 +251,9 @@ impl TryFrom<Value> for ExpiryStatus {
         match v {
             Value::Int(1) => Ok(ExpiryStatus::Expired),
             Value::Int(0) => Ok(ExpiryStatus::Active),
+            // A MySQL client using the text protocol sends integers as text.
+            Value::Bytes(ref b) if b == b"1" => Ok(ExpiryStatus::Expired),
+            Value::Bytes(ref b) if b == b"0" => Ok(ExpiryStatus::Active),
             v => Err(FromValueError(v)),
         }
     }
