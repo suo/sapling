@@ -16,6 +16,7 @@ OSS_EXCLUDED_TESTS = [
 # Tests of commands that only open source builds of the admin tool have
 OSS_ONLY_TESTS = [
     "test-mononoke-git-server-bootstrap-repo.t",
+    "test-mononoke-git-server-import-and-verify-repo.t",
 ]
 
 # Tests that require network access for inter-service communication
