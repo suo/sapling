@@ -365,6 +365,52 @@ class ConfigTest(unittest.TestCase):
             tomllib.loads(path.read_text())
 
 
+class WorkDirectoryTest(unittest.TestCase):
+    def test_directories_inside_a_repository_are_refused(self):
+        from conformance.errors import require_outside_repository
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            require_outside_repository(root / "out", "the output directory")
+            for marker in (".git", ".sl", ".hg"):
+                repo = root / f"repo{marker}"
+                (repo / marker).mkdir(parents=True)
+                for inside in (repo, repo / "a" / "b"):
+                    with self.assertRaisesRegex(HarnessError, "inside the repository"):
+                        require_outside_repository(inside, "the output directory")
+            # A worktree's .git is a file, not a directory.
+            worktree = root / "worktree"
+            worktree.mkdir()
+            (worktree / ".git").write_text("gitdir: elsewhere\n")
+            with self.assertRaises(HarnessError):
+                require_outside_repository(
+                    worktree / "conformance-out", "the output directory"
+                )
+
+    def test_the_harness_refuses_to_run_inside_its_own_checkout(self):
+        from conformance.cli import main
+
+        here = Path(__file__).resolve().parent.parent
+        if not any((p / ".git").exists() for p in here.parents):
+            self.skipTest("not in a checkout")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "t.toml"
+            target.write_text('[git]\nurls = ["https://127.0.0.1:9/{repo}.git"]\n')
+            code = main(
+                [
+                    "--engine",
+                    "true",
+                    "run",
+                    "--target",
+                    str(target),
+                    "--out",
+                    str(here / "conformance-out" / "x"),
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertFalse((here / "conformance-out").exists())
+
+
 class MiscTest(unittest.TestCase):
     def test_header_blocks(self):
         raw = (

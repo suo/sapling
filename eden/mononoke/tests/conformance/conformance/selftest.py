@@ -18,7 +18,7 @@ import shutil
 from pathlib import Path
 
 from .config import Target, User
-from .errors import HarnessError, ScenarioFailure
+from .errors import HarnessError, ScenarioFailure, require_outside_repository
 from .images import image_specs
 from .ledger import Ledger
 from .podman import Engine
@@ -329,6 +329,7 @@ def cmd_selftest(args) -> int:
     specs = image_specs(args.versions)
     envs = envs_from_specs(specs, [])
     out = args.out.resolve()
+    require_outside_repository(out, "the output directory")
     out.mkdir(parents=True, exist_ok=True)
     cases = [c for c in CASES if not args.fault or c.fault in args.fault]
     if args.local_only:

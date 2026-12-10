@@ -34,6 +34,10 @@ over smart HTTP; see below):
 ./run reference down --state /tmp/ref
 ```
 
+Output and state directories must be outside any git or Sapling
+repository (pass `--out`); the harness refuses to start otherwise, so that
+no client can mistake an enclosing checkout for its own.
+
 Useful `run` options: `--only GLOB` / `--exclude GLOB` to select scenarios,
 `--client NAME` to select clients, `--strict` to make skipped scenarios
 fail the run (use this for release gating), `--scale` to add the scale

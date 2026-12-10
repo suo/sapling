@@ -20,7 +20,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from .errors import HarnessError
+from .errors import HarnessError, require_outside_repository
 from .images import HERE, image_specs
 from .podman import Engine
 
@@ -82,6 +82,7 @@ def reference_image(
 
 class Reference:
     def __init__(self, engine: Engine, state: Path, name_prefix: str, base_port: int):
+        require_outside_repository(state, "the state directory")
         self.engine = engine
         self.state = state.resolve()
         self.a = f"{name_prefix}ref-a"

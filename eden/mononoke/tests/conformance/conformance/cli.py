@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import MIN_PYTHON, reference, selftest
 from .config import load_target
-from .errors import HarnessError
+from .errors import HarnessError, require_outside_repository
 from .images import DEFAULT_VERSIONS, build_images, image_specs
 from .ledger import load_ledger
 from .podman import Engine
@@ -152,6 +152,7 @@ def execute(
     instances = select(envs, only, list(exclude))
     if not instances:
         raise HarnessError("no scenario matches the selection")
+    require_outside_repository(outdir, "the output directory")
     outdir.mkdir(parents=True, exist_ok=True)
     clients = (known_clients or {e.alias for e in envs}) | {ALL_CLIENTS}
     problems = ledger.problems(today or datetime.date.today(), set(SCENARIOS), clients)
