@@ -20,7 +20,7 @@ run, and how far it reaches, is under [What is checked](#what-is-checked).
 | `chart/mononoke/` | The Helm chart; `values/local.yaml`, `gke.yaml`, `gke-private.yaml`, `eks.yaml`, `small.yaml`. |
 | `terraform/gcp`, `terraform/aws` | The cluster, database, bucket, identities, DNS and certificate. |
 | `clients/` | What a user configures: `git`, `git-lfs` and `sl`. |
-| `local/` | Running it on one machine: the real servers from a rendered bundle (`smoke.sh`), and the chart's manifests under podman or kind. |
+| `local/` | Running it on one machine: the real servers from a rendered bundle (`smoke.sh`), and the chart's manifests under podman or kind. Also `kube-tunnel.py`, to reach a private deployment from outside its network. |
 | `RECOVERY.md` | Backup, restore, and what to do in an incident. |
 
 ## What is checked
@@ -386,13 +386,14 @@ alone.
 In every mode the nodes have no external address, the database has a
 private address only, and the bucket refuses public access.
 
-None of this has been applied. `terraform/check.sh` shows, with mocked
-providers, that the module asks for nothing with an external address in
-this mode; `chart/check.sh` renders it, and what the chart refuses in it.
-The certificate and client commands below were run against real servers on
-one machine, with the three names on loopback addresses, which is what the
-port-forwards at the end give. `kubectl`, the load balancers and the DNS
-zone were not part of any run.
+This mode has been applied and installed once, with the small profile on a
+zonal cluster, by the steps below. `git`, `git-lfs` and `sl` were used from
+pods of the cluster, by name, and from a machine outside the network by
+the last part's forms that need no root. What that run could not show: a client on a virtual machine of the network, which is the only path
+through the load balancers themselves (their forwarding rules, firewall
+rules and health checks were read, and their backends were healthy);
+`internal_client_cidrs`; clients in another region. `terraform/check.sh`
+and `chart/check.sh` check the mode without a cloud.
 
 The sections above apply, with these differences.
 
@@ -572,31 +573,73 @@ command where the name is (`curl --resolve git.$domain:8444:127.0.0.1`,
 `git -c http.curloptResolve=git.$domain:8444:127.0.0.1` with git 2.37 or
 later): enough for a first `git clone` and `git push`, not for LFS or `sl`.
 
+A forward is for a first look, not for a test run:
+
+- It is bound to the pod it found when it started. Once that pod is gone,
+  after a rollout for one, every connection through it fails, and it
+  exits at the next one. Start it again.
+- It ends, and every connection in flight with it, when one connection
+  ends badly on the pod's side. A server that answers before the client
+  has finished sending does that: a refused push is enough.
+- The connection arrives inside the pod, past the load balancer and the
+  network policy, and all clients have the pod's own loopback address.
+
+`local/kube-tunnel.py` instead carries each connection through a `kubectl
+exec` of its own to a pod of the cluster, which connects to the servers by
+name, as any client inside the network does. The pod needs python3 (the
+tools image has it) and a namespace the network policy admits
+(`values/gke-private.yaml` shows how):
+
+```sh
+kubectl create namespace clients
+kubectl -n clients run tunnel --image=$REPO@$(cat full.digest) --command -- sleep infinity
+# with the sysctl and the hosts entries above:
+local/kube-tunnel.py listen -n clients --pod tunnel \
+    127.0.0.2:443=sl.$domain:443 127.0.0.3:443=git.$domain:443 127.0.0.4:443=lfs.$domain:443 &
+```
+
+Without root, give the names and port 443 to a container's network
+instead, and run the clients in it (podman 5 with `pasta`):
+
+```sh
+local/kube-tunnel.py listen -n clients --pod tunnel \
+    8443=sl.$domain:443 8444=git.$domain:443 8445=lfs.$domain:443 &
+podman run -d --name gateway --user 0 --network pasta:-T,8443-8445 --dns 127.0.0.1 \
+    --add-host sl.$domain:127.0.0.2 --add-host git.$domain:127.0.0.3 --add-host lfs.$domain:127.0.0.4 \
+    -v $PWD/local/kube-tunnel.py:/kube-tunnel.py:ro $REPO@$(cat full.digest) \
+    python3 /kube-tunnel.py relay \
+    127.0.0.2:443=127.0.0.1:8443 127.0.0.3:443=127.0.0.1:8444 127.0.0.4:443=127.0.0.1:8445
+podman run --rm --network container:gateway -v $PWD/ca.crt:/ca.crt:ro IMAGE \
+    git -c http.sslCAInfo=/ca.crt ls-remote https://git.$domain/repos/git/ro/REPO.git
+```
+
+`-T` lets the container reach those ports of the machine's loopback
+interface. Nothing answers at `--dns 127.0.0.1`, so a lookup of any other
+name fails at once; with the machine's resolvers, which the container may
+not reach, each such lookup waits for seconds.
+
 The conformance harness (`eden/mononoke/tests/conformance`) runs its
-clients in containers on the host's network, which see the forwards and
-the hosts entries. Start from `targets/mononoke-token.example.toml`: the
-URLs are the deployment's own, `ca_file` under `[tls]` is `ca.crt`, the
-repositories are created beforehand and listed under `[repos]`, and
-`[hooks]` is left out.
+clients in containers: on the host's network by default, which sees the
+hosts entries, or with `--network container:gateway`. Start from
+`targets/mononoke-token.example.toml`: the URLs are the deployment's own,
+`ca_file` under `[tls]` is `ca.crt`, the repositories are created
+beforehand and listed under `[repos]`, and `[hooks]` is left out. One of
+its scenarios, `resilience.push.connection-lost`, puts a proxy of the
+harness's own between a client and the servers. That proxy runs on the
+host: it needs the names and port 443 there.
 
-What this path does not exercise:
+What the tunnel does not exercise:
 
-- the load balancers: their forwarding rules and health checks, the
-  firewall rules the cluster makes for them, and the addresses and names
-  in the private zone;
-- the network policy of the serving ports, as a forwarded connection
-  arrives inside the pod;
-- the servers' limit on failed logins by client address: every forwarded
-  client has the pod's own loopback address. A test that logs in wrongly
-  on purpose reaches the limit for all of them: set `auth.failedLoginLimit`
+- the load balancers: their forwarding rules and health checks, and the
+  firewall rules the cluster makes for them. A pod of the cluster that
+  connects to a load balancer's address is handed to the servers' pods
+  directly; only a client on a virtual machine of the network, outside
+  the cluster, goes through a load balancer;
+- the servers' limit on failed logins by client address: every tunnelled
+  client has the tunnel pod's address. A test that logs in wrongly on
+  purpose reaches the limit for all of them: set `auth.failedLoginLimit`
   to 0 while it runs;
-- more than one replica: a forward stays on one pod and ends with it, so
-  restarts and the loss of a pod cannot be judged through it;
-- speed: everything crosses the Kubernetes API.
-
-Only a client on a virtual machine of the network, outside the cluster,
-goes through a load balancer. A pod of the cluster that connects to a load
-balancer's address is handed to the servers' pods directly.
+- speed: everything crosses the Kubernetes API, at 1 MB a second or less.
 
 ## Add a repo
 
@@ -673,7 +716,10 @@ A user is a token and a place in the ACL.
    ```
 
    The servers pick the change up within a minute or two, without a
-   restart. Where an `admin` binary and the config are at hand,
+   restart: the kubelet first has to bring the Secret's new content to
+   each pod. A token tried before then counts as a failed login, so do not
+   poll with it in a loop: after twenty failures in a minute a server turns
+   the address away with 429, valid tokens included. Where an `admin` binary and the config are at hand,
    `admin token mint --user alice --group eng --expires-in-days 90` prints
    both the token and the entry.
 2. Grant access. Under `acls.repos.NAME.actions` in the config input, `read`
