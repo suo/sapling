@@ -780,13 +780,11 @@ mod coalescing {
         Ok(())
     }
 
-    /// A request waits for a derivation of its own changesets however long
+    /// A request waits for a derivation of changesets it needs however long
     /// that takes, instead of repeating it. A request for other changesets
     /// stops waiting after a minute.
     #[mononoke::fbinit_test]
-    async fn requests_wait_for_a_slow_derivation_of_their_changesets(
-        fb: FacebookInit,
-    ) -> Result<()> {
+    async fn requests_wait_for_a_slow_derivation_of_what_they_need(fb: FacebookInit) -> Result<()> {
         let ctx = CoreContext::test_mock(fb);
         let (repo, blob) = yielding_repo(fb).await?;
         let a = stack(&ctx, &repo, vec![], 90, "a").await?;
@@ -805,17 +803,18 @@ mod coalescing {
             }
         };
 
-        // One changeset every four seconds: six minutes for the stack, more
+        // One changeset every four seconds: over five minutes for 81, more
         // than a stalled derivation is given.
-        let mut slow = Box::pin(timed(a[89]));
+        let mut slow = Box::pin(timed(a[80]));
         assert!(futures::poll!(&mut slow).is_pending());
-        let (slow, covered, other) = futures::try_join!(slow, timed(a[88]), timed(b[2]))?;
-        assert_eq!(slow.0, 90);
-        assert!(slow.1 >= Duration::from_secs(360), "took {:?}", slow.1);
-        // Derived by the slow request. Giving up would have meant deriving
-        // the rest of the stack again.
-        assert_eq!(covered.0, 0);
-        assert!(covered.1 >= slow.1);
+        let (slow, below, above, other) =
+            futures::try_join!(slow, timed(a[79]), timed(a[89]), timed(b[2]))?;
+        assert_eq!(slow.0, 81);
+        assert!(slow.1 >= Duration::from_secs(324), "took {:?}", slow.1);
+        // Both waited, and derived only what the slow request had not: giving
+        // up would have meant deriving most of the stack again.
+        assert!(below.1 >= slow.1 && above.1 >= slow.1);
+        assert_eq!(below.0 + above.0, 9);
         assert_eq!(other.0, 3);
         assert!(
             other.1 >= Duration::from_secs(60) && other.1 < Duration::from_secs(80),

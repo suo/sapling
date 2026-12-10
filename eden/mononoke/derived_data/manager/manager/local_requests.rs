@@ -20,14 +20,14 @@
 //!
 //! Waiting is an optimisation, never needed for correctness, and bounded:
 //!
-//! * A request waits `REQUEST_PATIENCE` for a batch that is not deriving
-//!   its changesets. It then moves to a second lane, where the requests
-//!   that gave up are again derived together, and after another such wait
-//!   derives alone.
-//! * A request waits for a batch that is deriving its changesets, or
-//!   descendants of them, for as long as that batch derives. Deriving
-//!   alone would repeat the same work. It gives up when the batch has
-//!   derived nothing for `STALL_PATIENCE`.
+//! * A request waits `REQUEST_PATIENCE` for a batch whose changesets have
+//!   nothing to do with its own. It then moves to a second lane, where the
+//!   requests that gave up are again derived together, and after another
+//!   such wait derives alone.
+//! * A request waits for a batch that derives its changesets, or ancestors
+//!   or descendants of them, for as long as that batch derives: deriving
+//!   alone would repeat that work. It gives up when the batch has derived
+//!   nothing for `STALL_PATIENCE`.
 //! * A request whose batch failed derives alone: the failure may belong to
 //!   another request.
 
@@ -59,16 +59,16 @@ use crate::context::DerivationContext;
 use crate::derivable::BonsaiDerivable;
 use crate::error::DerivationError;
 
-/// How long a request waits for a batch that is not deriving for it.
+/// How long a request waits for a batch that derives nothing it needs.
 const REQUEST_PATIENCE: Duration = Duration::from_secs(60);
 /// A batch that has derived nothing for this long is given up on.
 const STALL_PATIENCE: Duration = Duration::from_secs(300);
 const LANES: usize = 2;
 /// A batch stops taking requests over once it has this many heads.
 const MAX_BATCH_HEADS: usize = 1000;
-/// A request with more heads than this is not checked against the heads
-/// of a batch it is not part of.
-const MAX_COVERED_HEADS: usize = 16;
+/// How many heads of a request, and of a batch, are compared to find out
+/// whether the batch derives what the request needs.
+const MAX_COMPARED_HEADS: usize = 16;
 /// Heads looked up per query, and queries in flight.
 const LOOKUP_CHUNK: usize = 1000;
 const LOOKUP_CONCURRENCY: usize = 10;
@@ -319,17 +319,17 @@ impl DerivedDataManager {
             };
 
             // A batch that has run for a while is not worth joining unless
-            // it derives for this request.
-            let mut covered = None;
+            // it derives something this request needs.
+            let mut needed = None;
             if !started_here && batch.started.elapsed() >= REQUEST_PATIENCE {
                 if batch.progress.idle_for() >= STALL_PATIENCE {
                     lane_state.lock().expect("poisoned lock").forget(batch.id);
                     continue;
                 }
-                if !self.covers(ctx, &batch, id, heads).await {
+                if !self.derives_towards(ctx, &batch, id, heads).await {
                     return Waited::GaveUp;
                 }
-                covered = Some(true);
+                needed = Some(true);
             }
 
             while tokio::time::timeout(REQUEST_PATIENCE, batch.done.clone())
@@ -341,10 +341,10 @@ impl DerivedDataManager {
                     lane_state.lock().expect("poisoned lock").forget(batch.id);
                     return Waited::GaveUp;
                 }
-                if covered.is_none() {
-                    covered = Some(self.covers(ctx, &batch, id, heads).await);
+                if needed.is_none() {
+                    needed = Some(self.derives_towards(ctx, &batch, id, heads).await);
                 }
-                if covered == Some(false) {
+                if needed == Some(false) {
                     return Waited::GaveUp;
                 }
             }
@@ -356,9 +356,11 @@ impl DerivedDataManager {
         }
     }
 
-    /// Whether a batch derives the heads of a request: it took the request
-    /// over, or every head is one of its heads or an ancestor of one.
-    async fn covers(
+    /// Whether a batch derives something a request needs: it took the
+    /// request over, or each head of the request is a head of the batch, an
+    /// ancestor of one (the batch derives it) or a descendant of one (the
+    /// batch derives its ancestors).
+    async fn derives_towards(
         &self,
         ctx: &CoreContext,
         batch: &Batch,
@@ -368,18 +370,28 @@ impl DerivedDataManager {
         if batch.derives_for(request) {
             return true;
         }
-        if heads.len() > MAX_COVERED_HEADS {
+        if heads.len() > MAX_COMPARED_HEADS {
             return false;
         }
+        let graph = self.commit_graph();
         for head in heads {
             if batch.heads.binary_search(head).is_ok() {
                 continue;
             }
-            let below = self
-                .commit_graph()
+            let below = graph
                 .is_ancestor_of_any(ctx, *head, batch.heads.to_vec())
                 .await;
-            if !matches!(below, Ok(true)) {
+            if matches!(below, Ok(true)) {
+                continue;
+            }
+            let mut above = false;
+            for batch_head in batch.heads.iter().take(MAX_COMPARED_HEADS) {
+                if matches!(graph.is_ancestor(ctx, *batch_head, *head).await, Ok(true)) {
+                    above = true;
+                    break;
+                }
+            }
+            if !above {
                 return false;
             }
         }
