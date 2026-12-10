@@ -8,13 +8,14 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context;
+use anyhow::Error;
 use anyhow::Result;
 use anyhow::bail;
 use async_trait::async_trait;
@@ -32,6 +33,10 @@ use blobstore::PutBehaviour;
 use bytes::Bytes;
 use context::CoreContext;
 use context::PerfCounterType;
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use futures::future::Shared;
+use mononoke_macros::mononoke;
 use tokio::sync::OnceCell;
 
 use crate::client::ObjectClient;
@@ -48,9 +53,41 @@ use crate::request::Requester;
 
 const MIB: u64 = 1024 * 1024;
 
-/// How long an answer from the store vouches for the bucket or directory
-/// being there. An "absent" is only passed on while this holds.
+/// How long after a request was sent its answer vouches for the bucket or
+/// directory being there. An "absent" is only passed on while one does.
 const CONFIRMATION_TTL: Duration = Duration::from_secs(30);
+
+/// A check that the bucket or directory is there. The requests that need to
+/// know while it is under way all wait for this one, and share its failure.
+type Check = Shared<BoxFuture<'static, Result<(), String>>>;
+
+/// What is known about the bucket or directory being there.
+#[derive(Default)]
+struct Presence {
+    /// When the request was sent whose answer last showed that it exists.
+    seen: Option<Instant>,
+    /// The check under way, if there is one.
+    check: Option<Check>,
+}
+
+impl Presence {
+    /// The answer to a request sent at `asked` showed that it exists.
+    fn saw(&mut self, asked: Instant) {
+        self.seen = self.seen.max(Some(asked));
+    }
+}
+
+/// Forgets the check when its task ends, however it ends, so that the next
+/// request that needs one starts another.
+struct CheckOver(Arc<Mutex<Presence>>);
+
+impl Drop for CheckOver {
+    fn drop(&mut self) {
+        if let Ok(mut presence) = self.0.lock() {
+            presence.check = None;
+        }
+    }
+}
 
 /// Records waits and retries in the request's perf counters.
 #[derive(Clone)]
@@ -91,10 +128,7 @@ pub struct ObjectStoreBlob {
     requester: Requester,
     put_behaviour: PutBehaviour,
     list_page_size: usize,
-    created: Instant,
-    /// Milliseconds after `created`, plus one, at which the store last
-    /// showed that the bucket or directory exists. Zero if it never has.
-    confirmed: AtomicU64,
+    presence: Arc<Mutex<Presence>>,
     /// Set once the store has been seen to honour create-if-absent.
     create_if_absent_checked: OnceCell<()>,
 }
@@ -145,7 +179,7 @@ impl ObjectStoreBlob {
         writable: bool,
     ) -> Result<CountedBlobstore<Self>> {
         let store = Self::prepare(url, options, put_behaviour)?;
-        store.confirm_store(&Unobserved).await?;
+        store.confirm_store().await?;
         if writable {
             store.check_create_if_absent(&Unobserved).await?;
         }
@@ -168,8 +202,7 @@ impl ObjectStoreBlob {
             requester: Requester::new(client, &options),
             put_behaviour,
             list_page_size: options.list_page_size(),
-            created: Instant::now(),
-            confirmed: AtomicU64::new(0),
+            presence: Arc::default(),
             create_if_absent_checked: OnceCell::new(),
         })
     }
@@ -202,34 +235,76 @@ impl ObjectStoreBlob {
         }
     }
 
-    /// The store has just shown that the bucket or directory exists.
-    fn note_confirmed(&self) {
-        let now = u64::try_from(self.created.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
-        self.confirmed.store(now + 1, Ordering::Relaxed);
+    /// The answer to a request sent at `asked` showed that the bucket or
+    /// directory exists.
+    fn seen(&self, asked: Instant) {
+        self.presence.lock().expect("lock poisoned").saw(asked);
     }
 
     /// Make sure the bucket or directory is there before an "absent" is
     /// believed: stores answer "no such object" for objects of a bucket that
-    /// does not exist too.
-    async fn confirm_store(&self, observer: &impl Observer) -> Result<()> {
-        let confirmed = self.confirmed.load(Ordering::Relaxed);
-        let now = self.created.elapsed().as_millis();
-        if confirmed > 0 && now < u128::from(confirmed - 1) + CONFIRMATION_TTL.as_millis() {
-            return Ok(());
+    /// does not exist too. Blobs found absent together share one check.
+    async fn confirm_store(&self) -> Result<()> {
+        let check = {
+            let mut presence = self.presence.lock().expect("lock poisoned");
+            if presence
+                .seen
+                .is_some_and(|seen| seen.elapsed() < CONFIRMATION_TTL)
+            {
+                return Ok(());
+            }
+            presence
+                .check
+                .get_or_insert_with(|| self.start_check())
+                .clone()
+        };
+        check.await.map_err(Error::msg).with_context(|| {
+            format!(
+                "object store {} cannot be listed: check that the bucket or directory exists and that this process may list it",
+                self.location
+            )
+        })
+    }
+
+    /// A check gets no longer than its answer vouches for, so that it also
+    /// vouches for a request that began to wait just before the answer.
+    fn check_policy(&self) -> Policy {
+        Policy {
+            timeout: Some(self.requester.request_timeout().min(CONFIRMATION_TTL)),
+            retry_timeouts: true,
         }
+    }
+
+    /// Ask the store for something that only succeeds if the bucket or
+    /// directory exists. The check runs in a task of its own: the request
+    /// that started it can stop being polled, or go away, without holding
+    /// up the others that wait for the answer.
+    fn start_check(&self) -> Check {
+        let presence = self.presence.clone();
+        let requester = self.requester.clone();
         let label = self.location.to_string();
-        self.requester
-            .run(observer, "check", &label, self.read_policy(), |client| {
-                async move { client.check_reachable().await }
-            })
-            .await
-            .with_context(|| {
-                format!(
-                    "object store {label} cannot be listed: check that the bucket or directory exists and that this process may list it"
-                )
-            })?;
-        self.note_confirmed();
-        Ok(())
+        let policy = self.check_policy();
+        let task = mononoke::spawn_task(async move {
+            let _over = CheckOver(presence.clone());
+            let sent = requester
+                .run(&Unobserved, "check", &label, policy, |client| async move {
+                    let sent = Instant::now();
+                    client.check_reachable().await?;
+                    Ok(sent)
+                })
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            presence.lock().expect("lock poisoned").saw(sent);
+            Ok(())
+        });
+        async move {
+            match task.await {
+                Ok(answer) => answer,
+                Err(error) => Err(format!("the check did not finish: {error}")),
+            }
+        }
+        .boxed()
+        .shared()
     }
 
     /// Before the first write, see the store refuse to create an object
@@ -301,6 +376,7 @@ impl ObjectStoreBlob {
             timeout: None,
             retry_timeouts: true,
         };
+        let asked = Instant::now();
         let object = self
             .requester
             .run(observer, "get", key, policy, move |client| {
@@ -309,7 +385,7 @@ impl ObjectStoreBlob {
             })
             .await?;
         if object.is_some() {
-            self.note_confirmed();
+            self.seen(asked);
         }
         Ok(object.map(|object| (object.bytes, object.mtime)))
     }
@@ -326,6 +402,7 @@ impl ObjectStoreBlob {
         let bytes = bytes.clone();
         let policy = self.write_policy(bytes.len(), create_only);
         let attempts = Arc::new(AtomicU32::new(0));
+        let asked = Instant::now();
         let outcome = self
             .requester
             .run(observer, "put", key, policy, move |client| {
@@ -335,7 +412,7 @@ impl ObjectStoreBlob {
                 async move { client.put(&name, bytes, create_only, retried).await }
             })
             .await?;
-        self.note_confirmed();
+        self.seen(asked);
         Ok(outcome)
     }
 
@@ -367,6 +444,7 @@ impl ObjectStoreBlob {
     async fn object_exists(&self, ctx: &CoreContext, key: &str) -> Result<bool> {
         let name = name_of(key)?;
         let observer = PerfObserver(ctx.clone());
+        let asked = Instant::now();
         let exists = self
             .requester
             .run(
@@ -381,9 +459,9 @@ impl ObjectStoreBlob {
             )
             .await?;
         if exists {
-            self.note_confirmed();
+            self.seen(asked);
         } else {
-            self.confirm_store(&observer).await?;
+            self.confirm_store().await?;
         }
         Ok(exists)
     }
@@ -399,7 +477,7 @@ impl Blobstore for ObjectStoreBlob {
         let name = name_of(key)?;
         let observer = PerfObserver(ctx.clone());
         let Some((bytes, mtime)) = self.get_object(&observer, key, &name).await? else {
-            self.confirm_store(&observer).await?;
+            self.confirm_store().await?;
             return Ok(None);
         };
         Ok(Some(BlobstoreGetData::new(
@@ -510,6 +588,7 @@ impl BlobstoreKeySource for ObjectStoreBlob {
         };
         let after = enumeration.after.clone();
         let limit = self.list_page_size;
+        let asked = Instant::now();
         let page = self
             .requester
             .run(
@@ -524,7 +603,7 @@ impl BlobstoreKeySource for ObjectStoreBlob {
                 },
             )
             .await?;
-        self.note_confirmed();
+        self.seen(asked);
 
         // Names that are not encoded keys were not written as blobs: the
         // scratch objects of the start-up check, or someone else's objects.
@@ -547,10 +626,10 @@ impl BlobstoreKeySource for ObjectStoreBlob {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
 
     use fbinit::FacebookInit;
-    use mononoke_macros::mononoke;
 
     use super::*;
     use crate::stub::Request;
@@ -595,6 +674,31 @@ mod tests {
     async fn present(store: &impl Blobstore, ctx: &CoreContext, key: &str) -> Result<bool> {
         let present = store.is_present(ctx, key).await?;
         Ok(matches!(present, BlobstoreIsPresent::Present))
+    }
+
+    /// As if no request had been sent to the store for longer than an
+    /// answer vouches for the bucket.
+    fn idle(store: &ObjectStoreBlob) {
+        let mut presence = store.presence.lock().unwrap();
+        let long_ago = CONFIRMATION_TTL + Duration::from_secs(1);
+        presence.seen = presence
+            .seen
+            .map(|seen| seen.checked_sub(long_ago).unwrap());
+    }
+
+    /// Several threads, so that lookups really run at the same time.
+    fn several_threads() -> Result<tokio::runtime::Runtime> {
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        Ok(runtime.worker_threads(8).enable_all().build()?)
+    }
+
+    /// Wait for something that other tasks bring about.
+    async fn eventually(what: &str, happened: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !happened() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[mononoke::fbinit_test]
@@ -709,6 +813,203 @@ mod tests {
         assert!(store.get(&ctx, "there").await?.is_some());
         assert!(store.get(&ctx, "missing").await?.is_none());
         assert_eq!(listings(&stub), 0);
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    fn blobs_found_absent_together_after_an_idle_time_share_one_check(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        const LOOKUPS: usize = 100;
+        several_threads()?.block_on(async move {
+            let ctx = CoreContext::test_mock(fb);
+            let bucket = StubBucket::new("bucket");
+            bucket.insert("prefix/there", b"v");
+            let stub = bucket.serve();
+            let store = ObjectStoreBlob::prepare(URL, options(&stub), PutBehaviour::IfAbsent)?;
+            let store = Arc::new(store);
+
+            // The store has been in use, and then not for a while.
+            assert!(store.get(&ctx, "there").await?.is_some());
+            assert!(store.get(&ctx, "missing").await?.is_none());
+            assert_eq!(listings(&stub), 0);
+            idle(&store);
+
+            let start = Arc::new(tokio::sync::Barrier::new(LOOKUPS));
+            let lookups = (0..LOOKUPS).map(|i| {
+                let (ctx, store, start) = (ctx.clone(), store.clone(), start.clone());
+                mononoke::spawn_task(async move {
+                    let key = format!("missing{i}");
+                    start.wait().await;
+                    // Both ways of finding a blob absent.
+                    if i % 2 == 0 {
+                        anyhow::Ok(store.get(&ctx, &key).await?.is_none())
+                    } else {
+                        anyhow::Ok(!present(&*store, &ctx, &key).await?)
+                    }
+                })
+            });
+            for lookup in futures::future::join_all(lookups).await {
+                assert!(lookup??);
+            }
+            assert_eq!(listings(&stub), 1);
+
+            // The answer holds for the lookups that follow as well.
+            assert!(store.get(&ctx, "missing").await?.is_none());
+            assert_eq!(listings(&stub), 1);
+            Ok(())
+        })
+    }
+
+    #[mononoke::fbinit_test]
+    fn a_failed_check_fails_every_lookup_that_waited_for_it(fb: FacebookInit) -> Result<()> {
+        const LOOKUPS: usize = 50;
+        several_threads()?.block_on(async move {
+            let ctx = CoreContext::test_mock(fb);
+            // A bucket that is missing at first, and a service that holds
+            // listings back until told to answer them.
+            let there = StubBucket::new("bucket");
+            let mut missing = there.clone();
+            missing.exists = false;
+            let exists = Arc::new(AtomicBool::new(false));
+            let answer = Arc::new(AtomicBool::new(false));
+            let stub = {
+                let (exists, answer) = (exists.clone(), answer.clone());
+                Stub::start(move |request| {
+                    while is_listing(request) && !answer.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let exists = exists.load(Ordering::SeqCst);
+                    let bucket = if exists { &there } else { &missing };
+                    bucket.respond(request)
+                })
+            };
+            let store = ObjectStoreBlob::prepare(URL, options(&stub), PutBehaviour::IfAbsent)?;
+            let store = Arc::new(store);
+
+            let lookups: Vec<_> = (0..LOOKUPS)
+                .map(|i| {
+                    let (ctx, store) = (ctx.clone(), store.clone());
+                    mononoke::spawn_task(async move {
+                        present(&*store, &ctx, &format!("missing{i}")).await
+                    })
+                })
+                .collect();
+            // The check is answered once every lookup is waiting for it.
+            let waiting = || {
+                let presence = store.presence.lock().unwrap();
+                presence.check.as_ref().and_then(Shared::strong_count)
+            };
+            let all = Some(LOOKUPS + 1);
+            eventually("the lookups to wait for the check", || waiting() == all).await;
+            answer.store(true, Ordering::SeqCst);
+            for lookup in futures::future::join_all(lookups).await {
+                assert!(message(lookup?).contains("cannot be listed"));
+            }
+            assert_eq!(listings(&stub), 1);
+
+            // The failure is not held against the next lookup, which asks
+            // again ...
+            let again = present(&*store, &ctx, "missing").await;
+            assert!(message(again).contains("cannot be listed"));
+            assert_eq!(listings(&stub), 2);
+            // ... and has its answer once the bucket is there.
+            exists.store(true, Ordering::SeqCst);
+            assert!(!present(&*store, &ctx, "missing").await?);
+            assert_eq!(listings(&stub), 3);
+            Ok(())
+        })
+    }
+
+    #[mononoke::fbinit_test]
+    async fn a_check_does_not_depend_on_the_lookup_that_started_it(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let bucket = StubBucket::new("bucket");
+        let stub = {
+            let bucket = bucket.clone();
+            Stub::start(move |request| {
+                let reply = bucket.respond(request);
+                if is_listing(request) {
+                    reply.delayed(Duration::from_millis(500))
+                } else {
+                    reply
+                }
+            })
+        };
+        let store = ObjectStoreBlob::prepare(URL, options(&stub), PutBehaviour::IfAbsent)?;
+        let patience = Duration::from_secs(20);
+
+        // A lookup is polled until its check has reached the store, and then
+        // left alone. Another one still gets the answer.
+        let mut stalled = Box::pin(store.get(&ctx, "missing"));
+        while listings(&stub) == 0 {
+            assert!(futures::poll!(stalled.as_mut()).is_pending());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let other = tokio::time::timeout(patience, store.get(&ctx, "other")).await;
+        assert!(
+            other
+                .expect("held up by a lookup that is not polled")?
+                .is_none()
+        );
+        assert!(stalled.await?.is_none());
+        assert_eq!(listings(&stub), 1);
+
+        // The same when the lookup that started the check goes away.
+        idle(&store);
+        let mut gone = Box::pin(store.get(&ctx, "missing"));
+        while listings(&stub) == 1 {
+            assert!(futures::poll!(gone.as_mut()).is_pending());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(gone);
+        let other = tokio::time::timeout(patience, store.get(&ctx, "other")).await;
+        assert!(
+            other
+                .expect("held up by a lookup that went away")?
+                .is_none()
+        );
+        assert_eq!(listings(&stub), 2);
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn an_answer_vouches_from_when_its_request_was_sent(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let slow = Duration::from_millis(300);
+        let bucket = StubBucket::new("bucket");
+        bucket.insert("prefix/there", b"v");
+        let stub = {
+            let bucket = bucket.clone();
+            Stub::start(move |request| bucket.respond(request).delayed(slow))
+        };
+        let seen = |store: &ObjectStoreBlob| store.presence.lock().unwrap().seen;
+
+        // A blob that was found, however long the answer took ...
+        let store = ObjectStoreBlob::prepare(URL, options(&stub), PutBehaviour::IfAbsent)?;
+        assert!(store.get(&ctx, "there").await?.is_some());
+        assert!(seen(&store).unwrap().elapsed() >= slow);
+
+        // ... and the check itself.
+        let store = ObjectStoreBlob::prepare(URL, options(&stub), PutBehaviour::IfAbsent)?;
+        assert!(store.get(&ctx, "missing").await?.is_none());
+        assert!(seen(&store).unwrap().elapsed() >= slow);
+        assert_eq!(listings(&stub), 1);
+        Ok(())
+    }
+
+    #[mononoke::test]
+    fn a_check_gets_no_longer_than_its_answer_vouches_for() -> Result<()> {
+        let timeout = |request_timeout: u64| {
+            let options = ObjectStoreOptions {
+                request_timeout: Some(Duration::from_secs(request_timeout)),
+                ..Default::default()
+            };
+            let store = ObjectStoreBlob::prepare("memory://", options, PutBehaviour::IfAbsent)?;
+            anyhow::Ok(store.check_policy().timeout)
+        };
+        assert_eq!(timeout(5)?, Some(Duration::from_secs(5)));
+        assert_eq!(timeout(120)?, Some(CONFIRMATION_TTL));
         Ok(())
     }
 

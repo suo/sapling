@@ -53,8 +53,10 @@
 //! is safe to delete.
 //!
 //! A store answers "no such object" for a bucket that does not exist, too.
-//! So "absent" is only reported while the store has shown within the last 30
-//! seconds that the bucket is there; otherwise it is asked first.
+//! So "absent" is only reported if the answer to a request sent in the last
+//! 30 seconds showed that the bucket is there. Otherwise the store is asked
+//! first, once for all the blobs found absent at that time; if that fails,
+//! so do they all.
 //!
 //! # Credentials
 //!

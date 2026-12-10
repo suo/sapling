@@ -1140,6 +1140,33 @@ async fn missing_bucket(test: ObjectStoreTest, ctx: &CoreContext) -> Result<(), 
     assert!(put.await.is_err(), "{url}");
     let listed = store.enumerate(ctx, &BlobstoreKeyParam::from(..)).await;
     assert!(listed.is_err(), "{url}");
+
+    // Nor do lookups made together, which share one check and its failure.
+    let keys: Vec<String> = (0..16).map(|i| format!("{key}{i}")).collect();
+    let lookups = future::join_all(keys.iter().map(|key| store.is_present(ctx, key))).await;
+    for lookup in lookups {
+        assert!(
+            message(lookup.unwrap_err()).contains("cannot be listed"),
+            "{url}"
+        );
+    }
+    Ok(())
+}
+
+/// Blobs looked up at the same time in a store that has not heard from its
+/// bucket yet, so that it has to ask about it, are all found absent.
+async fn absent_together(test: ObjectStoreTest, ctx: &CoreContext) -> Result<(), Error> {
+    let keys: Vec<String> = (0..64).map(|i| format!("absent_together_{i}")).collect();
+
+    let store = ObjectStoreBlob::new(&test.url, test.options.clone(), PutBehaviour::IfAbsent)?;
+    let found = future::try_join_all(keys.iter().map(|key| store.get(ctx, key))).await?;
+    assert!(found.iter().all(Option::is_none), "{}", test.url);
+
+    let store = ObjectStoreBlob::new(&test.url, test.options.clone(), PutBehaviour::IfAbsent)?;
+    let lookups = future::try_join_all(keys.iter().map(|key| store.is_present(ctx, key))).await?;
+    for present in lookups {
+        assert!(!present.fail_if_unsure()?, "{}", test.url);
+    }
     Ok(())
 }
 
@@ -1148,6 +1175,13 @@ async fn objectstoreblob_open_checks_local_stores(fb: FacebookInit) -> Result<()
     let ctx = CoreContext::test_mock(fb);
     open_checks(ObjectStoreTest::memory(), &ctx).await?;
     open_checks(ObjectStoreTest::file(), &ctx).await
+}
+
+#[mononoke::fbinit_test]
+async fn objectstoreblob_absent_together_local_stores(fb: FacebookInit) -> Result<(), Error> {
+    let ctx = CoreContext::test_mock(fb);
+    absent_together(ObjectStoreTest::memory(), &ctx).await?;
+    absent_together(ObjectStoreTest::file(), &ctx).await
 }
 
 /// Tests that only make sense against a real service, one set per scheme.
@@ -1175,6 +1209,18 @@ macro_rules! objectstoreblob_service_tests {
                 }
                 let ctx = CoreContext::test_mock(fb);
                 missing_bucket(ObjectStoreTest::from_env($scheme).unwrap(), &ctx).await
+            }
+
+            #[mononoke::fbinit_test]
+            async fn test_absent_together(fb: FacebookInit) -> Result<(), Error> {
+                if let Some(reason) = ObjectStoreTest::missing($scheme) {
+                    return skipped(
+                        concat!(stringify!($mod_name), "::test_absent_together"),
+                        reason,
+                    );
+                }
+                let ctx = CoreContext::test_mock(fb);
+                absent_together(ObjectStoreTest::from_env($scheme).unwrap(), &ctx).await
             }
         }
     };
