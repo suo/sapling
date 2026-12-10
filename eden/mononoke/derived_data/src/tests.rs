@@ -582,6 +582,10 @@ mod coalescing {
         bad_get: Mutex<Option<String>>,
         /// Gets of keys containing this text never return.
         stuck_get: Mutex<Option<String>>,
+        /// Only the first such get is stuck.
+        stuck_once: AtomicBool,
+        /// Every put takes this long.
+        put_delay: Mutex<Option<Duration>>,
         panics: AtomicBool,
         yields: bool,
     }
@@ -606,8 +610,15 @@ mod coalescing {
             if bad_get.is_some_and(|bad| key.contains(&bad)) {
                 return Err(anyhow!("injected read failure for {key}"));
             }
-            let stuck_get = self.stuck_get.lock().unwrap().clone();
-            if stuck_get.is_some_and(|stuck| key.contains(&stuck)) {
+            let stuck = {
+                let mut stuck_get = self.stuck_get.lock().unwrap();
+                let stuck = stuck_get.as_ref().is_some_and(|stuck| key.contains(stuck));
+                if stuck && self.stuck_once.load(Ordering::SeqCst) {
+                    *stuck_get = None;
+                }
+                stuck
+            };
+            if stuck {
                 futures::future::pending::<()>().await;
             }
             let found = self.data.lock().unwrap().get(key).cloned();
@@ -636,6 +647,10 @@ mod coalescing {
         ) -> Result<OverwriteStatus> {
             if self.yields {
                 tokio::task::yield_now().await;
+            }
+            let put_delay = *self.put_delay.lock().unwrap();
+            if let Some(put_delay) = put_delay {
+                tokio::time::sleep(put_delay).await;
             }
             let bad_key = self.bad_key.lock().unwrap().clone();
             if bad_key.is_some_and(|bad| key.contains(&bad)) {
@@ -721,8 +736,8 @@ mod coalescing {
         Ok(())
     }
 
-    /// A derivation stuck in storage holds the requests behind it for a
-    /// bounded time, and requests that come after that for none.
+    /// A derivation stuck in storage holds requests for other changesets a
+    /// minute, and requests that come after that not at all.
     #[mononoke::fbinit_test]
     async fn stuck_derivation_releases_the_requests_behind_it(fb: FacebookInit) -> Result<()> {
         let ctx = CoreContext::test_mock(fb);
@@ -745,7 +760,7 @@ mod coalescing {
         assert_eq!(behind, 3);
         let waited = start.elapsed();
         assert!(
-            waited >= Duration::from_secs(60) && waited < Duration::from_secs(120),
+            waited >= Duration::from_secs(60) && waited < Duration::from_secs(61),
             "waited {waited:?}"
         );
 
@@ -753,15 +768,120 @@ mod coalescing {
             .derive_heads::<ChangesetInfo>(ctx.clone(), vec![c[2]], None, None)
             .await?;
         assert_eq!(later, 3);
-        assert_eq!(start.elapsed(), waited);
+        assert!(start.elapsed() < Duration::from_secs(61));
 
-        // The stuck request itself gives up waiting for its batch, then
-        // meets the same storage call alone.
+        // The stuck request gives up on its batch, then meets the same
+        // storage call again.
         assert!(
-            tokio::time::timeout(Duration::from_secs(600), &mut stuck)
+            tokio::time::timeout(Duration::from_secs(3600), &mut stuck)
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// A request waits for a derivation of its own changesets however long
+    /// that takes, instead of repeating it. A request for other changesets
+    /// stops waiting after a minute.
+    #[mononoke::fbinit_test]
+    async fn requests_wait_for_a_slow_derivation_of_their_changesets(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let (repo, blob) = yielding_repo(fb).await?;
+        let a = stack(&ctx, &repo, vec![], 90, "a").await?;
+        let b = stack(&ctx, &repo, vec![], 3, "b").await?;
+        *blob.put_delay.lock().unwrap() = Some(Duration::from_secs(4));
+        let manager = repo.repo_derived_data().manager();
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let timed = |head: ChangesetId| {
+            let ctx = ctx.clone();
+            async move {
+                let count = manager
+                    .derive_heads::<ChangesetInfo>(ctx, vec![head], Some(1), None)
+                    .await?;
+                anyhow::Ok((count, start.elapsed()))
+            }
+        };
+
+        // One changeset every four seconds: six minutes for the stack, more
+        // than a stalled derivation is given.
+        let mut slow = Box::pin(timed(a[89]));
+        assert!(futures::poll!(&mut slow).is_pending());
+        let (slow, covered, other) = futures::try_join!(slow, timed(a[88]), timed(b[2]))?;
+        assert_eq!(slow.0, 90);
+        assert!(slow.1 >= Duration::from_secs(360), "took {:?}", slow.1);
+        // Derived by the slow request. Giving up would have meant deriving
+        // the rest of the stack again.
+        assert_eq!(covered.0, 0);
+        assert!(covered.1 >= slow.1);
+        assert_eq!(other.0, 3);
+        assert!(
+            other.1 >= Duration::from_secs(60) && other.1 < Duration::from_secs(80),
+            "took {:?}",
+            other.1
+        );
+        Ok(())
+    }
+
+    /// When a derivation has derived nothing for five minutes, the requests
+    /// that waited for it to derive their changesets derive them.
+    #[mononoke::fbinit_test]
+    async fn stalled_derivation_releases_the_requests_it_derives_for(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let (repo, blob) = yielding_repo(fb).await?;
+        let a = stack(&ctx, &repo, vec![], 3, "a").await?;
+        // A call that hangs; the same call made again answers.
+        *blob.stuck_get.lock().unwrap() = Some(format!("changeset.blake2.{}", a[1]));
+        blob.stuck_once.store(true, Ordering::SeqCst);
+        let manager = repo.repo_derived_data().manager();
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+
+        let mut stuck =
+            Box::pin(manager.derive_heads::<ChangesetInfo>(ctx.clone(), vec![a[2]], None, None));
+        assert!(futures::poll!(&mut stuck).is_pending());
+        let same = tokio::time::timeout(
+            Duration::from_secs(3600),
+            manager.derive_heads::<ChangesetInfo>(ctx.clone(), vec![a[1]], None, None),
+        )
+        .await??;
+        assert_eq!(same, 2);
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_secs(300) && waited < Duration::from_secs(301),
+            "waited {waited:?}"
+        );
+        // The request that was stuck gives up as well and finds the rest to do.
+        assert_eq!(stuck.await?, 1);
+        assert!(start.elapsed() < Duration::from_secs(301));
+        Ok(())
+    }
+
+    /// A derivation whose requests are all gone holds nobody up.
+    #[mononoke::fbinit_test]
+    async fn abandoned_derivation_does_not_hold_later_requests(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let (repo, blob) = yielding_repo(fb).await?;
+        let a = stack(&ctx, &repo, vec![], 3, "a").await?;
+        let b = stack(&ctx, &repo, vec![], 3, "b").await?;
+        *blob.stuck_get.lock().unwrap() = Some(format!("changeset.blake2.{}", a[1]));
+        let manager = repo.repo_derived_data().manager();
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+
+        let mut stuck =
+            Box::pin(manager.derive_heads::<ChangesetInfo>(ctx.clone(), vec![a[2]], None, None));
+        assert!(futures::poll!(&mut stuck).is_pending());
+        drop(stuck);
+        let later = manager
+            .derive_heads::<ChangesetInfo>(ctx.clone(), vec![b[2]], None, None)
+            .await?;
+        assert_eq!(later, 3);
+        assert_eq!(start.elapsed(), Duration::ZERO);
         Ok(())
     }
 

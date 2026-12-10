@@ -235,6 +235,7 @@ impl DerivedDataManager {
                         batch_size,
                         derivation_ctx,
                         &HashSet::new(),
+                        &|_| (),
                     )
                     .await?;
                 #[cfg(not(fbcode_build))]
@@ -263,7 +264,8 @@ impl DerivedDataManager {
 
     /// Derive the underived ancestors of `heads`, oldest first, in batches.
     /// Returns how many changesets were derived. Changesets the caller has
-    /// found not to be derived are not looked up again.
+    /// found not to be derived are not looked up again. `on_derived` is
+    /// told of each batch as it is done.
     pub(super) async fn derive_underived_heads<Derivable>(
         &self,
         ctx: CoreContext,
@@ -271,6 +273,7 @@ impl DerivedDataManager {
         batch_size: u64,
         derivation_ctx: DerivationContext,
         known_underived: &HashSet<ChangesetId>,
+        on_derived: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<u64, DerivationError>
     where
         Derivable: BonsaiDerivable,
@@ -348,13 +351,15 @@ impl DerivedDataManager {
                     .map_err(|error| error.1);
                 let mut batches_stream = std::pin::pin!(batches_stream);
                 while let Some(batch) = batches_stream.try_next().await? {
-                    count += batch.len() as u64;
+                    let derived = batch.len() as u64;
+                    count += derived;
                     self.derive_exactly_batch::<Derivable>(
                         &ctx,
                         batch,
                         rederivation.clone(),
                     )
                     .await?;
+                    on_derived(derived);
                 }
                 break;
             }
