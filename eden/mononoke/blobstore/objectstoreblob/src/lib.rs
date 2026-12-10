@@ -91,6 +91,9 @@
 //! a read return other bytes than were stored, or a write look done. A blob
 //! whose answer does not announce its length is refused, since nothing
 //! could tell whether it is whole.
+//!
+//! A request that fails for good is an error for the caller and a warning
+//! in the log, at most one line a second.
 
 mod client;
 mod enumerate;

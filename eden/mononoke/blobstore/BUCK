@@ -205,6 +205,7 @@ rust_library(
         "fbsource//third-party/rust:futures",
         "fbsource//third-party/rust:opendal",
         "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
         "fbsource//third-party/rust:url",
         ":blobstore",
         "//eden/mononoke/common/mononoke_macros:mononoke_macros",

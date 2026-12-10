@@ -12,6 +12,7 @@ use std::future::Future;
 use std::hash::BuildHasher;
 use std::hash::RandomState;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -21,6 +22,7 @@ use anyhow::anyhow;
 use mononoke_macros::mononoke;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tracing::warn;
 
 use crate::client::ClientError;
 use crate::client::FailureKind;
@@ -29,6 +31,9 @@ use crate::location::ObjectStoreOptions;
 
 const RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
+/// Failed requests are logged no more often than this, so that a store
+/// that is down does not fill the log.
+const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Told about time lost to waiting, for per-request accounting.
 pub(crate) trait Observer: Clone + Send + 'static {
@@ -58,6 +63,31 @@ pub(crate) struct Requester {
     queue_timeout: Duration,
     request_timeout: Duration,
     max_retries: u32,
+    failure_log: Arc<Mutex<FailureLog>>,
+}
+
+/// Which failed requests get a line in the log.
+#[derive(Default)]
+struct FailureLog {
+    logged_at: Option<Instant>,
+    /// Failures since then that got no line.
+    passed_over: u64,
+}
+
+impl FailureLog {
+    /// Whether to log a failure now. If so, returns how many went unlogged
+    /// since the last line.
+    fn turn(&mut self) -> Option<u64> {
+        if self
+            .logged_at
+            .is_some_and(|at| at.elapsed() < FAILURE_LOG_INTERVAL)
+        {
+            self.passed_over += 1;
+            return None;
+        }
+        self.logged_at = Some(Instant::now());
+        Some(std::mem::take(&mut self.passed_over))
+    }
 }
 
 /// Delay before retry number `retries` (zero-based): 100 ms growing fourfold
@@ -91,6 +121,7 @@ impl Requester {
             queue_timeout: options.queue_timeout(),
             request_timeout: options.request_timeout(),
             max_retries: options.max_retries(),
+            failure_log: Arc::default(),
         }
     }
 
@@ -128,10 +159,21 @@ impl Requester {
                 FailureKind::TimedOut => policy.retry_timeouts,
             };
             if !retryable || retries >= self.max_retries {
-                return Err(failure.error.context(format!(
+                let error = failure.error.context(format!(
                     "{what} of {key} failed after {} attempt(s)",
                     retries + 1
-                )));
+                ));
+                // A caller may hand the error to its client and keep no
+                // trace of it on this side.
+                let turn = self.failure_log.lock().expect("lock poisoned").turn();
+                match turn {
+                    Some(0) => warn!("object store request failed: {error:#}"),
+                    Some(others) => warn!(
+                        "object store request failed, as did {others} more that were not logged: {error:#}"
+                    ),
+                    None => {}
+                }
+                return Err(error);
             }
             let delay = retry_delay(retries);
             observer.retrying(delay);
@@ -546,6 +588,19 @@ mod tests {
 
         holder.await??;
         Ok(())
+    }
+
+    #[mononoke::test]
+    fn failures_are_logged_once_in_a_while() {
+        let mut log = FailureLog::default();
+        assert_eq!(log.turn(), Some(0));
+        assert_eq!(log.turn(), None);
+        assert_eq!(log.turn(), None);
+        // After the interval the next failure is logged, with the count of
+        // those that were not.
+        log.logged_at = log.logged_at.unwrap().checked_sub(FAILURE_LOG_INTERVAL);
+        assert_eq!(log.turn(), Some(2));
+        assert_eq!(log.turn(), None);
     }
 
     #[mononoke::test]

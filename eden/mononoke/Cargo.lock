@@ -13596,6 +13596,7 @@ dependencies = [
  "opendal",
  "tempfile",
  "tokio",
+ "tracing",
  "url",
 ]
 
