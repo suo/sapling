@@ -77,6 +77,7 @@ def run_probe(run: Run, ladder: list[tuple[int, int]]) -> None:
                     row.update(probe_step(ctx, url, commits, files))
                 except Exception as e:
                     row["error"] = run.redact(f"{type(e).__name__}: {e}")[:300]
+                    ctx.save_traces(run.outdir / "logs")
                 run.scale.append(row)
                 print(
                     f"scale {env.alias} {commits}x{files}: "

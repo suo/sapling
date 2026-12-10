@@ -18,6 +18,9 @@ from .podman import Container, Result
 
 CA_PATH = "/secrets/ca.crt"
 
+# git subcommands that talk to the server.
+NETWORK_COMMANDS = frozenset({"clone", "fetch", "push", "pull", "ls-remote", "lfs"})
+
 GITCONFIG = """\
 [user]
 	name = Conformance Tester
@@ -205,15 +208,33 @@ class Git:
         )
         self.record(res, self.identity.name)
         if check and not res.ok:
-            label = what or " ".join(shlex.quote(a) for a in argv[:6])
-            reason = "timed out" if res.timed_out else f"exit {res.rc}"
-            raise ScenarioFailure(
-                f"[{self.alias}] {label}: {reason}: {_tail(res.err or res.out)}"
-            )
+            raise self._failure(res, argv, what)
         return res
 
-    def __call__(self, *args: str, **kwargs) -> Result:
-        return self.sh(["git", *args], **kwargs)
+    def _failure(self, res: Result, argv: list[str], what: str) -> ScenarioFailure:
+        label = what or " ".join(shlex.quote(a) for a in argv[:6])
+        reason = "timed out" if res.timed_out else f"exit {res.rc}"
+        return ScenarioFailure(
+            f"[{self.alias}] {label}: {reason}: {_tail(res.err or res.out)}"
+        )
+
+    def __call__(
+        self, *args: str, check: bool = True, what: str = "", **kwargs
+    ) -> Result:
+        argv = ["git", *args]
+        env = dict(kwargs.pop("env", None) or {})
+        trace = None
+        if NETWORK_COMMANDS.intersection(args) and "GIT_TRACE_CURL" not in env:
+            # Keep the HTTP exchange of a command that fails or hangs: its
+            # own output rarely says where it stopped.
+            trace = self.ws.fresh("trace-auto") + ".log"
+            env.update(GIT_TRACE_CURL=self.ws.path(trace), GIT_TRACE_CURL_NO_DATA="1")
+        res = self.sh(argv, env=env, check=False, **kwargs)
+        if trace and res.ok:
+            self.ws.host(trace).unlink(missing_ok=True)
+        if check and not res.ok:
+            raise self._failure(res, argv, what)
+        return res
 
     # -- common operations ------------------------------------------------
 
