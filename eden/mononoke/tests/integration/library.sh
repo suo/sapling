@@ -1958,21 +1958,26 @@ function repo_import() {
 }
 
 function sqlite3() {
-  # With the metadata in MySQL (see oss_mysql_db_config in the test harness),
-  # SQL meant for the metadata file goes there. Status 3 means its tables are
-  # not metadata (the ephemeral store, the async request queue): those are
-  # still in the file.
+  # With the metadata in MySQL (see oss_mysql_metadata in the test harness),
+  # SQL meant for the metadata file goes there, unless it is about tables that
+  # are not metadata (the ephemeral store, the async request queue): those are
+  # still in the file. Status 3 says the same for tables MySQL does not have.
   if [ -n "$MONONOKE_TEST_MYSQL_HOST" ] && [ -n "$MONONOKE_TEST_MYSQL_SQL" ] \
-    && [ "$1" = "$TESTTMP/monsql/sqlite_dbs" ]; then
+    && [ "$(realpath -m -- "$1" 2>/dev/null)" = "$(realpath -m -- "$TESTTMP/monsql/sqlite_dbs")" ]; then
     local db="$MONONOKE_TEST_MYSQL_DATABASE" sql rv
     if [ -z "$db" ]; then
       db="mononoke_test_$(printf %s "$TESTTMP" | sha1sum | cut -c1-16)"
     fi
     if [ $# -gt 1 ]; then sql="$2"; else sql="$(cat)"; fi
-    # Another database has an unrelated `bookmarks` table.
-    # shellcheck disable=SC2086
-    $MONONOKE_TEST_MYSQL_SQL "${MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE:-${db}_bookmarks}" "$db" --sql "$sql"
-    rv=$?
+    case "$sql" in
+      *ephemeral_bubble*|*long_running_request_*) rv=3 ;;
+      *)
+        # Another database has an unrelated `bookmarks` table.
+        # shellcheck disable=SC2086
+        $MONONOKE_TEST_MYSQL_SQL "${MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE:-${db}_bookmarks}" "$db" --sql "$sql"
+        rv=$?
+        ;;
+    esac
     if [ $rv -ne 3 ]; then
       return $rv
     fi

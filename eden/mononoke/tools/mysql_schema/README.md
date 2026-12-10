@@ -111,11 +111,19 @@ without it the tests use SQLite. Stores whose tests open SQLite themselves
 are not redirected.
 
 The host, port and secret variables (not the schema directory) also make the
-integration test harness write an `oss_remote` metadata config. With
-`MONONOKE_TEST_MYSQL_MIGRATE` set to the `migrate.py` command line
-(interpreter and connection options included) each test gets its own pair of
-databases. Tests that read or write the SQLite file directly, and fixtures
-that ship one, do not work this way.
+integration test harness keep the metadata in MySQL: it writes an `oss_remote`
+metadata config, and points a deployment that a test creates with Monolode at
+the same databases. Two more variables hold command lines, interpreter and
+connection options included:
+
+* `MONONOKE_TEST_MYSQL_MIGRATE`: `migrate.py`. Each test then gets its own
+  pair of databases, created and migrated when it first renders a config.
+* `MONONOKE_TEST_MYSQL_SQL`: `run_sql.py`. Tests look at and seed the metadata
+  with `sqlite3 <metadata file> <SQL>`; with this set those calls run against
+  the test's MySQL databases instead, except for tables that stay in the
+  SQLite file (the ephemeral store, the async request queue).
+
+A fixture that ships a SQLite metadata file does not work this way.
 
 ## Changing the schema
 
@@ -142,4 +150,6 @@ All of them need a MySQL 8 server; a throwaway one is enough:
   `mononoke_queries!` against the schema (inside transactions that are rolled
   back) and fails if the server rejects one that is not listed in
   `known_query_failures.txt`.
+  It also fails for a query whose list parameter could reach the server
+  empty (`empty_lists.py`): stock MySQL rejects `IN ()`.
 * `extract_queries.py`: prints those queries as JSON.

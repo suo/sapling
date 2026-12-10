@@ -19,8 +19,9 @@ nothing was run.
 
 The SQLite spellings the tests use most are translated (`INSERT OR REPLACE`,
 `INSERT OR IGNORE`, `CAST(x AS TEXT)`, `CAST(x AS BLOB)`, `GLOB 'a*'`, a plain
-`ON CONFLICT (...) DO UPDATE SET`), and `||` concatenates. Anything else has
-to be valid MySQL.
+`ON CONFLICT (...) DO UPDATE SET`, skipping ids through `sqlite_sequence`), and
+`||` concatenates. `CREATE TABLE` and `CREATE INDEX` statements are skipped:
+the schema comes from the migrations. Anything else has to be valid MySQL.
 
 Needs PyMySQL (`pip install 'pymysql[rsa]'`).
 """
@@ -37,6 +38,13 @@ MISSING = (1049, 1054, 1146)
 # Exit status when no database has the tables the first statement names, so
 # that a caller can send the SQL elsewhere. Nothing has run in that case.
 EXIT_NOT_HERE = 3
+
+DDL = re.compile(r"\s*CREATE\s+(UNIQUE\s+)?(TABLE|INDEX)\b", re.I)
+# How a test skips ids of an AUTOINCREMENT column on SQLite.
+SKIP_IDS = re.compile(
+    r"\s*UPDATE\s+sqlite_sequence\s+SET\s+seq\s*=\s*seq\s*\+\s*(\d+)\s+WHERE\s+name\s*=\s*'(\w+)'\s*$", re.I
+)
+
 
 def like_pattern(match):
     """A GLOB pattern with only `*` and `?` wildcards, as a LIKE pattern."""
@@ -66,6 +74,31 @@ def render(value):
     if isinstance(value, (bytes, bytearray)):
         return bytes(value).decode("utf-8", "replace")
     return str(value)
+
+
+def skip_ids(conn, databases, count, table):
+    """Move the AUTO_INCREMENT counter of `table` forward by `count`."""
+    import pymysql
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT table_schema, auto_increment FROM information_schema.tables "
+            "WHERE table_name = %s AND table_schema IN %s",
+            (table, tuple(databases)),
+        )
+        rows = cur.fetchall()
+        if not rows:
+            raise pymysql.err.ProgrammingError(1146, f"Table '{table}' doesn't exist")
+        for schema, _ in rows:
+            # The counter in information_schema can be stale; ask the table.
+            cur.execute(f"ANALYZE TABLE `{schema}`.`{table}`")
+            cur.fetchall()
+            cur.execute(
+                "SELECT auto_increment FROM information_schema.tables WHERE table_schema = %s AND table_name = %s",
+                (schema, table),
+            )
+            (current,) = cur.fetchone()
+            cur.execute(f"ALTER TABLE `{schema}`.`{table}` AUTO_INCREMENT = {int(current or 1) + count}")
 
 
 def run(conn, databases, statement, out):
@@ -109,7 +142,14 @@ def main():
             with conn.cursor() as cur:
                 cur.execute("SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT')")
             for statement in schema_lib.split_statements(sql):
-                run(conn, args.databases, translate(statement), sys.stdout)
+                # Tests create tables that SQLite stores would create on
+                # open; on MySQL the migrations have.
+                if DDL.match(statement):
+                    continue
+                if m := SKIP_IDS.match(statement):
+                    skip_ids(conn, args.databases, int(m.group(1)), m.group(2))
+                else:
+                    run(conn, args.databases, translate(statement), sys.stdout)
                 first = False
         finally:
             conn.close()
