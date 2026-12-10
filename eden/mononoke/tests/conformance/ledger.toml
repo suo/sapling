@@ -18,3 +18,67 @@
 # the report says so and the entry should be removed. A run fails when an
 # entry has expired, names something that does not exist, or (with `match`)
 # the scenario fails in a different way than recorded.
+
+[[expected_failure]]
+scenario = "git.protocol.v0-fetch"
+client = "*"
+reason = "git_server answers every ref advertisement with protocol v2, so a client that did not ask for v2 sees no refs"
+owner = "suo"
+expires = 2027-03-01
+match = "answered v2 to a v0 client"
+
+[[expected_failure]]
+scenario = "git.protocol.v1-fetch"
+client = "*"
+reason = "git_server answers every ref advertisement with protocol v2, also to a client that asked for v1"
+owner = "suo"
+expires = 2027-03-01
+match = "answered v2 to a v1 client"
+
+[[expected_failure]]
+scenario = "git.http.2-clone"
+client = "*"
+reason = "git_server does not offer HTTP/2; clients are served over HTTP/1.1"
+owner = "suo"
+expires = 2027-03-01
+match = "answered over HTTP/1.1"
+
+[[expected_failure]]
+scenario = "git.http.2-push"
+client = "*"
+reason = "git_server does not offer HTTP/2; clients are served over HTTP/1.1"
+owner = "suo"
+expires = 2027-03-01
+match = "answered over HTTP/1.1"
+
+[[expected_failure]]
+scenario = "git.pack.large-http2"
+client = "*"
+reason = "git_server does not offer HTTP/2; clients are served over HTTP/1.1"
+owner = "suo"
+expires = 2027-03-01
+match = "answered over HTTP/1.1"
+
+[[expected_failure]]
+scenario = "roundtrip.refs-unicode"
+client = "*"
+reason = "ref names outside ASCII are refused, and a push that has one fails as a whole with HTTP 500"
+owner = "suo"
+expires = 2027-03-01
+match = "git push of the corpus: .*HTTP 500"
+
+[[expected_failure]]
+scenario = "roundtrip.raw"
+client = "*"
+reason = "an annotated tag of a blob is accepted and advertised but cannot be fetched back"
+owner = "suo"
+expires = 2027-03-01
+match = "did not send all necessary objects"
+
+[[expected_failure]]
+scenario = "roundtrip.full"
+client = "*"
+reason = "contains the shapes of roundtrip.refs-unicode and roundtrip.raw; the first of them fails the push"
+owner = "suo"
+expires = 2027-03-01
+match = "git push of the corpus: .*HTTP 500"
