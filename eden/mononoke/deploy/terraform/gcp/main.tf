@@ -218,6 +218,24 @@ resource "google_container_cluster" "this" {
   remove_default_node_pool = true
   initial_node_count       = 1
 
+  # That temporary pool runs as the nodes' account as well, not as the
+  # project's default account, which may hold no role.
+  node_config {
+    machine_type    = var.node_machine_type
+    disk_size_gb    = var.node_disk_gb
+    service_account = google_service_account.nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    shielded_instance_config {
+      enable_secure_boot          = true
+      enable_integrity_monitoring = true
+    }
+  }
+
   ip_allocation_policy {
     cluster_secondary_range_name  = "pods"
     services_secondary_range_name = "services"
@@ -305,7 +323,17 @@ resource "google_container_cluster" "this" {
     }
   }
 
-  depends_on = [time_sleep.apis, google_kms_crypto_key_iam_member.cluster_secrets]
+  # Once the default pool is removed the cluster reports a remaining pool's
+  # settings as its own, which would read as a change that replaces it.
+  lifecycle {
+    ignore_changes = [node_config]
+  }
+
+  depends_on = [
+    time_sleep.apis,
+    google_kms_crypto_key_iam_member.cluster_secrets,
+    google_project_iam_member.nodes,
+  ]
 }
 
 resource "google_container_node_pool" "this" {
