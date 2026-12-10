@@ -17,6 +17,7 @@ OSS_EXCLUDED_TESTS = [
 OSS_ONLY_TESTS = [
     "test-mononoke-git-server-bootstrap-repo.t",
     "test-mononoke-git-server-import-and-verify-repo.t",
+    "test-mononoke-git-server-sapling-repo.t",
 ]
 
 # Tests that require network access for inter-service communication
