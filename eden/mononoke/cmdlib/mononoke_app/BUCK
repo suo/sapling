@@ -90,7 +90,10 @@ rust_library(
             "//eden/scm/lib/clientinfo:clientinfo",
         ]
         + (
-            []
+            [
+                "//eden/mononoke/cmdlib/ops_listener:ops_listener",
+                "//eden/mononoke/common/stats_prometheus:stats_prometheus",
+            ]
             if rust_oss.is_oss_build()
             else [
                 "//common/rust/srserver:srserver",

@@ -159,6 +159,11 @@ impl MononokeApp {
         self.ready.clone()
     }
 
+    #[cfg(not(fbcode_build))]
+    pub(crate) fn quiescing_flag(&self) -> Arc<AtomicBool> {
+        self.quiescing.clone()
+    }
+
     pub fn extension_args<Ext>(&self) -> Result<&Ext::Args>
     where
         Ext: AppExtension + 'static,
