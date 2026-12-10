@@ -226,100 +226,20 @@ impl DerivedDataManager {
                 if batch_size == 0 {
                     return Err(anyhow!("derivation batch size must be greater than zero").into());
                 }
-                let rederivation = derivation_ctx.rederivation.clone();
 
-                let mut gap_slices: Vec<Vec<ChangesetId>> = Vec::new();
-                let mut count: u64 = 0;
-                let mut current_heads = heads;
-
-                loop {
-                    let last_derived = self
-                        .commit_graph()
-                        .ancestors_frontier_with(&ctx, current_heads.clone(), |csid| {
-                            borrowed!(ctx, derivation_ctx);
-                            async move {
-                                Ok(derivation_ctx
-                                    .fetch_derived::<Derivable>(ctx, csid)
-                                    .await?
-                                    .is_some())
-                            }
-                        })
-                        .await
-                        .map_err(Into::<DerivationError>::into)?;
-
-                    let (slices_stream, external_parents) = self
-                        .commit_graph()
-                        .ancestors_difference_segment_slices_with_external_parents(
-                            &ctx,
-                            current_heads,
-                            last_derived,
-                            batch_size,
-                        )
-                        .await
-                        .map_err(Into::<DerivationError>::into)?;
-
-                    // Check for gaps: external parents that should be
-                    // derived but aren't (monotonicity violation).
-                    let gap_parents: Vec<_> = stream::iter(external_parents)
-                        .map(|cs_id| {
-                            borrowed!(ctx, derivation_ctx);
-                            async move {
-                                let derived = derivation_ctx
-                                    .fetch_derived::<Derivable>(ctx, cs_id)
-                                    .await?
-                                    .is_some();
-                                anyhow::Ok((cs_id, derived))
-                            }
-                        })
-                        .buffered(100)
-                        .try_filter_map(|(cs_id, derived)| async move {
-                            Ok(if derived { None } else { Some(cs_id) })
-                        })
-                        .try_collect()
-                        .await?;
-
-                    if gap_parents.is_empty() {
-                        // No gaps — stream current slices (which fill the
-                        // deepest gap), then process accumulated slices
-                        // from earlier iterations in reverse order.
-                        let batches_stream = slices_stream
-                            .chain(stream::iter(gap_slices.into_iter().rev().map(Ok)))
-                            // Segment boundaries need not force a blob and mapping flush.
-                            // Combine them into bounded batches, preserving their order.
-                            .map_ok(|slice| stream::iter(slice.into_iter().map(Ok::<_, Error>)))
-                            .try_flatten()
-                            .try_chunks(
-                                batch_size
-                                    .try_into()
-                                    .context("derivation batch size exceeds usize")?,
-                            )
-                            .map_err(|error| error.1);
-                        let mut batches_stream = std::pin::pin!(batches_stream);
-                        while let Some(batch) = batches_stream.try_next().await? {
-                            count += batch.len() as u64;
-                            self.derive_exactly_batch::<Derivable>(
-                                &ctx,
-                                batch,
-                                rederivation.clone(),
-                            )
-                            .await?;
-                        }
-                        break;
-                    }
-
-                    // Gaps found — collect and defer these slices.
-                    let mut slices: Vec<Vec<ChangesetId>> = slices_stream.try_collect().await?;
-                    slices.reverse();
-                    gap_slices.extend(slices);
-
-                    tracing::warn!(
-                        "Derivation of {} found {} gap parent(s) not derived \
-                         due to broken monotonicity, filling gaps",
-                        Derivable::NAME,
-                        gap_parents.len(),
-                    );
-                    current_heads = gap_parents;
-                }
+                #[cfg(fbcode_build)]
+                let count = self
+                    .derive_underived_heads::<Derivable>(ctx, heads, batch_size, derivation_ctx)
+                    .await?;
+                #[cfg(not(fbcode_build))]
+                let count = self
+                    .derive_underived_heads_coalesced::<Derivable>(
+                        ctx,
+                        heads,
+                        batch_size,
+                        derivation_ctx,
+                    )
+                    .await?;
 
                 Ok(count)
             }
@@ -333,6 +253,116 @@ impl DerivedDataManager {
             .entry(Derivable::VARIANT)
             .or_insert(derivation_future.shared())
             .clone()
+    }
+
+    /// Derive the underived ancestors of `heads`, oldest first, in batches.
+    /// Returns how many changesets were derived.
+    pub(super) async fn derive_underived_heads<Derivable>(
+        &self,
+        ctx: CoreContext,
+        heads: Vec<ChangesetId>,
+        batch_size: u64,
+        derivation_ctx: DerivationContext,
+    ) -> Result<u64, DerivationError>
+    where
+        Derivable: BonsaiDerivable,
+    {
+        let rederivation = derivation_ctx.rederivation.clone();
+
+        let mut gap_slices: Vec<Vec<ChangesetId>> = Vec::new();
+        let mut count: u64 = 0;
+        let mut current_heads = heads;
+
+        loop {
+            let last_derived = self
+                .commit_graph()
+                .ancestors_frontier_with(&ctx, current_heads.clone(), |csid| {
+                    borrowed!(ctx, derivation_ctx);
+                    async move {
+                        Ok(derivation_ctx
+                            .fetch_derived::<Derivable>(ctx, csid)
+                            .await?
+                            .is_some())
+                    }
+                })
+                .await
+                .map_err(Into::<DerivationError>::into)?;
+
+            let (slices_stream, external_parents) = self
+                .commit_graph()
+                .ancestors_difference_segment_slices_with_external_parents(
+                    &ctx,
+                    current_heads,
+                    last_derived,
+                    batch_size,
+                )
+                .await
+                .map_err(Into::<DerivationError>::into)?;
+
+            // Check for gaps: external parents that should be
+            // derived but aren't (monotonicity violation).
+            let gap_parents: Vec<_> = stream::iter(external_parents)
+                .map(|cs_id| {
+                    borrowed!(ctx, derivation_ctx);
+                    async move {
+                        let derived = derivation_ctx
+                            .fetch_derived::<Derivable>(ctx, cs_id)
+                            .await?
+                            .is_some();
+                        anyhow::Ok((cs_id, derived))
+                    }
+                })
+                .buffered(100)
+                .try_filter_map(|(cs_id, derived)| async move {
+                    Ok(if derived { None } else { Some(cs_id) })
+                })
+                .try_collect()
+                .await?;
+
+            if gap_parents.is_empty() {
+                // No gaps — stream current slices (which fill the
+                // deepest gap), then process accumulated slices
+                // from earlier iterations in reverse order.
+                let batches_stream = slices_stream
+                    .chain(stream::iter(gap_slices.into_iter().rev().map(Ok)))
+                    // Segment boundaries need not force a blob and mapping flush.
+                    // Combine them into bounded batches, preserving their order.
+                    .map_ok(|slice| stream::iter(slice.into_iter().map(Ok::<_, Error>)))
+                    .try_flatten()
+                    .try_chunks(
+                        batch_size
+                            .try_into()
+                            .context("derivation batch size exceeds usize")?,
+                    )
+                    .map_err(|error| error.1);
+                let mut batches_stream = std::pin::pin!(batches_stream);
+                while let Some(batch) = batches_stream.try_next().await? {
+                    count += batch.len() as u64;
+                    self.derive_exactly_batch::<Derivable>(
+                        &ctx,
+                        batch,
+                        rederivation.clone(),
+                    )
+                    .await?;
+                }
+                break;
+            }
+
+            // Gaps found — collect and defer these slices.
+            let mut slices: Vec<Vec<ChangesetId>> = slices_stream.try_collect().await?;
+            slices.reverse();
+            gap_slices.extend(slices);
+
+            tracing::warn!(
+                "Derivation of {} found {} gap parent(s) not derived \
+                 due to broken monotonicity, filling gaps",
+                Derivable::NAME,
+                gap_parents.len(),
+            );
+            current_heads = gap_parents;
+        }
+
+        Ok(count)
     }
 
     /// Find which ancestors of `csid` are not yet derived, and necessary for

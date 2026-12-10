@@ -182,6 +182,65 @@ async fn test_xdb_mapping_batches_disabled(fb: FacebookInit) -> Result<()> {
     check_xdb_mapping_batches(fb, false).await
 }
 
+/// Requests for every changeset of a stack, made at once, derive each
+/// changeset once between them.
+#[cfg(not(fbcode_build))]
+#[mononoke::fbinit_test]
+async fn test_concurrent_requests_derive_a_stack_once(fb: FacebookInit) -> Result<()> {
+    with_just_knobs_async(
+        JustKnobsInMemory::new(hashmap! {
+            "scm/mononoke:derived_data_use_store_mapping_batch".to_owned() => KnobVal::Bool(true),
+        }),
+        async {
+            let ctx = CoreContext::test_mock(fb);
+            for newest_first in [true, false] {
+                let writes = Arc::new(AtomicUsize::new(0));
+                let repo: TestRepo = TestRepoFactory::with_sqlite_connection_callbacks(
+                    fb,
+                    SqliteConnection::open_in_memory()?,
+                    SqliteConnection::open_in_memory()?,
+                    Some(Box::new(SqlWriteCounter(writes.clone()))),
+                )?
+                .build()
+                .await?;
+                let mut csids = Vec::new();
+                for i in 0..30 {
+                    let parents = csids.last().copied().into_iter().collect::<Vec<_>>();
+                    let csid = CreateCommitContext::new(&ctx, &repo, parents)
+                        .add_file("file", format!("revision {i}\n"))
+                        .commit()
+                        .await?;
+                    csids.push(csid);
+                }
+                let manager = repo.repo_derived_data().manager();
+                let mut heads = csids.clone();
+                if newest_first {
+                    heads.reverse();
+                }
+                let before = writes.load(Ordering::SeqCst);
+                let derived = futures::future::try_join_all(heads.into_iter().map(|csid| {
+                    manager.derive_heads::<RootHistoryManifestDirectoryId>(
+                        ctx.clone(),
+                        vec![csid],
+                        Some(10),
+                        None,
+                    )
+                }))
+                .await?;
+                assert_eq!(derived.into_iter().sum::<u64>(), csids.len() as u64);
+                // The first request derives for itself: the whole stack in three
+                // batches, or the oldest changeset, leaving three batches to the
+                // request that runs next.
+                let expected = if newest_first { 3 } else { 4 };
+                assert_eq!(writes.load(Ordering::SeqCst) - before, expected);
+            }
+            Ok(())
+        }
+        .boxed(),
+    )
+    .await
+}
+
 #[mononoke::fbinit_test]
 async fn test_batch_checks_every_external_merge_parent(fb: FacebookInit) -> Result<()> {
     let ctx = CoreContext::test_mock(fb);

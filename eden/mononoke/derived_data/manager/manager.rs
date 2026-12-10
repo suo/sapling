@@ -31,6 +31,8 @@ use crate::StageInputs;
 
 pub mod bubble;
 pub mod derive;
+#[cfg(not(fbcode_build))]
+mod local_requests;
 pub mod logging;
 pub mod util;
 
@@ -61,6 +63,8 @@ pub struct DerivedDataManagerInner {
     /// If this client is set, then derivation will be done remotely on derived data service
     derivation_service_client: Option<Arc<dyn DerivationClient>>,
     derivation_context: DerivationContext,
+    #[cfg(not(fbcode_build))]
+    local_derivation_requests: Arc<local_requests::LocalDerivationRequests>,
 }
 
 pub struct DerivationAssignment {
@@ -129,6 +133,8 @@ impl DerivedDataManager {
                 secondary: None,
                 derivation_service_client,
                 derivation_context,
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
             }),
         }
     }
