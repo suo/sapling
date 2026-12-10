@@ -4,6 +4,8 @@
 # Ingress controller creates, and a Google-managed certificate it presents.
 # network: one regional address per server for passthrough load balancers;
 # the servers present their own certificate, which this module does not make.
+# internal: as network, with private addresses of the node subnet and a DNS
+# zone that only this network sees. Nothing has an external address.
 
 resource "google_compute_global_address" "ingress" {
   count = local.application_lb ? 1 : 0
@@ -90,15 +92,32 @@ resource "google_compute_address" "service" {
   region  = var.region
 }
 
+# Reserved here, so that the addresses are known before the chart makes the
+# load balancers that take them.
+resource "google_compute_address" "internal" {
+  for_each = local.internal_lb ? local.hostnames : {}
+
+  project      = var.project
+  name         = "${var.name}-${lower(each.key)}-internal"
+  region       = var.region
+  subnetwork   = google_compute_subnetwork.nodes.id
+  address_type = "INTERNAL"
+  purpose      = "GCE_ENDPOINT"
+}
+
 locals {
   addresses = {
     for key, hostname in local.hostnames :
-    key => local.application_lb ? google_compute_global_address.ingress[0].address : google_compute_address.service[key].address
+    key => (
+      local.application_lb ? google_compute_global_address.ingress[0].address :
+      local.internal_lb ? google_compute_address.internal[key].address :
+      google_compute_address.service[key].address
+    )
   }
 }
 
 resource "google_dns_record_set" "hostnames" {
-  for_each = var.dns_zone == null ? {} : local.hostnames
+  for_each = var.dns_zone == null || local.internal_lb ? {} : local.hostnames
 
   project      = var.project
   managed_zone = var.dns_zone
@@ -106,4 +125,36 @@ resource "google_dns_record_set" "hostnames" {
   type         = "A"
   ttl          = 300
   rrdatas      = [local.addresses[each.key]]
+}
+
+# internal: the host names resolve in this network only. The zone answers
+# for the whole domain there, so the domain must be the deployment's own.
+resource "google_dns_managed_zone" "private" {
+  count = local.internal_lb ? 1 : 0
+
+  project     = var.project
+  name        = var.name
+  dns_name    = "${var.domain}."
+  description = "Host names of the ${var.name} servers, for this network only."
+  visibility  = "private"
+  labels      = var.labels
+
+  private_visibility_config {
+    networks {
+      network_url = google_compute_network.this.id
+    }
+  }
+
+  depends_on = [time_sleep.apis]
+}
+
+resource "google_dns_record_set" "private" {
+  for_each = local.internal_lb ? local.hostnames : {}
+
+  project      = var.project
+  managed_zone = google_dns_managed_zone.private[0].name
+  name         = "${each.value}."
+  type         = "A"
+  ttl          = 300
+  rrdatas      = [google_compute_address.internal[each.key].address]
 }

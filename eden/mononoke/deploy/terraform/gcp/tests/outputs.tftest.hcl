@@ -328,6 +328,137 @@ run "network_load_balancers" {
   }
 }
 
+# Servers reached from inside the network only: nothing the module makes for
+# them has an external address.
+run "internal_load_balancers" {
+  command = apply
+
+  variables {
+    load_balancer = "internal"
+  }
+
+  override_resource {
+    target = google_compute_address.internal["mononoke"]
+    values = {
+      address = "10.10.0.10"
+    }
+  }
+
+  override_resource {
+    target = google_compute_address.internal["gitServer"]
+    values = {
+      address = "10.10.0.11"
+    }
+  }
+
+  override_resource {
+    target = google_compute_address.internal["lfsServer"]
+    values = {
+      address = "10.10.0.12"
+    }
+  }
+
+  assert {
+    condition     = length(google_compute_global_address.ingress) == 0 && length(google_compute_address.service) == 0
+    error_message = "No external address, global or regional."
+  }
+
+  assert {
+    condition     = google_compute_global_address.service_networking.address_type == "INTERNAL" && google_compute_global_address.service_networking.purpose == "VPC_PEERING"
+    error_message = "The one global address left is the private range of the database's peering."
+  }
+
+  assert {
+    condition     = length(google_compute_managed_ssl_certificate.this) == 0 && length(google_compute_ssl_policy.this) == 0 && length(google_compute_security_policy.this) == 0
+    error_message = "No managed certificate, TLS policy or security policy: those belong to the application load balancer."
+  }
+
+  assert {
+    condition = length(google_compute_address.internal) == 3 && alltrue([
+      for address in google_compute_address.internal :
+      address.address_type == "INTERNAL" && address.subnetwork == google_compute_subnetwork.nodes.id
+    ])
+    error_message = "One reserved private address of the node subnet per server."
+  }
+
+  assert {
+    condition     = length(google_dns_record_set.hostnames) == 0 && length(google_dns_record_set.private) == 3
+    error_message = "The host names are in the private zone and in no other."
+  }
+
+  assert {
+    condition     = google_dns_managed_zone.private[0].visibility == "private" && google_dns_managed_zone.private[0].dns_name == "scm.example.com." && [for network in google_dns_managed_zone.private[0].private_visibility_config[0].networks : network.network_url] == [google_compute_network.this.id]
+    error_message = "The zone of the domain is private, and visible to this network only."
+  }
+
+  assert {
+    condition     = output.dns_records == { "sl.scm.example.com" = "10.10.0.10", "git.scm.example.com" = "10.10.0.11", "lfs.scm.example.com" = "10.10.0.12" } && alltrue([for name, record in google_dns_record_set.private : record.rrdatas == tolist([output.load_balancer_addresses[name]])])
+    error_message = "Each host name resolves to its server's private address."
+  }
+
+  assert {
+    condition     = output.helm_values.tls.mode == "server" && !output.helm_values.ingress.enabled && output.certificate == null && output.helm_values.extraValues.securityPolicy == ""
+    error_message = "The servers end the clients' TLS; there is no Ingress and no request limit at a load balancer."
+  }
+
+  assert {
+    condition = alltrue([
+      for name, service in output.helm_values.services :
+      service.service.type == "LoadBalancer" && service.service.externalTrafficPolicy == "Local" && service.service.annotations == { "networking.gke.io/load-balancer-type" = "Internal" } && service.service.loadBalancerIP == output.load_balancer_addresses[name]
+    ])
+    error_message = "Each server gets an internal load balancer on its reserved address, which keeps client addresses."
+  }
+
+  assert {
+    condition     = output.helm_values.internalOnly.enabled && output.helm_values.internalOnly.serviceAnnotations == { "networking.gke.io/load-balancer-type" = "Internal" }
+    error_message = "The chart is told to refuse a Service that would get an external load balancer."
+  }
+
+  assert {
+    condition = output.helm_values.networkPolicy.ingressFrom == [{ ipBlock = { cidr = "10.10.0.0/20" } }, { ipBlock = { cidr = "10.12.0.0/16" } }] && alltrue([
+      for name, service in output.helm_values.services : service.service.loadBalancerSourceRanges == tolist(["10.10.0.0/20", "10.12.0.0/16"])
+    ])
+    error_message = "Only the node and pod ranges reach the serving ports."
+  }
+
+  assert {
+    condition     = google_container_cluster.this.enable_l4_ilb_subsetting
+    error_message = "Internal load balancers send to the nodes that run a server."
+  }
+
+  assert {
+    condition     = jsonencode(output.helm_values) == jsonencode(jsondecode(file("${path.module}/../../chart/mononoke/values/example-terraform-gke-private.json")))
+    error_message = "The chart's example values must be what this module outputs: regenerate chart/mononoke/values/example-terraform-gke-private.json."
+  }
+}
+
+# Clients in other subnets, or in networks connected to this one.
+run "internal_clients_elsewhere" {
+  command = apply
+
+  variables {
+    load_balancer         = "internal"
+    internal_client_cidrs = ["10.50.0.0/16"]
+  }
+
+  assert {
+    condition     = output.helm_values.networkPolicy.ingressFrom == [{ ipBlock = { cidr = "10.10.0.0/20" } }, { ipBlock = { cidr = "10.12.0.0/16" } }, { ipBlock = { cidr = "10.50.0.0/16" } }] && output.helm_values.services.gitServer.service.loadBalancerSourceRanges == tolist(["10.10.0.0/20", "10.12.0.0/16", "10.50.0.0/16"])
+    error_message = "The ranges given are admitted beside the node and pod ranges."
+  }
+}
+
+# The module's private zone is the only place for the names.
+run "internal_refuses_another_zone" {
+  command = plan
+
+  variables {
+    load_balancer = "internal"
+    dns_zone      = "example-zone"
+  }
+
+  expect_failures = [var.dns_zone]
+}
+
 # The Kubernetes API by its DNS name: no public address, and nothing to
 # list where operators come from.
 run "dns_control_plane" {

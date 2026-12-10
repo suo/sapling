@@ -318,31 +318,47 @@ variable "image_repository_name" {
 }
 
 variable "domain" {
-  description = "Domain the servers are reached under: sl.DOMAIN, git.DOMAIN and lfs.DOMAIN."
+  description = "Domain the servers are reached under: sl.DOMAIN, git.DOMAIN and lfs.DOMAIN. With load_balancer internal the module makes a private DNS zone for it, which answers for every name under the domain inside the network: give the deployment a domain of its own."
   type        = string
 }
 
 variable "dns_zone" {
-  description = "The Cloud DNS managed zone to create the three host names in. Null creates no records: create them yourself from the dns_records output, or the certificate is never issued."
+  description = "The Cloud DNS managed zone to create the three host names in. Null creates no records: create them yourself from the dns_records output, or the certificate is never issued. Not with load_balancer internal, which makes its own zone."
   type        = string
   default     = null
+
+  validation {
+    condition     = var.dns_zone == null || var.load_balancer != "internal"
+    error_message = "With load_balancer internal the module makes a private zone for the domain: leave dns_zone unset."
+  }
 }
 
 variable "load_balancer" {
-  description = "application: one HTTPS load balancer, made by the cluster from the chart's Ingress, ends the clients' TLS and connects to the servers over TLS again. network: one passthrough load balancer per server, made by the cluster from the chart's Services; the servers end TLS with a certificate you supply."
+  description = "application: one HTTPS load balancer, made by the cluster from the chart's Ingress, ends the clients' TLS and connects to the servers over TLS again. network: one passthrough load balancer per server, made by the cluster from the chart's Services; the servers end TLS with a certificate you supply. internal: as network, but each load balancer has a private address of the node subnet and no other, and the host names are in a private DNS zone that only this network sees: the servers are reached from inside the network only."
   type        = string
   default     = "application"
 
   validation {
-    condition     = contains(["application", "network"], var.load_balancer)
-    error_message = "load_balancer must be application or network."
+    condition     = contains(["application", "network", "internal"], var.load_balancer)
+    error_message = "load_balancer must be application, network or internal."
   }
 }
 
 variable "load_balancer_rate_limit" {
-  description = "Requests one client address may make per minute through the application load balancer; more are answered 429. Behind that load balancer the servers cannot tell clients apart, so their own limit on failed logins is off and this stands in for it. 0 sets no limit."
+  description = "Requests one client address may make per minute through the application load balancer; more are answered 429. Behind that load balancer the servers cannot tell clients apart, so their own limit on failed logins is off and this stands in for it. 0 sets no limit. Not used with load_balancer network or internal: clients keep their addresses there, and the servers' own limit applies."
   type        = number
   default     = 3000
+}
+
+variable "internal_client_cidrs" {
+  description = "With load_balancer internal: further address ranges that may reach the servers, beside the node and pod ranges: other subnets of the network, and networks connected to it."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for cidr in var.internal_client_cidrs : can(cidrhost(cidr, 0))])
+    error_message = "Give address ranges, such as 10.20.0.0/16."
+  }
 }
 
 variable "enable_apis" {

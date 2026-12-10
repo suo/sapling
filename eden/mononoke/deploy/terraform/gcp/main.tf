@@ -17,7 +17,10 @@ locals {
   # One zone, or the region.
   cluster_location = coalesce(var.cluster_zone, var.region)
   application_lb   = var.load_balancer == "application"
+  internal_lb      = var.load_balancer == "internal"
   dns_access       = var.control_plane_access == "dns"
+  # Where clients of internal load balancers may come from.
+  internal_client_cidrs = distinct(concat([var.network_cidr, var.pods_cidr], var.internal_client_cidrs))
   # Which private addresses reach the Kubernetes API's private address.
   control_plane_private_cidrs = distinct(concat([var.network_cidr, var.pods_cidr], var.control_plane_authorized_cidrs))
   apis = var.enable_apis ? toset([
@@ -206,6 +209,9 @@ resource "google_container_cluster" "this" {
   networking_mode = "VPC_NATIVE"
   # Dataplane V2 enforces NetworkPolicy, which the chart relies on.
   datapath_provider = "ADVANCED_DATAPATH"
+  # Internal load balancers made from the chart's Services send only to the
+  # nodes that run a server. Once on, a cluster cannot turn it off.
+  enable_l4_ilb_subsetting = local.internal_lb ? true : null
 
   # The default pool is replaced by the managed one below. Until it is
   # removed it runs one node per zone, which counts against the CPU quota.

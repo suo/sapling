@@ -102,17 +102,17 @@ output "hostnames" {
 }
 
 output "load_balancer_addresses" {
-  description = "The reserved address of each host name."
+  description = "The reserved address of each host name: private addresses with load_balancer internal."
   value       = local.addresses
 }
 
 output "dns_records" {
-  description = "The A records the host names need. Made here when dns_zone is set; otherwise create them, or the certificate is never issued."
+  description = "The A records the host names need. Made here when dns_zone is set, and with load_balancer internal, in the module's private zone; otherwise create them, or the certificate is never issued."
   value       = { for key, hostname in local.hostnames : hostname => local.addresses[key] }
 }
 
 output "certificate" {
-  description = "The certificate the load balancer presents; null when the servers end the clients' TLS."
+  description = "The certificate the load balancer presents; null when the servers end the clients' TLS (load_balancer network and internal), with a certificate you supply."
   value       = local.application_lb ? google_compute_managed_ssl_certificate.this[0].name : null
 }
 
@@ -138,9 +138,65 @@ output "config_storage" {
   }
 }
 
+locals {
+  # What makes the cluster give a Service an internal load balancer.
+  internal_service_annotations = {
+    "networking.gke.io/load-balancer-type" = "Internal"
+  }
+
+  # The chart's Service of each server, by kind of load balancer: each map
+  # is empty unless its kind is the one in use.
+  services_application = {
+    for key, hostname in local.hostnames : key => {
+      type                  = "ClusterIP"
+      externalTrafficPolicy = ""
+      # The backend configs are objects of values/gke.yaml.
+      annotations = {
+        "cloud.google.com/neg"            = jsonencode({ ingress = true })
+        "cloud.google.com/app-protocols"  = jsonencode({ https = "HTTPS" })
+        "cloud.google.com/backend-config" = jsonencode({ default = "mononoke-${local.components[key]}" })
+      }
+    } if local.application_lb
+  }
+  services_network = {
+    for key, hostname in local.hostnames : key => {
+      type = "LoadBalancer"
+      # Keeps the client's address, which the servers' limit on failed
+      # logins counts by.
+      externalTrafficPolicy = "Local"
+      annotations = {
+        "cloud.google.com/l4-rbs"                      = "enabled"
+        "networking.gke.io/load-balancer-ip-addresses" = google_compute_address.service[key].name
+      }
+    } if var.load_balancer == "network"
+  }
+  services_internal = {
+    for key, hostname in local.hostnames : key => {
+      type                  = "LoadBalancer"
+      externalTrafficPolicy = "Local"
+      annotations           = local.internal_service_annotations
+      loadBalancerIP        = google_compute_address.internal[key].address
+      # The cluster opens its firewall to these ranges only.
+      loadBalancerSourceRanges = local.internal_client_cidrs
+    } if local.internal_lb
+  }
+  service_values = merge(local.services_application, local.services_network, local.services_internal)
+
+  # With internal load balancers the chart is told to refuse whatever would
+  # give a server an external address.
+  internal_only_values = {
+    for key, value in {
+      internalOnly = {
+        enabled            = true
+        serviceAnnotations = local.internal_service_annotations
+      }
+    } : key => value if local.internal_lb
+  }
+}
+
 output "helm_values" {
-  description = "Values for the Helm chart, to pass after values/gke.yaml."
-  value = {
+  description = "Values for the Helm chart, to pass after values/gke.yaml (and values/gke-private.yaml with load_balancer internal)."
+  value = merge(local.internal_only_values, {
     image = {
       repository = "${var.region}-docker.pkg.dev/${var.project}/${google_artifact_registry_repository.images.repository_id}/mononoke"
     }
@@ -169,8 +225,9 @@ output "helm_values" {
     networkPolicy = {
       # Who may reach the serving ports. application: Google's front ends
       # and health checkers. network: clients keep their own addresses.
+      # internal: they do too, and come from inside the network.
       ingressFrom = [
-        for cidr in(local.application_lb ? ["130.211.0.0/22", "35.191.0.0/16"] : ["0.0.0.0/0"]) :
+        for cidr in(local.application_lb ? ["130.211.0.0/22", "35.191.0.0/16"] : local.internal_lb ? local.internal_client_cidrs : ["0.0.0.0/0"]) :
         { ipBlock = { cidr = cidr } }
       ]
       egress = {
@@ -193,28 +250,8 @@ output "helm_values" {
     services = {
       for key, hostname in local.hostnames : key => merge(
         key == "lfsServer" ? { publicUrl = "https://${hostname}/" } : {},
-        {
-          service = local.application_lb ? {
-            type                  = "ClusterIP"
-            externalTrafficPolicy = ""
-            # The backend configs are objects of values/gke.yaml.
-            annotations = {
-              "cloud.google.com/neg"            = jsonencode({ ingress = true })
-              "cloud.google.com/app-protocols"  = jsonencode({ https = "HTTPS" })
-              "cloud.google.com/backend-config" = jsonencode({ default = "mononoke-${local.components[key]}" })
-            }
-            } : {
-            type = "LoadBalancer"
-            # Keeps the client's address, which the servers' limit on
-            # failed logins counts by.
-            externalTrafficPolicy = "Local"
-            annotations = {
-              "cloud.google.com/l4-rbs"                      = "enabled"
-              "networking.gke.io/load-balancer-ip-addresses" = google_compute_address.service[key].name
-            }
-          }
-        },
+        { service = local.service_values[key] },
       )
     }
-  }
+  })
 }
