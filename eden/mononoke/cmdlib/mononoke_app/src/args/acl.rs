@@ -12,7 +12,8 @@ use clap::Args;
 /// Command line arguments for controlling Acls
 #[derive(Args, Debug)]
 pub struct AclArgs {
-    /// Load ACLs from a JSON-formatted file.
+    /// Load ACLs from a JSON-formatted file. Open-source builds apply
+    /// edits to the file within seconds, without a restart.
     #[clap(long, value_parser)]
     pub acl_file: Option<PathBuf>,
 

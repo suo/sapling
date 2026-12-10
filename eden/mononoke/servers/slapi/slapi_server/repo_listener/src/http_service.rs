@@ -53,6 +53,7 @@ use session_id::generate_session_id;
 use sha1::Digest;
 use sha1::Sha1;
 use thiserror::Error;
+use token_auth::AuthFailure;
 use tokio::io::AsyncReadExt;
 use tower_service::Service;
 use tracing::debug;
@@ -67,6 +68,9 @@ use crate::connection_acceptor::MononokeStream;
 
 const HEADER_CLIENT_COMPRESSION: &str = "x-client-compression";
 const HEADER_CLIENT_DEBUG: &str = "x-client-debug";
+const WIRE_PROTOCOL_DISABLED_MESSAGE: &str = "The wire protocol is not available on this server, \
+     which uses token login. Use SLAPI instead: set experimental.mononokepeer-lazy-connect=true \
+     and push.edenapi=true in the Sapling config.\n";
 const HEADER_WEBSOCKET_KEY: &str = "sec-websocket-key";
 const HEADER_WEBSOCKET_ACCEPT: &str = "sec-websocket-accept";
 const HEADER_MONONOKE_ENCODING: &str = "x-mononoke-encoding";
@@ -83,6 +87,12 @@ pub enum HttpError {
 
     #[error("Forbidden")]
     Forbidden,
+
+    #[error("Unauthorized")]
+    Unauthorized(#[source] AuthFailure),
+
+    #[error("The wire protocol is not available with token login")]
+    WireProtocolDisabled,
 
     #[error("Not found")]
     NotFound,
@@ -103,6 +113,8 @@ impl HttpError {
         let status = match self {
             Self::BadRequest(..) => http::StatusCode::BAD_REQUEST,
             Self::Forbidden => http::StatusCode::FORBIDDEN,
+            Self::Unauthorized(failure) => failure.status(),
+            Self::WireProtocolDisabled => http::StatusCode::FORBIDDEN,
             Self::NotFound => http::StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => http::StatusCode::METHOD_NOT_ALLOWED,
             Self::InternalServerError(..) => http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -113,6 +125,12 @@ impl HttpError {
                 UnsyncBoxBody::new(Full::from(format!("{e:#}")).map_err(|never| match never {}))
             }
             Self::Forbidden => UnsyncBoxBody::default(),
+            Self::Unauthorized(failure) => UnsyncBoxBody::new(
+                Full::from(format!("{}\n", failure.message())).map_err(|never| match never {}),
+            ),
+            Self::WireProtocolDisabled => UnsyncBoxBody::new(
+                Full::from(WIRE_PROTOCOL_DISABLED_MESSAGE).map_err(|never| match never {}),
+            ),
             Self::NotFound => UnsyncBoxBody::default(),
             Self::MethodNotAllowed => UnsyncBoxBody::default(),
             Self::InternalServerError(e) => {
@@ -120,7 +138,13 @@ impl HttpError {
             }
         };
 
-        Response::builder().status(status).body(body)
+        let mut response = Response::builder().status(status);
+        if let Self::Unauthorized(failure) = self {
+            for (name, value) in failure.headers() {
+                response = response.header(name, value);
+            }
+        }
+        response.body(body)
     }
 }
 
@@ -201,6 +225,10 @@ where
         if req.method() == Method::GET
             && (req.uri().path() == "/" || req.uri().path() == "/health_check")
         {
+            // A server that can accept no token is not ready to serve.
+            if let Some(token_auth) = &self.acceptor().token_auth {
+                token_auth.health().await.map_err(HttpError::Unauthorized)?;
+            }
             let res: &[u8] = if self.acceptor().will_exit.load(Ordering::Relaxed) {
                 b"EXITING"
             } else {
@@ -218,16 +246,22 @@ where
         }
 
         if is_websocket_req(self.conn.is_h2, &req)? {
+            // Clients that log in with a token use SLAPI.
+            if self.acceptor().token_auth.is_some() {
+                return Err(HttpError::WireProtocolDisabled);
+            }
             return self.handle_websocket_request(req).await;
         }
 
         let (req, body) = req.into_parts();
 
         if req.uri.path() == "/netspeedtest" {
+            self.check_token_login(&req.headers).await?;
             return crate::netspeedtest::handle(req.method, &req.headers, body).await;
         }
 
         if let Some(path) = req.uri.path().strip_prefix("/control") {
+            self.check_token_login(&req.headers).await?;
             return self.handle_control_request(req.method, path).await;
         }
 
@@ -364,6 +398,27 @@ where
         // Returning with HTTP 101. The task spawned above will handle
         // upgraded connection.
         Ok(res)
+    }
+
+    /// Under token login, refuses a request that has neither a valid token
+    /// nor a verified client certificate on its connection. Without token
+    /// login this does nothing.
+    async fn check_token_login(&self, headers: &HeaderMap) -> Result<(), HttpError> {
+        let Some(token_auth) = &self.acceptor().token_auth else {
+            return Ok(());
+        };
+        let authorization: Vec<HeaderValue> = headers
+            .get_all(http::header::AUTHORIZATION)
+            .iter()
+            .cloned()
+            .collect();
+        let client = Some(self.conn.pending.addr.ip());
+        match token_auth.authenticate(&authorization, client).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) if !self.conn.identities.is_empty() => Ok(()),
+            Ok(None) => Err(HttpError::Unauthorized(token_auth.missing_credentials())),
+            Err(failure) => Err(HttpError::Unauthorized(failure)),
+        }
     }
 
     async fn handle_control_request(
@@ -694,5 +749,45 @@ mod h2m {
         metadata.add_client_info(client_info);
 
         Ok(metadata)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mononoke_macros::mononoke;
+    use token_auth::ChainAuthenticator;
+    use token_auth::TokenAuth;
+
+    use super::*;
+
+    #[mononoke::test]
+    fn unauthorized_response_carries_the_challenge() -> Result<()> {
+        // An empty chain accepts no token.
+        let token_auth = TokenAuth::new(Arc::new(ChainAuthenticator::new(vec![])), "Mononoke")?;
+        let response = HttpError::Unauthorized(token_auth.missing_credentials()).http_response()?;
+        assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+        let challenges: Vec<_> = response
+            .headers()
+            .get_all(http::header::WWW_AUTHENTICATE)
+            .iter()
+            .collect();
+        assert_eq!(
+            challenges,
+            vec!["Basic realm=\"Mononoke\", charset=\"UTF-8\""]
+        );
+        Ok(())
+    }
+
+    #[mononoke::test]
+    async fn wire_protocol_refusal_names_the_client_settings() -> Result<()> {
+        let response = HttpError::WireProtocolDisabled.http_response()?;
+        assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+        let body = response.into_body().collect().await?.to_bytes();
+        let body = std::str::from_utf8(&body)?;
+        assert!(body.contains("experimental.mononokepeer-lazy-connect=true"));
+        assert!(body.contains("push.edenapi=true"));
+        Ok(())
     }
 }

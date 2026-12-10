@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use async_trait::async_trait;
 use cache_warmup::CacheWarmupKind;
 use cache_warmup::cache_warmup;
@@ -31,6 +32,7 @@ use futures::channel::oneshot;
 use futures::stream;
 use futures::stream::StreamExt;
 use futures::stream::TryStreamExt;
+use gotham_ext::middleware::RequestAuth;
 use metaconfig_types::RepoConfigRef;
 use metaconfig_types::ShardedService;
 use mononoke_api::CoreContext;
@@ -52,6 +54,8 @@ use openssl::ssl::AlpnError;
 use repo_identity::RepoIdentityRef;
 use scuba_ext::MononokeScubaSampleBuilder;
 use sharding_ext::RepoShard;
+use token_auth::ServerSetup;
+use token_auth::TokenAuthArgs;
 use tracing::Instrument;
 use tracing::error;
 use tracing::info;
@@ -82,6 +86,17 @@ struct MononokeServerArgs {
     /// TLS parameters for this service
     #[clap(flatten)]
     tls_args: TLSArgs,
+    /// Token login for this service
+    #[clap(flatten)]
+    token_auth_args: TokenAuthArgs,
+    /// With --disable-mtls, take each request's identity from the client
+    /// certificate that a proxy forwards in a request header. For a server
+    /// behind a proxy that verifies client certificates and sets the
+    /// header, when that proxy is the only way to reach the server. Cannot
+    /// be combined with token login. Open-source builds read the header
+    /// only with this flag.
+    #[clap(long, requires = "disable_mtls")]
+    trust_client_cert_header: bool,
     /// Top level Mononoke tier where CSLB publishes routing table
     #[clap(long)]
     cslb_config: Option<String>,
@@ -299,6 +314,27 @@ fn main(fb: FacebookInit) -> Result<()> {
         builder.build()
     };
 
+    let request_auth = RequestAuth {
+        token_auth: args.token_auth_args.build(ServerSetup {
+            acl_provider: &app.environment().acl_provider,
+            // This server has no plain HTTP listener.
+            serves_tls: true,
+            listen_host: &args.listening_host_port,
+        })?,
+        trust_client_cert_header: args.trust_client_cert_header,
+    };
+    ensure!(
+        request_auth.token_auth.is_none() || !request_auth.trust_client_cert_header,
+        "--trust-client-cert-header cannot be combined with token login"
+    );
+    if args.tls_args.disable_mtls
+        && request_auth.token_auth.is_none()
+        && !request_auth.trust_client_cert_header
+        && !cfg!(fbcode_build)
+    {
+        warn!("Neither token login nor the verification of TLS client certificates is configured");
+    }
+
     info!("Creating repo listeners");
 
     let scribe = args.scribe_logging_args.get_scribe(fb)?;
@@ -391,6 +427,7 @@ fn main(fb: FacebookInit) -> Result<()> {
                 env.acl_provider.as_ref(),
                 args.readonly.readonly,
                 args.tls_args.disable_mtls,
+                request_auth,
                 args.shadow_tier,
                 Some(Path::new(&args.tls_args.tls_ca)),
                 rate_limit_config_path,

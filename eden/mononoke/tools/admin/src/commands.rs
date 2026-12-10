@@ -67,4 +67,5 @@ mononoke_app::subcommands! {
     mod repo_info;
     mod restricted_paths;
     mod slow_bookmark_mover;
+    mod token;
 }

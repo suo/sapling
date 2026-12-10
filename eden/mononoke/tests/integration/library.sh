@@ -1191,14 +1191,19 @@ function lfs_server {
       [[ "$1" = "--always-wait-for-upstream" ]] ||
       [[ "$1" = "--readonly" ]] ||
       [[ "$1" = "--git-blob-upload-allowed" ]] ||
-      [[ "$1" = "--enable-compression-sniff" ]]
+      [[ "$1" = "--enable-compression-sniff" ]] ||
+      [[ "$1" = "--disable-mtls" ]] ||
+      [[ "$1" = "--dont-require-client-info" ]] ||
+      [[ "$1" = "--enforce-acl-check" ]]
     then
       opts=("${opts[@]}" "$1")
       shift
     elif
       [[ "$1" = "--scuba-dataset" ]] ||
       [[ "$1" = "--scuba-log-file" ]] ||
-      [[ "$1" = "--max-upload-size" ]]
+      [[ "$1" = "--max-upload-size" ]] ||
+      [[ "$1" = "--auth-token-file" ]] ||
+      [[ "$1" = "--auth-failed-login-limit" ]]
     then
       opts=("${opts[@]}" "$1" "$2")
       shift

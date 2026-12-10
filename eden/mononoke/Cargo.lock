@@ -247,10 +247,12 @@ dependencies = [
  "sql_query_config",
  "strum",
  "synced_commit_mapping",
+ "tempfile",
  "test_repo_factory",
  "tests_utils",
  "thiserror 2.0.21",
  "time_measuring",
+ "token_auth",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -7761,6 +7763,7 @@ dependencies = [
  "stats",
  "strum",
  "thiserror 2.0.21",
+ "token_auth",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -8693,6 +8696,7 @@ dependencies = [
  "context",
  "either",
  "fbinit",
+ "fbinit-tokio",
  "fbthrift",
  "futures 0.3.34",
  "futures_stats",
@@ -8723,6 +8727,7 @@ dependencies = [
  "scuba_ext",
  "serde_json",
  "time_ext",
+ "token_auth",
  "tokio",
  "tokio-openssl",
  "tokio-util",
@@ -10732,6 +10737,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time_ext",
  "time_window_counter",
+ "token_auth",
  "tokio",
  "tracing",
 ]
@@ -12050,6 +12056,7 @@ dependencies = [
  "executor_lib",
  "fbinit",
  "futures 0.3.34",
+ "gotham_ext",
  "metaconfig_types",
  "mononoke_api",
  "mononoke_app",
@@ -12061,6 +12068,7 @@ dependencies = [
  "scuba_ext",
  "secure_utils",
  "sharding_ext",
+ "token_auth",
  "tokio",
  "tracing",
 ]
@@ -15740,6 +15748,7 @@ dependencies = [
  "textwrap",
  "thiserror 2.0.21",
  "time_ext",
+ "token_auth",
  "tokio",
  "tokio-openssl",
  "tokio-util",
@@ -19777,6 +19786,33 @@ name = "tls"
 version = "0.1.0"
 dependencies = [
  "clap",
+]
+
+[[package]]
+name = "token_auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "clap",
+ "hex",
+ "http 1.6.0",
+ "http-body-util",
+ "hyper-openssl 0.10.3",
+ "hyper-util",
+ "mononoke_macros",
+ "openssl",
+ "permission_checker",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

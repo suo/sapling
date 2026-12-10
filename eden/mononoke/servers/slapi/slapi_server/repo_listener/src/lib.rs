@@ -25,6 +25,7 @@ use anyhow::Result;
 use cached_config::ConfigStore;
 use fbinit::FacebookInit;
 use futures::channel::oneshot;
+use gotham_ext::middleware::RequestAuth;
 use metaconfig_types::CommonConfig;
 use mononoke_api::Mononoke;
 use mononoke_api::Repo;
@@ -56,6 +57,7 @@ pub async fn create_repo_listeners<'a>(
     acl_provider: &dyn AclProvider,
     readonly: bool,
     mtls_disabled: bool,
+    request_auth: RequestAuth,
     is_shadow_tier: bool,
     tls_ca_path: Option<&Path>,
     rate_limit_config_path: Option<String>,
@@ -93,6 +95,7 @@ pub async fn create_repo_listeners<'a>(
             &common_config,
             readonly,
             mtls_disabled,
+            request_auth.clone(),
             config_store,
             is_shadow_tier,
             tls_ca_path,
@@ -125,6 +128,7 @@ pub async fn create_repo_listeners<'a>(
         acl_provider,
         readonly,
         mtls_disabled,
+        request_auth.token_auth,
     )
     .await
 }

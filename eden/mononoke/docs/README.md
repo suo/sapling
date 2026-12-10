@@ -114,6 +114,9 @@ Metrics (ODS/stats), logging (Scuba), tracing, dashboards, health checks, and pe
 **[6.4 - SCS Reduced Availability Workarounds](6.4-scs-reduced-availability.md)**
 How to work around SCS reduced availability when downstream consequences would be SEV1 or above. Covers immediate mitigation actions, alternative access paths, and guidance for downstream service owners.
 
+**[6.5 - Token Login](6.5-token-login.md)**
+Authenticating `git`, `git-lfs` and `sl` clients with tokens instead of client certificates: token files, OpenID Connect, TLS without client certificates, ACL reload, and client setup.
+
 ### Appendix A. Future Improvements
 
 **[A.1 - Better Engineering](A.1-better-engineering.md)**
