@@ -16,7 +16,7 @@
 //! | `MONONOKE_MYSQL_TLS_MODE` | `disabled` (plaintext), `required` (encrypt, do not verify the server), `verify-ca` or `verify-identity` | `verify-identity`; `required` for a loopback host when no CA is given |
 //! | `MONONOKE_MYSQL_TLS_CA` | PEM file with the CA certificates to trust instead of the system ones | none |
 //! | `MONONOKE_MYSQL_POOL_MAX` | most connections per pool | 50 |
-//! | `MONONOKE_MYSQL_POOL_MIN` | idle connections a pool keeps open | 2 |
+//! | `MONONOKE_MYSQL_POOL_MIN` | idle connections a pool keeps open | 2, or the maximum if smaller |
 //! | `MONONOKE_MYSQL_POOL_IDLE_TIMEOUT_MS` | how long further idle connections stay open | 60000 |
 //! | `MONONOKE_MYSQL_CONN_MAX_AGE_MS` | connections are replaced at this age; 0 for never | 1800000 |
 //! | `MONONOKE_MYSQL_CONNECT_TIMEOUT_MS` | time allowed to get a connection: waiting for a free one when the pool is at its limit, and opening a new one | 10000 |
@@ -153,8 +153,9 @@ impl Settings {
                 bail!("MONONOKE_MYSQL_SCHEMA_CHECK={other:?}: expected compatible, strict or off")
             }
         };
-        let pool_min = number("MONONOKE_MYSQL_POOL_MIN", 2)? as usize;
         let pool_max = number("MONONOKE_MYSQL_POOL_MAX", 50)? as usize;
+        // The default follows a smaller maximum.
+        let pool_min = number("MONONOKE_MYSQL_POOL_MIN", pool_max.min(2) as u64)? as usize;
         if pool_max == 0 || pool_min > pool_max {
             bail!(
                 "MONONOKE_MYSQL_POOL_MIN ({pool_min}) must not exceed MONONOKE_MYSQL_POOL_MAX ({pool_max}), which must not be 0"
@@ -885,6 +886,8 @@ mod tests {
 
     #[mononoke::test]
     fn opts_carry_the_connection_details() {
+        let settings = settings_from(&[("MONONOKE_MYSQL_POOL_MAX", "1")]).unwrap();
+        assert_eq!((settings.pool_min, settings.pool_max), (1, 1));
         let settings = settings_from(&[("MONONOKE_MYSQL_POOL_MAX", "5")]).unwrap();
         let key = key(false, false);
         let opts = build_opts(&settings, &key, "mononoke", "pw", Some(&key.database)).unwrap();

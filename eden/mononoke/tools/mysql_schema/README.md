@@ -99,7 +99,7 @@ environment variables:
 | `MONONOKE_MYSQL_TLS_MODE` | `disabled` (plaintext), `required` (encrypt without verifying the server), `verify-ca`, `verify-identity` | `verify-identity`; `required` for a loopback host when no CA is given |
 | `MONONOKE_MYSQL_TLS_CA` | PEM file with the CA certificates to trust instead of the system ones | none |
 | `MONONOKE_MYSQL_POOL_MAX` | most connections per pool | 50 |
-| `MONONOKE_MYSQL_POOL_MIN` | idle connections a pool keeps open | 2 |
+| `MONONOKE_MYSQL_POOL_MIN` | idle connections a pool keeps open | 2, or the maximum if smaller |
 | `MONONOKE_MYSQL_POOL_IDLE_TIMEOUT_MS` | how long further idle connections stay open | 60000 |
 | `MONONOKE_MYSQL_CONN_MAX_AGE_MS` | connections are replaced at this age; 0 for never | 1800000 |
 | `MONONOKE_MYSQL_CONNECT_TIMEOUT_MS` | time allowed to get a connection: waiting for a free one when the pool is at its limit, and opening a new one | 10000 |
