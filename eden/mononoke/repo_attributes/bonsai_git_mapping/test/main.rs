@@ -107,6 +107,47 @@ impl BonsaiGitMapping for CountedBonsaiGitMapping {
     }
 }
 
+/// A clone asks for the Git ids of every commit of a repo at once. On a
+/// MySQL server: SQLite takes at most 32766 values in a statement.
+#[cfg(all(not(fbcode_build), mononoke_test_mysql))]
+#[mononoke::fbinit_test]
+async fn test_get_100000_ids_on_mysql(fb: FacebookInit) -> Result<(), Error> {
+    let ctx = CoreContext::test_mock(fb);
+    let builder = SqlBonsaiGitMappingBuilder::with_sqlite_in_memory()?;
+    let mapping = builder.build(REPO_ZERO, RendezVousOptions::for_test());
+    let bcs_id = |n: u32| {
+        let mut bytes = [0xbc; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        mononoke_types::ChangesetId::from_bytes(bytes).unwrap()
+    };
+    let git_sha1 = |n: u32| {
+        let mut bytes = [0x67; 20];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        GitSha1::from_bytes(bytes).unwrap()
+    };
+    let stored = [7, 50_000, 99_999];
+    for n in stored {
+        let entry = BonsaiGitMappingEntry {
+            git_sha1: git_sha1(n),
+            bcs_id: bcs_id(n),
+        };
+        mapping.add(&ctx, entry).await?;
+    }
+
+    let by_bonsai = mapping
+        .get(&ctx, BonsaisOrGitShas::Bonsai((0..100_000).map(bcs_id).collect()))
+        .await?;
+    let by_git = mapping
+        .get(&ctx, BonsaisOrGitShas::GitSha1((0..100_000).map(git_sha1).collect()))
+        .await?;
+    for found in [by_bonsai, by_git] {
+        let mut found: Vec<_> = found.into_iter().map(|entry| entry.bcs_id).collect();
+        found.sort();
+        assert_eq!(found, stored.map(bcs_id).to_vec());
+    }
+    Ok(())
+}
+
 #[mononoke::fbinit_test]
 async fn test_add_and_get(fb: FacebookInit) -> Result<(), Error> {
     let ctx = CoreContext::test_mock(fb);
