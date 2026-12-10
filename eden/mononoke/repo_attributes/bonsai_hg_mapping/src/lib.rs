@@ -354,7 +354,10 @@ mononoke_queries! {
          WHERE repo_id = {repo_id}
            AND hg_cs_id IN {hg_cs_id}"
     }
+}
 
+#[cfg(fbcode_build)]
+mononoke_queries! {
     read SelectHgChangesetsByRange(repo_id: RepositoryId, hg_cs_min: &[u8], hg_cs_max: &[u8], limit: usize) -> (HgChangesetId) {
         "SELECT hg_cs_id
          FROM bonsai_hg_mapping
@@ -362,6 +365,28 @@ mononoke_queries! {
            AND hg_cs_id >= {hg_cs_min} AND hg_cs_id <= {hg_cs_max}
            LIMIT {limit}
         "
+    }
+}
+
+// Stock MySQL reads a wide range through the primary key, so without an
+// order the matches of a hash prefix come back in an order, and under the
+// limit a selection, that SQLite does not give.
+#[cfg(not(fbcode_build))]
+mononoke_queries! {
+    read SelectHgChangesetsByRange(repo_id: RepositoryId, hg_cs_min: &[u8], hg_cs_max: &[u8], limit: usize) -> (HgChangesetId) {
+        mysql("SELECT hg_cs_id
+         FROM bonsai_hg_mapping
+         WHERE repo_id = {repo_id}
+           AND hg_cs_id >= {hg_cs_min} AND hg_cs_id <= {hg_cs_max}
+           ORDER BY hg_cs_id
+           LIMIT {limit}
+        ")
+        sqlite("SELECT hg_cs_id
+         FROM bonsai_hg_mapping
+         WHERE repo_id = {repo_id}
+           AND hg_cs_id >= {hg_cs_min} AND hg_cs_id <= {hg_cs_max}
+           LIMIT {limit}
+        ")
     }
 }
 
