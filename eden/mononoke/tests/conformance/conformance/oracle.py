@@ -104,6 +104,8 @@ def roundtrip(
     """
     git, peer = ctx.git, ctx.peer
     want = snapshot(git, source)
+    # Whatever fsck says about the source, it may say about the copy.
+    known = git.fsck_report(source)[1]
     ctx.check(bool(want.refs), "harness bug: the corpus has no refs")
     git("-C", source, "remote", "add", "origin", repo.url)
     if corpus.lfs_objects and repo.lfs_url:
@@ -150,7 +152,7 @@ def roundtrip(
         )
     else:
         peer("clone", "--quiet", "--mirror", repo.url, copy, what="git clone --mirror")
-    peer.fsck(copy)
+    peer.fsck(copy, known)
     problems = differences(want, snapshot(peer, copy))
     if corpus.lfs_objects:
         if repo.lfs_url:

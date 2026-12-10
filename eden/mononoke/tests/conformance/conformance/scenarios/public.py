@@ -64,7 +64,6 @@ def _register(name: str, url: str, refs: dict[str, str], proxy: str | None) -> N
         )
         for ref, oid in refs.items():
             git("-C", source, "update-ref", ref, oid)
-        git.fsck(source)
         roundtrip(ctx, Corpus(b"", "", {}, ()), source, empty_repo(ctx, "public"))
 
     run.__doc__ = f"Round trip of {url} at pinned objects."

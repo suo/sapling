@@ -217,7 +217,8 @@ class Git:
 
     # -- common operations ------------------------------------------------
 
-    def fsck(self, repo: str) -> None:
+    def fsck_report(self, repo: str) -> tuple[int, list[str]]:
+        """Exit status and complaints of `git fsck --strict`."""
         res = self(
             "-C",
             repo,
@@ -227,15 +228,25 @@ class Git:
             "--no-progress",
             check=False,
         )
-        noise = [
+        complaints = [
             line
             for line in (res.out + res.err).splitlines()
             if line.strip() and not line.startswith(("Checking ", "notice:"))
         ]
-        if not res.ok or noise:
+        return res.rc, complaints
+
+    def fsck(self, repo: str, known: list[str] | None = None) -> None:
+        """Fail unless `git fsck --strict` is clean.
+
+        `known` lists complaints the source repository itself has (old
+        public histories are not all strict-clean); anything else fails.
+        """
+        rc, complaints = self.fsck_report(repo)
+        new = [line for line in complaints if line not in (known or [])]
+        if new or (rc != 0 and not complaints):
             raise ScenarioFailure(
-                f"[{self.alias}] git fsck --strict on {repo}: exit {res.rc}: "
-                + _tail("\n".join(noise))
+                f"[{self.alias}] git fsck --strict on {repo}: exit {rc}: "
+                + _tail("\n".join(new))
             )
 
     def clone(
