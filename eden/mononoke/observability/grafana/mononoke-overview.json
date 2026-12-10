@@ -1326,11 +1326,81 @@
           "range": true
         }
       ],
-      "description": "Successful queries that report telemetry, by shard, and the ten busiest of them. The servers export no SQL error count."
+      "description": "Successful queries that report telemetry, by shard, and the ten busiest of them. Not every code path reports its successful queries."
+    },
+    {
+      "type": "timeseries",
+      "id": 24,
+      "title": "SQL query errors per second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 54
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (shard) (rate(mononoke_sql_telemetry_error_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{shard}}",
+          "editorMode": "code",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "topk(10, sum by (query) (rate(mononoke_sql_telemetry_query_error_total{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "{{query}}",
+          "editorMode": "code",
+          "range": true
+        }
+      ],
+      "description": "Failed attempts at SQL queries, retried ones included, by shard, and the ten queries that fail most."
     },
     {
       "type": "row",
-      "id": 24,
+      "id": 25,
       "title": "Process",
       "collapsed": false,
       "gridPos": {
@@ -1343,7 +1413,7 @@
     },
     {
       "type": "timeseries",
-      "id": 25,
+      "id": 26,
       "title": "CPU",
       "datasource": {
         "type": "prometheus",
@@ -1402,7 +1472,7 @@
     },
     {
       "type": "timeseries",
-      "id": 26,
+      "id": 27,
       "title": "Resident memory",
       "datasource": {
         "type": "prometheus",
@@ -1460,7 +1530,7 @@
     },
     {
       "type": "timeseries",
-      "id": 27,
+      "id": 28,
       "title": "Open file descriptors",
       "datasource": {
         "type": "prometheus",
@@ -1529,7 +1599,7 @@
     },
     {
       "type": "timeseries",
-      "id": 28,
+      "id": 29,
       "title": "Threads and exported series",
       "datasource": {
         "type": "prometheus",
@@ -1593,8 +1663,91 @@
           "legendFormat": "series {{job}} {{instance}}",
           "editorMode": "code",
           "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "C",
+          "expr": "increase(mononoke_stats_backend_refused_stats_total{job=~\"$job\"}[$__rate_interval])",
+          "legendFormat": "stats refused at the series limit {{job}} {{instance}}",
+          "editorMode": "code",
+          "range": true
         }
       ]
+    },
+    {
+      "type": "row",
+      "id": 30,
+      "title": "Runtime",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 71
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 31,
+      "title": "Seconds since the runtime last aggregated stats",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 72
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "mononoke_stats_backend_seconds_since_aggregation{job=~\"$job\"}",
+          "legendFormat": "{{job}} {{instance}}",
+          "editorMode": "code",
+          "range": true
+        }
+      ],
+      "description": "The server's runtime aggregates stats every second. A value that keeps growing means the runtime is stalled although the process answers /healthz."
     }
   ]
 }

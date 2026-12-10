@@ -7,7 +7,20 @@
 # (--metrics-host-port). They assume the scrape jobs match job=~"mononoke.*";
 # adjust the selector and the thresholds to the deployment.
 #
+# Request and storage failures have two rules each:
+#   - "...Errors": more than a few percent fail, for 10 minutes. It fires
+#     11 to 15 minutes into a failure, sooner the larger the share that
+#     fails, and misses a failure shorter than 7 minutes.
+#   - "...Outage": more than half fail over 2 minutes. It fires within 3
+#     minutes of a total failure, and for one as short as 3 minutes.
+#
+# Most error counters appear in /metrics only once the first error has
+# happened. Prometheus cannot compute a rate from a series' first sample, so
+# the errors of the first scrape that shows them are not counted; a failure
+# that goes on is seen from the second scrape.
+#
 # Check with: promtool check rules alerts.yml
+# Test with:  promtool test rules alerts_test.yml
 
 groups:
   - name: mononoke-availability
@@ -21,6 +34,19 @@ groups:
           summary: "Mononoke target {{ $labels.instance }} cannot be scraped"
           description: "Prometheus has not been able to scrape {{ $labels.job }} on {{ $labels.instance }} for 5 minutes."
 
+      # MononokeTargetDown needs a target. This fires when there is none at
+      # all: the targets left service discovery, or the job was never set up.
+      # It cannot tell one job from another; for that, add a rule per job:
+      # absent(up{job="<name>"}).
+      - alert: MononokeTargetsMissing
+        expr: absent(up{job=~"mononoke.*"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus has no Mononoke target"
+          description: "No target of a job matching mononoke.* has been known to Prometheus for 5 minutes."
+
       - alert: MononokeRestarting
         expr: changes(process_start_time_seconds{job=~"mononoke.*"}[30m]) > 3
         labels:
@@ -29,19 +55,66 @@ groups:
           summary: "Mononoke on {{ $labels.instance }} keeps restarting"
           description: "{{ $labels.job }} on {{ $labels.instance }} started {{ $value }} times in 30 minutes."
 
+      # /healthz is answered by a thread of its own and says only that the
+      # process is alive. The runtime that serves requests aggregates stats
+      # every second; when it stops doing so it is not serving either.
+      - alert: MononokeRuntimeStalled
+        expr: mononoke_stats_backend_seconds_since_aggregation{job=~"mononoke.*"} > 60
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Mononoke on {{ $labels.instance }} is alive but its runtime is stalled"
+          description: "The runtime of {{ $labels.job }} on {{ $labels.instance }} last ran its once-a-second stats task {{ $value | humanizeDuration }} ago."
+
   - name: mononoke-requests
     rules:
+      # A SLAPI request that fails once its response has begun (most storage
+      # failures do) keeps its 200 status and counts as failure_mid_response,
+      # not as failure_5xx. Either series may not exist yet, hence the "or".
       - alert: MononokeSlapiServerErrors
         expr: |
-          sum by (job) (rate(mononoke_edenapi_request_method_failure_5xx_total{job=~"mononoke.*"}[5m]))
+          (
+              (
+                sum by (job) (rate(mononoke_edenapi_request_method_failure_5xx_total{job=~"mononoke.*"}[5m]))
+                or sum by (job) (rate(mononoke_edenapi_request_method_failure_mid_response_total{job=~"mononoke.*"}[5m])) * 0
+              )
+            +
+              (
+                sum by (job) (rate(mononoke_edenapi_request_method_failure_mid_response_total{job=~"mononoke.*"}[5m]))
+                or sum by (job) (rate(mononoke_edenapi_request_method_failure_5xx_total{job=~"mononoke.*"}[5m])) * 0
+              )
+          )
             / sum by (job) (rate(mononoke_edenapi_request_method_requests_total{job=~"mononoke.*"}[5m]))
             > 0.05
         for: 10m
         labels:
           severity: critical
         annotations:
-          summary: "More than 5% of Sapling (SLAPI) requests fail with a server error"
-          description: "{{ $value | humanizePercentage }} of SLAPI requests to {{ $labels.job }} returned 5xx over 5 minutes."
+          summary: "More than 5% of Sapling (SLAPI) requests fail in the server"
+          description: "{{ $value | humanizePercentage }} of SLAPI requests to {{ $labels.job }} returned 5xx or failed after their status line was sent, over 5 minutes."
+
+      - alert: MononokeSlapiOutage
+        expr: |
+          (
+              (
+                sum by (job) (rate(mononoke_edenapi_request_method_failure_5xx_total{job=~"mononoke.*"}[2m]))
+                or sum by (job) (rate(mononoke_edenapi_request_method_failure_mid_response_total{job=~"mononoke.*"}[2m])) * 0
+              )
+            +
+              (
+                sum by (job) (rate(mononoke_edenapi_request_method_failure_mid_response_total{job=~"mononoke.*"}[2m]))
+                or sum by (job) (rate(mononoke_edenapi_request_method_failure_5xx_total{job=~"mononoke.*"}[2m])) * 0
+              )
+          )
+            / sum by (job) (rate(mononoke_edenapi_request_method_requests_total{job=~"mononoke.*"}[2m]))
+            > 0.5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than half of Sapling (SLAPI) requests fail in the server"
+          description: "{{ $value | humanizePercentage }} of SLAPI requests to {{ $labels.job }} returned 5xx or failed after their status line was sent, over 2 minutes."
 
       - alert: MononokeGitServerErrors
         expr: |
@@ -55,18 +128,20 @@ groups:
           summary: "More than 5% of git requests fail with a server error"
           description: "{{ $value | humanizePercentage }} of git requests to {{ $labels.job }} returned 5xx over 5 minutes."
 
-      - alert: MononokeSlapiFailedResponses
+      - alert: MononokeGitOutage
         expr: |
-          sum by (job) (rate(mononoke_edenapi_request_method_failure_mid_response_total{job=~"mononoke.*"}[5m]))
-            / sum by (job) (rate(mononoke_edenapi_request_method_requests_total{job=~"mononoke.*"}[5m]))
-            > 0.05
-        for: 10m
+          sum by (job) (rate(mononoke_git_request_method_failure_5xx_total{job=~"mononoke.*"}[2m]))
+            / sum by (job) (rate(mononoke_git_request_method_requests_total{job=~"mononoke.*"}[2m]))
+            > 0.5
+        for: 1m
         labels:
-          severity: warning
+          severity: critical
         annotations:
-          summary: "More than 5% of Sapling (SLAPI) responses fail after their status line was sent"
-          description: "{{ $value | humanizePercentage }} of SLAPI responses from {{ $labels.job }} started with a success status and then carried an error. These do not count as 5xx."
+          summary: "More than half of git requests fail with a server error"
+          description: "{{ $value | humanizePercentage }} of git requests to {{ $labels.job }} returned 5xx over 2 minutes."
 
+      # A clone or fetch that fails while its packfile is sent keeps its 200
+      # status. It is counted here, not as failure_5xx.
       - alert: MononokeGitPackfileErrors
         expr: |
           sum by (job) (rate(mononoke_git_request_packfile_read_error_total{job=~"mononoke.*"}[5m]))
@@ -77,7 +152,19 @@ groups:
           severity: critical
         annotations:
           summary: "More than 5% of git clones and fetches fail while the packfile is sent"
-          description: "{{ $value | humanizePercentage }} of git clones and fetches from {{ $labels.job }} failed after their status line was sent. These do not count as 5xx."
+          description: "{{ $value | humanizePercentage }} of git clones and fetches from {{ $labels.job }} failed after their status line was sent, over 5 minutes."
+
+      - alert: MononokeGitPackfileOutage
+        expr: |
+          sum by (job) (rate(mononoke_git_request_packfile_read_error_total{job=~"mononoke.*"}[2m]))
+            / sum by (job) (rate(mononoke_git_request_method_requests_total{job=~"mononoke.*", method=~"clone|pull"}[2m]))
+            > 0.5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than half of git clones and fetches fail while the packfile is sent"
+          description: "{{ $value | humanizePercentage }} of git clones and fetches from {{ $labels.job }} failed after their status line was sent, over 2 minutes."
 
       - alert: MononokeLfsServerErrors
         expr: |
@@ -91,6 +178,18 @@ groups:
           summary: "More than 5% of LFS requests fail with a server error"
           description: "{{ $value | humanizePercentage }} of LFS requests to {{ $labels.job }} returned 5xx over 5 minutes."
 
+      - alert: MononokeLfsOutage
+        expr: |
+          sum by (job) (rate(mononoke_lfs_request_failure_5xx_total{job=~"mononoke.*"}[2m]))
+            / sum by (job) (rate(mononoke_lfs_request_requests_total{job=~"mononoke.*"}[2m]))
+            > 0.5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than half of LFS requests fail with a server error"
+          description: "{{ $value | humanizePercentage }} of LFS requests to {{ $labels.job }} returned 5xx over 2 minutes."
+
       - alert: MononokeScsInternalErrors
         expr: |
           sum by (job) (rate(mononoke_scs_server_total_request_internal_failure_total{job=~"mononoke.*"}[5m]))
@@ -102,6 +201,18 @@ groups:
         annotations:
           summary: "More than 5% of source control service requests fail internally"
           description: "{{ $value | humanizePercentage }} of SCS requests to {{ $labels.job }} failed with an internal error over 5 minutes."
+
+      - alert: MononokeScsOutage
+        expr: |
+          sum by (job) (rate(mononoke_scs_server_total_request_internal_failure_total{job=~"mononoke.*"}[2m]))
+            / sum by (job) (rate(mononoke_scs_server_total_request_start_total{job=~"mononoke.*"}[2m]))
+            > 0.5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than half of source control service requests fail internally"
+          description: "{{ $value | humanizePercentage }} of SCS requests to {{ $labels.job }} failed with an internal error over 2 minutes."
 
       - alert: MononokeSlapiSlowRequests
         expr: |
@@ -147,6 +258,38 @@ groups:
           summary: "Blobstore {{ $labels.blobstore }} is failing"
           description: "{{ $value | humanizePercentage }} of reads and writes of blobstore {{ $labels.blobstore }} from {{ $labels.job }} failed over 5 minutes."
 
+      - alert: MononokeBlobstoreOutage
+        expr: |
+          (
+            sum by (job, blobstore) (rate(mononoke_blobstore_get_err_total{job=~"mononoke.*"}[2m]))
+            + sum by (job, blobstore) (rate(mononoke_blobstore_put_err_total{job=~"mononoke.*"}[2m]))
+          )
+            / (
+              sum by (job, blobstore) (rate(mononoke_blobstore_get_total{job=~"mononoke.*"}[2m]))
+              + sum by (job, blobstore) (rate(mononoke_blobstore_put_total{job=~"mononoke.*"}[2m]))
+            )
+            > 0.5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Blobstore {{ $labels.blobstore }} is down"
+          description: "{{ $value | humanizePercentage }} of reads and writes of blobstore {{ $labels.blobstore }} from {{ $labels.job }} failed over 2 minutes."
+
+      # Failed attempts at SQL queries, retried ones included. The servers do
+      # not count the queries that succeed in every code path, so this is a
+      # rate, not a share: set the threshold from what the deployment shows
+      # when healthy. Request failures page through the rules above; this
+      # says where to look.
+      - alert: MononokeSqlErrors
+        expr: sum by (job, shard) (rate(mononoke_sql_telemetry_error_total{job=~"mononoke.*"}[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SQL queries against {{ $labels.shard }} are failing"
+          description: "{{ $labels.job }} has seen {{ $value | humanize }} failed SQL query attempts per second against {{ $labels.shard }} over 5 minutes."
+
   - name: mononoke-process
     rules:
       - alert: MononokeFileDescriptorsNearLimit
@@ -158,10 +301,10 @@ groups:
           summary: "Mononoke on {{ $labels.instance }} is close to its file descriptor limit"
           description: "{{ $labels.job }} on {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its file descriptors."
 
-      - alert: MononokeMetricsSeriesDropped
-        expr: increase(mononoke_stats_backend_dropped_series_total{job=~"mononoke.*"}[1h]) > 0
+      - alert: MononokeMetricsRefused
+        expr: increase(mononoke_stats_backend_refused_stats_total{job=~"mononoke.*"}[1h]) > 0
         labels:
           severity: warning
         annotations:
-          summary: "Mononoke on {{ $labels.instance }} stopped exporting new metrics"
-          description: "{{ $labels.job }} on {{ $labels.instance }} reached --metrics-max-series; stats created since are not exported. Look for a stat with unbounded names, or raise the limit."
+          summary: "Mononoke on {{ $labels.instance }} is not exporting some metrics"
+          description: "{{ $labels.job }} on {{ $labels.instance }} reached --metrics-max-series, or the half of it that per-repository series may use; stats created since are not exported. Look for a stat with unbounded names, or raise the limit."
