@@ -17,7 +17,7 @@ run, and how far it reaches, is under [What is checked](#what-is-checked).
 | `knobs/` | The production JustKnobs file, the checker that proves it complete, and why each value was chosen (`KNOBS.md`). |
 | `config/` | `render_config.py`: renders and validates the config bundle the servers load. |
 | `image/` | The Containerfile for the server and tools images, and the tools that go into them. |
-| `chart/mononoke/` | The Helm chart; `values/local.yaml`, `gke.yaml`, `eks.yaml`, `small.yaml`. |
+| `chart/mononoke/` | The Helm chart; `values/local.yaml`, `gke.yaml`, `gke-private.yaml`, `eks.yaml`, `small.yaml`. |
 | `terraform/gcp`, `terraform/aws` | The cluster, database, bucket, identities, DNS and certificate. |
 | `clients/` | What a user configures: `git`, `git-lfs` and `sl`. |
 | `local/` | Running it on one machine: the real servers from a rendered bundle (`smoke.sh`), and the chart's manifests under podman or kind. |
@@ -142,7 +142,9 @@ Decide, or have at hand:
    balancer with a certificate the cloud manages and a request limit.
    `network`: one passthrough load balancer per server; you bring a
    certificate that clients trust, and the servers' own limit on failed
-   logins applies.
+   logins applies. `internal` (GCP): as `network`, with private addresses
+   only; see
+   [Private mode](#private-mode-nothing-reachable-from-the-internet).
 8. Who gets access: the identities for the ACL, and how they log in.
 9. A scratch run of the restore procedure in `RECOVERY.md`, before real
    repositories go in. It has never been run.
@@ -367,6 +369,234 @@ listed: into the servers from the load balancer (or, with passthrough load
 balancers, from anywhere) and from the monitoring namespace; out of them to
 DNS, the database, and port 443 of public addresses, where the object store
 and identity services are. Give the chart a namespace of its own.
+
+## Private mode: nothing reachable from the internet
+
+For a deployment on Google Cloud that may have no address on the internet
+at all. Three settings of the `gcp` module make it, and
+`terraform/gcp/examples/private.tfvars` has all three. Each also works
+alone.
+
+| Setting | What it gives |
+|---|---|
+| `load_balancer = "internal"` | One internal passthrough load balancer per server, on a private address of the node subnet that Terraform reserves. There is no global address, managed certificate, request limit policy or public DNS record. The three host names are in a private Cloud DNS zone that only the deployment's network sees, and the servers end TLS with a certificate you supply. |
+| `control_plane_access = "dns"` | The Kubernetes API has no public address. `kubectl` and `helm` reach it by the cluster's DNS name, from anywhere: Google admits a caller by its IAM identity, then Kubernetes RBAC applies. Client certificates and service account tokens are not accepted there. The API's private address admits the nodes and pods. |
+| `enable_nat = false` | No NAT gateway. Nodes and pods reach Google's APIs through Private Google Access, and nothing on the internet. |
+
+In every mode the nodes have no external address, the database has a
+private address only, and the bucket refuses public access.
+
+None of this has been applied. `terraform/check.sh` shows, with mocked
+providers, that the module asks for nothing with an external address in
+this mode; `chart/check.sh` renders it, and what the chart refuses in it.
+The certificate and client commands below were run against real servers on
+one machine, with the three names on loopback addresses, which is what the
+port-forwards at the end give. `kubectl`, the load balancers and the DNS
+zone were not part of any run.
+
+The sections above apply, with these differences.
+
+### Before the first apply
+
+- `domain` is a domain of the deployment's own, such as
+  `scm.internal.example.com`. The module makes a private zone for it, with
+  the three records: nothing is created by hand, and no certificate waits
+  for DNS. Inside the network that zone answers for every name under the
+  domain, so do not give it a domain that holds other names. `dns_zone`
+  stays unset.
+- There are no `control_plane_authorized_cidrs` to list. Whoever runs
+  `kubectl` or `helm` needs the IAM permission `container.clusters.connect`
+  in the project, beside the roles that say what they may do in the
+  cluster. To see whether a role has it:
+
+  ```sh
+  gcloud iam roles describe roles/container.developer --format='value(includedPermissions)' \
+      | tr ';' '\n' | grep -x container.clusters.connect
+  ```
+
+  `kubectl` gets its credentials from `gcloud` through
+  `gke-gcloud-auth-plugin`, which must be installed.
+- Without NAT the cluster fetches nothing from the internet. That rules
+  out images from registries other than Artifact Registry; `import-git`
+  from a public Git host (import from a host inside the network, or fill a
+  Git repo with `git push`); and `auth.oidc` with an issuer outside Google,
+  whose keys the servers could not fetch.
+- `load_balancer_rate_limit` has no effect: there is no application load
+  balancer to carry it. Clients keep their addresses, and the servers'
+  own limit on failed logins applies.
+- The size is that of `small.tfvars`; `private.tfvars` has its arithmetic
+  (about $300 a month before usage, an estimate).
+
+### Create the infrastructure
+
+As above, from `examples/private.tfvars`. Terraform talks to Google's APIs
+and never to the cluster, so it runs from anywhere. In the outputs,
+`kubeconfig_command` ends in `--dns-endpoint`, `cluster_dns_endpoint` is
+the name it uses, `dns_records` and `load_balancer_addresses` hold private
+addresses, and `certificate` is null.
+
+### Reach the cluster
+
+```sh
+$(terraform output -raw kubeconfig_command)
+kubectl get nodes
+```
+
+The kubeconfig names the cluster's DNS endpoint. Every request carries the
+caller's Google credentials, and no source address is checked, so this
+works from a laptop, from CI, and through an HTTPS proxy (`HTTPS_PROXY`).
+
+### Push the images
+
+As in [Build the images](#build-the-images): the registry is Artifact
+Registry in the project, which admits callers by IAM from wherever the
+images are built. The nodes pull from it without NAT. Every image the
+cluster runs has to be there; the chart's two are.
+
+### The servers' certificate
+
+Clients connect to the servers themselves, so the certificate must be one
+they trust, for the three names. With a CA of your own:
+
+```sh
+domain=scm.internal.example.com
+
+# The CA. It can sign only names under the domain.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+    -subj "/CN=Source control CA for $domain" -keyout ca.key -out ca.crt \
+    -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "nameConstraints=critical,permitted;DNS:$domain"
+
+# The servers' key and certificate, for the three names.
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -subj "/CN=git.$domain" -keyout tls.key -out tls.csr
+printf '%s\n' "subjectAltName=DNS:sl.$domain,DNS:git.$domain,DNS:lfs.$domain" \
+    "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature" \
+    "extendedKeyUsage=serverAuth" > tls.ext
+openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+    -days 397 -extfile tls.ext -out tls.crt
+openssl verify -CAfile ca.crt tls.crt
+
+kubectl -n mononoke create secret generic mononoke-tls \
+    --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
+```
+
+Keep `ca.key` off the cluster and off shared machines; `ca.crt` goes to
+every client. The certificate lasts 397 days: sign a new one with the same
+CA before it ends, replace the Secret and restart the servers
+([Rotate a secret](#rotate-a-secret)). Clients need nothing new then.
+
+What each client must be told, with the path of `ca.crt`
+(`clients/README.md` has the same for users):
+
+```sh
+# git, and git-lfs, which reads git's setting
+git config --global http.https://git.$domain/.sslCAInfo /path/to/ca.crt
+git config --global http.https://lfs.$domain/.sslCAInfo /path/to/ca.crt
+# or for one command: git -c http.sslCAInfo=/path/to/ca.crt clone ...
+
+# sl: in the saplingrc of clients/
+#   [web]
+#   cacerts = /path/to/ca.crt
+
+curl --cacert /path/to/ca.crt https://git.$domain/health_check
+```
+
+A client without the setting refuses the servers.
+
+### Install the chart
+
+`values/gke-private.yaml` goes after `gke.yaml`:
+
+```sh
+helm upgrade --install mononoke chart/mononoke -n mononoke \
+    -f chart/mononoke/values/gke.yaml -f chart/mononoke/values/gke-private.yaml \
+    -f chart/mononoke/values/small.yaml \
+    -f tf.values.json -f bundle.values.json \
+    --set image.digest=$(cat server.digest) \
+    --set toolsImage.repository=$REPO --set toolsImage.digest=$(cat full.digest) \
+    --atomic --timeout 20m
+helm -n mononoke test mononoke
+kubectl -n mononoke get svc     # each Service shows its reserved private address
+```
+
+In this mode the chart refuses to render an Ingress, `tls.mode
+loadBalancer`, the names of a request limit or TLS policy for an
+application load balancer, a Service of type LoadBalancer without the
+annotation that makes its load balancer internal, and a network policy
+that admits every address.
+
+### How clients reach the servers
+
+- From inside the network, by name: `https://git.DOMAIN/...` and the
+  others resolve to the load balancers' private addresses, for virtual
+  machines and for pods.
+- From the node and pod ranges, and from the ranges in
+  `internal_client_cidrs`: other subnets, and networks connected to this
+  one by VPN, Interconnect or peering. Both the cluster's firewall rules
+  and the chart's network policy admit those ranges and no others.
+  Networks outside this one do not see the private zone: forward the
+  domain to Cloud DNS from their resolvers, or create the three records
+  there from `dns_records`.
+- From the cluster's region. For clients in other regions of the network,
+  add the annotation named in `values/gke-private.yaml`.
+- Pods of the same cluster are admitted by a selector, not by an address
+  range: `values/gke-private.yaml` shows how to let a namespace in.
+- Each client is told about the CA, as above, and logs in with its token.
+
+### Test from outside the network
+
+`kubectl port-forward` carries a connection through the Kubernetes API to
+one pod. With the three names on three loopback addresses, clients on a
+machine outside the network use the URLs and the certificate that clients
+inside it do (Linux; the first two commands need root, once):
+
+```sh
+sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
+printf '%s\n' "127.0.0.2 sl.$domain" "127.0.0.3 git.$domain" "127.0.0.4 lfs.$domain" \
+    | sudo tee -a /etc/hosts
+
+kubectl -n mononoke port-forward --address 127.0.0.2 svc/mononoke-mononoke 443:443 &
+kubectl -n mononoke port-forward --address 127.0.0.3 svc/mononoke-git-server 443:443 &
+kubectl -n mononoke port-forward --address 127.0.0.4 svc/mononoke-lfs-server 443:443 &
+
+curl --cacert ca.crt https://git.$domain/health_check       # I_AM_ALIVE
+git ls-remote https://git.$domain/repos/git/ro/REPO.git
+sl clone --configfile saplingrc mononoke://sl.$domain/REPO
+```
+
+Port 443 matters for LFS: the LFS server hands out links to
+`https://lfs.DOMAIN/`. Without root, forward to high ports and tell each
+command where the name is (`curl --resolve git.$domain:8444:127.0.0.1`,
+`git -c http.curloptResolve=git.$domain:8444:127.0.0.1` with git 2.37 or
+later): enough for a first `git clone` and `git push`, not for LFS or `sl`.
+
+The conformance harness (`eden/mononoke/tests/conformance`) runs its
+clients in containers on the host's network, which see the forwards and
+the hosts entries. Start from `targets/mononoke-token.example.toml`: the
+URLs are the deployment's own, `ca_file` under `[tls]` is `ca.crt`, the
+repositories are created beforehand and listed under `[repos]`, and
+`[hooks]` is left out.
+
+What this path does not exercise:
+
+- the load balancers: their forwarding rules and health checks, the
+  firewall rules the cluster makes for them, and the addresses and names
+  in the private zone;
+- the network policy of the serving ports, as a forwarded connection
+  arrives inside the pod;
+- the servers' limit on failed logins by client address: every forwarded
+  client has the pod's own loopback address. A test that logs in wrongly
+  on purpose reaches the limit for all of them: set `auth.failedLoginLimit`
+  to 0 while it runs;
+- more than one replica: a forward stays on one pod and ends with it, so
+  restarts and the loss of a pod cannot be judged through it;
+- speed: everything crosses the Kubernetes API.
+
+Only a client on a virtual machine of the network, outside the cluster,
+goes through a load balancer. A pod of the cluster that connects to a load
+balancer's address is handed to the servers' pods directly.
 
 ## Add a repo
 

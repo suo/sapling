@@ -7,6 +7,20 @@ stock `git` and `sl`.
 A token is a password. Keep it out of files other users can read, out of
 URLs and out of command lines, where it ends up in shell history and logs.
 
+## A certificate from a private CA
+
+Where the servers' certificate comes from the deployment's own certificate
+authority, its operator hands out the CA's certificate, `ca.crt`. Tell each
+client where it is, once; without that the client refuses the servers.
+
+```sh
+# git, and git-lfs, which reads git's setting
+git config --global http.https://git.example.com/.sslCAInfo /path/to/ca.crt
+git config --global http.https://lfs.example.com/.sslCAInfo /path/to/ca.crt
+```
+
+For `sl`, uncomment `[web]` and `cacerts` in `saplingrc`.
+
 ## git
 
 The token is the password; the user name can be anything. Let git keep it
