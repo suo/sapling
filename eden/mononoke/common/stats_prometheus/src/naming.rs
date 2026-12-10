@@ -88,6 +88,14 @@ pub const LABEL_RULES: &[LabelRule] = &[
     },
     // SQL queries, by shard and query.
     LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.error.query.{query}",
+        metric: "mononoke.sql_telemetry.query.error",
+    },
+    LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.error",
+        metric: "mononoke.sql_telemetry.error",
+    },
+    LabelRule {
         template: "mononoke.sql_telemetry.{shard*}.success.query.{query}",
         metric: "mononoke.sql_telemetry.query.success",
     },
@@ -114,6 +122,120 @@ pub const LABEL_RULES: &[LabelRule] = &[
     LabelRule {
         template: "mononoke.sql_telemetry.{shard*}.{query}.{error}.retry_attempts",
         metric: "mononoke.sql_telemetry.query.retry_attempts",
+    },
+    // Per-repository stats. A label keeps repositories whose names differ
+    // only in punctuation apart, which the mapping of names would not.
+    LabelRule {
+        template: "mononoke.pushrebase.{repo*}.baseline_replay.{mode}.{outcome}",
+        metric: "mononoke.pushrebase.repo.baseline_replay",
+    },
+    LabelRule {
+        template: "mononoke.pushrebase.{repo*}.baseline_resolution_source.{source}",
+        metric: "mononoke.pushrebase.repo.baseline_resolution_source",
+    },
+    LabelRule {
+        template: "mononoke.pushrebase.{repo*}.far_root_manifest_check.{outcome}",
+        metric: "mononoke.pushrebase.repo.far_root_manifest_check",
+    },
+    LabelRule {
+        template: "mononoke.pushrebase.{repo*}.{@stat}",
+        metric: "mononoke.pushrebase.repo.{stat}",
+    },
+    LabelRule {
+        template: "mononoke.bookmark_saturation.{repo*}.{@stat}",
+        metric: "mononoke.bookmark_saturation.repo.{stat}",
+    },
+    LabelRule {
+        template: "mononoke.repo_client.push_hook_failure.{repo*}.{hook}",
+        metric: "mononoke.repo_client.repo.push_hook_failure",
+    },
+    LabelRule {
+        template: "mononoke.repo_client.push_success.{repo*}",
+        metric: "mononoke.repo_client.repo.push_success",
+    },
+    LabelRule {
+        template: "mononoke.repo_client.push_conflicts.{repo*}",
+        metric: "mononoke.repo_client.repo.push_conflicts",
+    },
+    LabelRule {
+        template: "mononoke.repo_client.push_error.{repo*}",
+        metric: "mononoke.repo_client.repo.push_error",
+    },
+    LabelRule {
+        template: "mononoke.unbundle.processed.{repo*}.{@stat}",
+        metric: "mononoke.unbundle.processed.repo.{stat}",
+    },
+    LabelRule {
+        template: "mononoke.unbundle.resolver.{repo*}.{@stat}",
+        metric: "mononoke.unbundle.resolver.repo.{stat}",
+    },
+    LabelRule {
+        template: "mononoke.warm_bookmarks_cache.{repo*}.event_router_subscription_failure_count.{reason}",
+        metric: "mononoke.warm_bookmarks_cache.repo.event_router_subscription_failure_count",
+    },
+    LabelRule {
+        template: "mononoke.warm_bookmarks_cache.{repo*}.event_router_full_refresh_count.{reason}",
+        metric: "mononoke.warm_bookmarks_cache.repo.event_router_full_refresh_count",
+    },
+    LabelRule {
+        template: "mononoke.warm_bookmarks_cache.{repo*}.{@stat}",
+        metric: "mononoke.warm_bookmarks_cache.repo.{stat}",
+    },
+    LabelRule {
+        template: "mononoke.app.repo.stats.{repo*}.objects.count",
+        metric: "mononoke.app.repo.stats.objects_count",
+    },
+    LabelRule {
+        template: "mononoke.trees.{repo*}.upload_augmented_manifests_{@stat}",
+        metric: "mononoke.trees.repo.upload_augmented_manifests_{stat}",
+    },
+    LabelRule {
+        template: "mononoke.hgmanifest_retirement.{repo*}.{@stat}.{switch}",
+        metric: "mononoke.hgmanifest_retirement.repo.{stat}",
+    },
+    LabelRule {
+        template: "mononoke.git.server.{repo*}.active_requests",
+        metric: "mononoke.git.server.repo.active_requests",
+    },
+    LabelRule {
+        template: "mononoke.git.server.{repo*}.estimated_memory_bytes",
+        metric: "mononoke.git.server.repo.estimated_memory_bytes",
+    },
+    LabelRule {
+        template: "mononoke.cas_client.{repo*}.small_blobs.uploaded_bytes",
+        metric: "mononoke.cas_client.repo.small_blobs_uploaded_bytes",
+    },
+    LabelRule {
+        template: "mononoke.cas_client.{repo*}.large_blobs.uploaded_bytes",
+        metric: "mononoke.cas_client.repo.large_blobs_uploaded_bytes",
+    },
+    LabelRule {
+        template: "mononoke.cas_client.{repo*}.uploaded_bytes",
+        metric: "mononoke.cas_client.repo.uploaded_bytes",
+    },
+    LabelRule {
+        template: "mononoke.commit_rate_limit.{repo*}.{limit}.{@stat}",
+        metric: "mononoke.commit_rate_limit.repo.{stat}",
+    },
+    LabelRule {
+        template: "mononoke.hg_manifest_read_check.{repo*}.unlabelled_reads",
+        metric: "mononoke.hg_manifest_read_check.repo.unlabelled_reads",
+    },
+    LabelRule {
+        template: "mononoke.hg_manifest_read_check.{repo*}.labelled_reads.{label}",
+        metric: "mononoke.hg_manifest_read_check.repo.labelled_reads",
+    },
+    LabelRule {
+        template: "mononoke.hg_manifest_read_check.{repo*}.writes.{label}.{operation}",
+        metric: "mononoke.hg_manifest_read_check.repo.writes",
+    },
+    LabelRule {
+        template: "mononoke.derived_data.hg_augmented_manifests.{repo*}.{@stat}",
+        metric: "mononoke.derived_data.hg_augmented_manifests.repo.{stat}",
+    },
+    LabelRule {
+        template: "mononoke.api.staleness.secs.{repo_id}.{bookmark*}",
+        metric: "mononoke.api.staleness.secs",
     },
     // Batched lookups and caches, by name.
     LabelRule {
@@ -268,15 +390,141 @@ mod tests {
 
     #[mononoke::test]
     fn unmatched_stats_keep_dynamic_parts_in_the_name() {
-        let resolved = resolve("mononoke.pushrebase.my-repo.commits_rebased");
-        assert_eq!(
-            resolved.metric,
-            "mononoke_pushrebase_my_repo_commits_rebased"
-        );
+        let resolved = resolve("mononoke.hooks.my-hook.invalid_message");
+        assert_eq!(resolved.metric, "mononoke_hooks_my_hook_invalid_message");
         assert!(resolved.labels.is_empty());
-        assert_eq!(
-            resolved.origin,
-            "mononoke.pushrebase.my-repo.commits_rebased"
+        assert_eq!(resolved.origin, "mononoke.hooks.my-hook.invalid_message");
+    }
+
+    #[mononoke::test]
+    fn repositories_are_labels() {
+        let check = |stat: &str, metric: &str, labels: &[(&'static str, &str)]| {
+            let resolved = resolve(stat);
+            let expected: Labels = labels
+                .iter()
+                .map(|(name, value)| (*name, value.to_string()))
+                .collect();
+            assert_eq!(
+                (resolved.metric.as_str(), &resolved.labels),
+                (metric, &expected),
+                "{stat}"
+            );
+        };
+        // Names that the name mapping alone would merge stay apart.
+        for repo in ["team-a", "team_a", "team.a", "org/team a"] {
+            check(
+                &format!("mononoke.pushrebase.{repo}.commits_rebased"),
+                "mononoke_pushrebase_repo_commits_rebased",
+                &[("repo", repo)],
+            );
+        }
+        check(
+            "mononoke.pushrebase.r.baseline_replay.fork_point.ok",
+            "mononoke_pushrebase_repo_baseline_replay",
+            &[("repo", "r"), ("mode", "fork_point"), ("outcome", "ok")],
+        );
+        check(
+            "mononoke.bookmark_saturation.r.bookmark_move_success_duration_ns",
+            "mononoke_bookmark_saturation_repo_bookmark_move_success_duration_ns",
+            &[("repo", "r")],
+        );
+        check(
+            "mononoke.repo_client.push_success.my.repo",
+            "mononoke_repo_client_repo_push_success",
+            &[("repo", "my.repo")],
+        );
+        check(
+            "mononoke.repo_client.push_hook_failure.r.limit_filesize",
+            "mononoke_repo_client_repo_push_hook_failure",
+            &[("repo", "r"), ("hook", "limit_filesize")],
+        );
+        check(
+            "mononoke.unbundle.resolver.r.total_unbundles",
+            "mononoke_unbundle_resolver_repo_total_unbundles",
+            &[("repo", "r")],
+        );
+        check(
+            "mononoke.warm_bookmarks_cache.r.max_staleness_secs",
+            "mononoke_warm_bookmarks_cache_repo_max_staleness_secs",
+            &[("repo", "r")],
+        );
+        check(
+            "mononoke.warm_bookmarks_cache.r.event_router_full_refresh_count.lagging",
+            "mononoke_warm_bookmarks_cache_repo_event_router_full_refresh_count",
+            &[("repo", "r"), ("reason", "lagging")],
+        );
+        check(
+            "mononoke.warm_bookmarks_cache.global_max_staleness_secs",
+            "mononoke_warm_bookmarks_cache_global_max_staleness_secs",
+            &[],
+        );
+        check(
+            "mononoke.app.repo.stats.r.objects.count",
+            "mononoke_app_repo_stats_objects_count",
+            &[("repo", "r")],
+        );
+        check(
+            "mononoke.trees.r.upload_augmented_manifests_build_ms",
+            "mononoke_trees_repo_upload_augmented_manifests_build_ms",
+            &[("repo", "r")],
+        );
+        check(
+            "mononoke.trees.trees_batch_keys_requested",
+            "mononoke_trees_trees_batch_keys_requested",
+            &[],
+        );
+        check(
+            "mononoke.hgmanifest_retirement.r.switch_forced_on.scm/mononoke:read_from_augmented",
+            "mononoke_hgmanifest_retirement_repo_switch_forced_on",
+            &[
+                ("repo", "r"),
+                ("switch", "scm/mononoke:read_from_augmented"),
+            ],
+        );
+        check(
+            "mononoke.git.server.r.active_requests",
+            "mononoke_git_server_repo_active_requests",
+            &[("repo", "r")],
+        );
+        check(
+            "mononoke.git.server.lfs_redirect.redirect_issued",
+            "mononoke_git_server_lfs_redirect_redirect_issued",
+            &[],
+        );
+        check(
+            "mononoke.cas_client.r.small_blobs.uploaded_bytes",
+            "mononoke_cas_client_repo_small_blobs_uploaded_bytes",
+            &[("repo", "r")],
+        );
+        check(
+            "mononoke.commit_rate_limit.r.daily.public_hit",
+            "mononoke_commit_rate_limit_repo_public_hit",
+            &[("repo", "r"), ("limit", "daily")],
+        );
+        check(
+            "mononoke.hg_manifest_read_check.r.writes.tree.put",
+            "mononoke_hg_manifest_read_check_repo_writes",
+            &[("repo", "r"), ("label", "tree"), ("operation", "put")],
+        );
+        check(
+            "mononoke.derived_data.hg_augmented_manifests.r.stored_root",
+            "mononoke_derived_data_hg_augmented_manifests_repo_stored_root",
+            &[("repo", "r")],
+        );
+        check(
+            "mononoke.api.staleness.secs.7.releases/v1.2",
+            "mononoke_api_staleness_secs",
+            &[("repo_id", "7"), ("bookmark", "releases/v1.2")],
+        );
+        check(
+            "mononoke.sql_telemetry.xdb.main.error",
+            "mononoke_sql_telemetry_error",
+            &[("shard", "xdb.main")],
+        );
+        check(
+            "mononoke.sql_telemetry.main.error.query.SelectFilenode",
+            "mononoke_sql_telemetry_query_error",
+            &[("shard", "main"), ("query", "SelectFilenode")],
         );
     }
 

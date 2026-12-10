@@ -523,12 +523,17 @@ fn dynamic_components_become_labels_for_known_families() {
             .add_value(requests);
     }
     manager
-        .create_timeseries(
-            "mononoke.pushrebase.repo \"x\"\n.commits_rebased",
-            &[Sum],
-            &[],
-        )
+        .create_timeseries("mononoke.hooks.my \"hook\"\n.invalid_message", &[Sum], &[])
         .add_value(1);
+    for (repo, pushes) in [("team-a", 1), ("team_a", 2), ("team.a", 3)] {
+        manager
+            .create_timeseries(
+                &format!("mononoke.pushrebase.{repo}.conflict_rejections"),
+                &[Count],
+                &[],
+            )
+            .add_value_aggregated(0, pushes);
+    }
     manager
         .create_timeseries(
             "mononoke.lfs.request.a\\b\"c.download.requests",
@@ -572,9 +577,14 @@ fn dynamic_components_become_labels_for_known_families() {
     ));
     // No rule: the dynamic part stays in the (sanitized) name.
     assert_eq!(
-        sample(&samples, "mononoke_pushrebase_repo_x_commits_rebased_total"),
+        sample(&samples, "mononoke_hooks_my_hook_invalid_message_total"),
         1.0
     );
+    // Repositories whose names differ only in punctuation are told apart.
+    for (repo, pushes) in [("team-a", 1.0), ("team_a", 2.0), ("team.a", 3.0)] {
+        let key = format!("mononoke_pushrebase_repo_conflict_rejections_total{{repo=\"{repo}\"}}");
+        assert_eq!(sample(&samples, &key), pushes);
+    }
     // Label values are escaped, not sanitized.
     assert_eq!(
         sample(
