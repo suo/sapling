@@ -5,6 +5,13 @@
  * GNU General Public License version 2.
  */
 
+mod errors;
+#[cfg(test)]
+mod live_tests;
+mod mysql;
+mod secrets;
+mod test_db;
+
 use std::time::Duration;
 
 use anyhow::Error;
@@ -12,6 +19,13 @@ use anyhow::Result;
 use async_trait::async_trait;
 use fbinit::FacebookInit;
 
+pub use self::errors::MysqlErrorKind;
+pub use self::errors::classify;
+pub use self::errors::is_lock_wait_timeout;
+pub use self::errors::should_retry;
+pub use self::mysql::create_oss_mysql_connections;
+pub use self::mysql::with_read_committed;
+pub use self::test_db::test_mysql_connections;
 use crate::facebook::*;
 use crate::replication::ReplicaLag;
 use crate::replication::ReplicaLagMonitor;
@@ -58,19 +72,6 @@ pub fn create_mysql_connections_unsharded(
     _label: String,
     _tier: String,
     _readonly: bool,
-) -> Result<SqlConnections, Error> {
-    fb_unimplemented!()
-}
-
-#[cfg(fbcode_build)]
-pub fn create_oss_mysql_connections_unsharded(
-    _fb: FacebookInit,
-    _host: String,
-    _port: i16,
-    _user: String,
-    _secret_name: String,
-    _database: String,
-    _label: String,
 ) -> Result<SqlConnections, Error> {
     fb_unimplemented!()
 }

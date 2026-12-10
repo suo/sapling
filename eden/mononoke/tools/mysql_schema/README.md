@@ -44,6 +44,70 @@ each other. `status` shows what is applied and exits 3 while migrations are
 pending. `--create-databases` needs the `CREATE` privilege on the server;
 without it the databases must already exist.
 
+## Pointing Mononoke at the databases
+
+In the storage config, use the `oss_remote` metadata variant. Every key takes
+a host, a port, a database and two secret references:
+
+    [main.metadata.oss_remote]
+    primary = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+    filenodes = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+    mutation = { ... as primary ... }
+    sparse_profiles = { ... as primary ... }
+    derived_data_mapping = { ... as primary ... }
+    bookmarks = { host = "db.example", port = 3306, database = "mononoke_bookmarks", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+
+`production`, `commit_graph` and `bonsai_hg_mapping` default to `primary`.
+
+A secret reference is `file:///absolute/path`: the file holds the user name or
+the password, and one trailing newline is ignored. Nothing else is accepted.
+The files are read when a process first uses a database (and again whenever a
+store is constructed later); connections already pooled keep the credentials
+they were opened with. To rotate a password without downtime, keep the old one
+valid while the servers restart (`ALTER USER ... IDENTIFIED BY ... RETAIN
+CURRENT PASSWORD`, then `DISCARD OLD PASSWORD`).
+
+Connection settings that the storage config cannot express are process-wide
+environment variables:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `MONONOKE_MYSQL_TLS_MODE` | `disabled`, `required` (encrypt without verifying the server), `verify-ca`, `verify-identity` | `verify-identity` with a CA, else `required` |
+| `MONONOKE_MYSQL_TLS_CA` | PEM file with the CA certificates to trust instead of the system ones | none |
+| `MONONOKE_MYSQL_POOL_MAX` | most connections per pool | 50 |
+| `MONONOKE_MYSQL_POOL_MIN` | idle connections a pool keeps open | 2 |
+| `MONONOKE_MYSQL_POOL_IDLE_TIMEOUT_MS` | how long further idle connections stay open | 60000 |
+| `MONONOKE_MYSQL_CONN_MAX_AGE_MS` | connections are replaced at this age; 0 for never | 1800000 |
+| `MONONOKE_MYSQL_CONNECT_TIMEOUT_MS` | time allowed for the first connection to a database | 10000 |
+| `MONONOKE_MYSQL_QUERY_TIMEOUT_MS` | server-side limit for a `SELECT`; 0 for none | 10000 |
+
+A process has one pool per database, shared by all stores, plus one with
+READ COMMITTED sessions for the stores that ask for it (commit graph and hg
+mutation writes), and read-only pools instead when it runs with read-only
+storage. Size `max_connections` on the server for
+`processes x databases x 2 x MONONOKE_MYSQL_POOL_MAX` at worst.
+
+The server needs no special settings: the connector sets the session time
+zone, collation and isolation level itself, and the schema fixes the table
+collation.
+
+## Running tests against MySQL
+
+Unit tests of the SQL-backed stores, with every store getting a fresh
+database (dropped by you afterwards: `mononoke_test_%`):
+
+    ./prepare_test_schemas.py /tmp/mononoke-test-schemas
+    export MONONOKE_TEST_MYSQL_HOST=127.0.0.1
+    export MONONOKE_TEST_MYSQL_USER_SECRET=file:///path/to/user
+    export MONONOKE_TEST_MYSQL_PASSWORD_SECRET=file:///path/to/password
+    export MONONOKE_TEST_MYSQL_SCHEMA_DIR=/tmp/mononoke-test-schemas
+    cargo test -p dbbookmarks -p sql_commit_graph_storage ...
+
+The same variables make the integration test harness write an `oss_remote`
+metadata config; with `MONONOKE_TEST_MYSQL_MIGRATE` set to the `migrate.py`
+command line (interpreter and connection options included) each test gets its
+own pair of databases.
+
 ## Changing the schema
 
 1. Edit the `sqlite-*.sql` and `mysql-*.sql` files.

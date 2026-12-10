@@ -295,6 +295,16 @@ pub mod facebook {
     }
 }
 
+/// Connections to a stock MySQL server, for the open-source build.
+#[cfg(not(fbcode_build))]
+pub mod oss_mysql {
+    pub use crate::oss::MysqlErrorKind;
+    pub use crate::oss::classify;
+    pub use crate::oss::create_oss_mysql_connections;
+    pub use crate::oss::test_mysql_connections;
+    pub use crate::oss::with_read_committed;
+}
+
 /// Wrapper over the SQL connection, needed for telemetry
 #[derive(Clone, Debug)]
 pub struct Connection {

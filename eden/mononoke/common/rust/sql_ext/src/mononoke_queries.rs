@@ -1564,8 +1564,9 @@ pub fn should_retry_mysql_query(err: &anyhow::Error) -> bool {
 }
 
 #[cfg(not(fbcode_build))]
-pub fn should_retry_mysql_query(_err: &anyhow::Error) -> bool {
-    false
+/// Classifies the errors returned by MySQL as retryable or not.
+pub fn should_retry_mysql_query(err: &anyhow::Error) -> bool {
+    crate::oss::should_retry(err)
 }
 
 #[cfg(fbcode_build)]
@@ -1587,8 +1588,10 @@ pub fn is_lock_wait_timeout(err: &anyhow::Error) -> bool {
 }
 
 #[cfg(not(fbcode_build))]
-pub fn is_lock_wait_timeout(_err: &anyhow::Error) -> bool {
-    false
+/// Whether MySQL gave up waiting for a row lock (errno 1205). Not generally
+/// retryable: only retry a transaction that is safe to repeat.
+pub fn is_lock_wait_timeout(err: &anyhow::Error) -> bool {
+    crate::oss::is_lock_wait_timeout(err)
 }
 
 type Key = u128;

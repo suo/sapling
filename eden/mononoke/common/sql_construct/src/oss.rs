@@ -26,15 +26,26 @@ pub trait FbSqlConstruct: SqlConstruct + Sized + Send + Sync + 'static {
     fn with_mysql<'a>(_: FacebookInit, _: String, _: &'a MysqlOptions, _: bool) -> Result<Self> {
         fb_unimplemented!()
     }
+    /// Connect to a database on a stock MySQL server. The secrets are
+    /// `file:///path` references to files holding the user name and password.
     async fn with_oss_mysql(
-        _host: String,
-        _port: i16,
-        _database: String,
-        _use_secret: String,
-        _password_secret: String,
-        _readonly: bool,
+        host: String,
+        port: i16,
+        database: String,
+        user_secret: String,
+        password_secret: String,
+        readonly: bool,
     ) -> Result<Self> {
-        fb_unimplemented!()
+        let connections = sql_ext::oss_mysql::create_oss_mysql_connections(
+            host,
+            port,
+            database,
+            user_secret,
+            password_secret,
+            readonly,
+        )
+        .await?;
+        Ok(Self::from_sql_connections(connections))
     }
 }
 
