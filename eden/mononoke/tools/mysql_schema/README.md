@@ -120,7 +120,17 @@ the quoting rules the query layer writes literals for), isolation level
 (REPEATABLE READ, or READ COMMITTED for the pools above), time zone (UTC) and
 character set and collation. Changing the server's defaults for these does
 not change what Mononoke's sessions do. The schema fixes the collation of the
-tables.
+tables. Sessions also allow the optimizer 256 MiB to plan lookups of long
+lists of ids (`range_optimizer_max_mem_size`); with the server's default a
+list of more than about 30000 ids is answered by reading the whole
+repository's rows.
+
+Two server settings are left alone and must have their defaults:
+`auto_increment_increment = 1` (repository ids are allocated as a run of
+consecutive values; a session may not change it without a privilege), and a
+`max_allowed_packet` large enough for the longest statement (64 MiB by
+default: a lookup of about 900,000 commit ids, which are written into the
+statement text).
 
 ### Limits and retries
 
