@@ -164,6 +164,17 @@ dott_test(
 )
 
 dott_test(
+    name = "object-store-blobstore",
+    dott_files = ["test-object-store-blobstore.t"],
+    enable_remote_execution = True,
+    deps = [
+        "//eden/mononoke:mononoke",
+        "//eden/mononoke/tools/admin:admin",
+        "//eden/mononoke/tools/testtool:testtool",
+    ],
+)
+
+dott_test(
     name = "packer",
     dott_files = [
         "test-packer.t",

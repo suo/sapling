@@ -34,6 +34,7 @@ use repos::RawAllowlistIdentity;
 use repos::RawAsyncRequestsConfig;
 use repos::RawBlobstoreConfig;
 use repos::RawBlobstoreFilePath;
+use repos::RawBlobstoreObjectStore;
 use repos::RawBubbleDeletionMode;
 use repos::RawCommitCloudConfig;
 use repos::RawCommitIdentityScheme;
@@ -127,10 +128,46 @@ pub(crate) fn repo_spec_path(config_dir: &Path, repo_name: &str) -> std::path::P
         .join(format!("{}.json", spec_path(repo_name)))
 }
 
+/// Where a local deployment keeps its blobs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BlobStorage {
+    /// A directory of files per blobstore under the deployment's `data`.
+    #[default]
+    Files,
+    /// An object store; each blobstore gets its own sub-prefix of `url`.
+    ObjectStore {
+        url: String,
+        endpoint: Option<String>,
+        region: Option<String>,
+        anonymous: bool,
+    },
+}
+
 fn blob_files(path: &Path) -> RawBlobstoreConfig {
     RawBlobstoreConfig::blob_files(RawBlobstoreFilePath {
         path: path.display().to_string(),
     })
+}
+
+/// The blobstore called `name`: `data/<name>`, or `<url>/<name>`.
+fn blobstore(storage: &BlobStorage, data: &Path, name: &str) -> RawBlobstoreConfig {
+    match storage {
+        BlobStorage::Files => blob_files(&data.join(name)),
+        BlobStorage::ObjectStore {
+            url,
+            endpoint,
+            region,
+            anonymous,
+        } => RawBlobstoreConfig::object_store(RawBlobstoreObjectStore {
+            url: format!("{}/{name}", url.trim_end_matches('/')),
+            endpoint: endpoint.clone(),
+            region: region.clone(),
+            anonymous: anonymous.then_some(true),
+            num_concurrent_operations: None,
+            request_timeout_ms: None,
+            max_retries: None,
+        }),
+    }
 }
 
 fn local_db(path: &Path) -> RawDbLocal {
@@ -145,15 +182,15 @@ pub(crate) fn sqlite_db_path(deployment_dir: &Path) -> PathBuf {
     deployment_dir.join("data/sqlite/sqlite_dbs")
 }
 
-fn storage_config(deployment_dir: &Path) -> RawStorageConfig {
+fn storage_config(deployment_dir: &Path, storage: &BlobStorage) -> RawStorageConfig {
     let data = deployment_dir.join("data");
     let sqlite = data.join("sqlite");
     RawStorageConfig {
-        blobstore: blob_files(&data.join("blobs")),
-        mutable_blobstore: blob_files(&data.join("mutable_blobs")),
+        blobstore: blobstore(storage, &data, "blobs"),
+        mutable_blobstore: blobstore(storage, &data, "mutable_blobs"),
         metadata: RawMetadataConfig::local(local_db(&sqlite)),
         ephemeral_blobstore: Some(RawEphemeralBlobstoreConfig {
-            blobstore: blob_files(&data.join("ephemeral_blobs")),
+            blobstore: blobstore(storage, &data, "ephemeral_blobs"),
             metadata: RawDbConfig::local(local_db(&sqlite)),
             initial_bubble_lifespan_secs: 1000,
             bubble_expiration_grace_secs: 1000,
@@ -172,7 +209,7 @@ fn proxy_identity() -> RawAllowlistIdentity {
     }
 }
 
-fn common_config(deployment_dir: &Path) -> RawCommonConfig {
+fn common_config(deployment_dir: &Path, storage: &BlobStorage) -> RawCommonConfig {
     let data = deployment_dir.join("data");
     RawCommonConfig {
         enable_http_control_api: Some(true),
@@ -185,7 +222,7 @@ fn common_config(deployment_dir: &Path) -> RawCommonConfig {
         trusted_parties_allowlist: Some(vec![proxy_identity()]),
         async_requests_config: Some(RawAsyncRequestsConfig {
             db_config: RawDbConfig::local(local_db(&data.join("sqlite"))),
-            blobstore_config: blob_files(&data.join("async_requests_blobs")),
+            blobstore_config: blobstore(storage, &data, "async_requests_blobs"),
         }),
         ..Default::default()
     }
@@ -298,11 +335,23 @@ fn local_services() -> Vec<MononokeService> {
     services
 }
 
+#[cfg(test)]
 pub(crate) fn empty_deployment(deployment_dir: &Path, deployment: &str) -> Value {
+    empty_deployment_with_storage(deployment_dir, deployment, &BlobStorage::Files)
+}
+
+pub(crate) fn empty_deployment_with_storage(
+    deployment_dir: &Path,
+    deployment: &str,
+    storage: &BlobStorage,
+) -> Value {
     let services = local_services();
     to_json(&Deployment {
-        common: common_config(deployment_dir),
-        storage: BTreeMap::from([("repodata".to_owned(), storage_config(deployment_dir))]),
+        common: common_config(deployment_dir, storage),
+        storage: BTreeMap::from([(
+            "repodata".to_owned(),
+            storage_config(deployment_dir, storage),
+        )]),
         services: services
             .iter()
             .map(|service| {
@@ -491,6 +540,48 @@ mod tests {
             deployment["service_groups"]["local"],
             serde_json::json!([1, 2, 3, 4, 5, 7]),
             "COMMAND, then the MononokeService of each local service"
+        );
+    }
+
+    #[test]
+    fn object_store_deployment_validates() {
+        let storage = BlobStorage::ObjectStore {
+            url: "s3://bucket/monolode/".to_owned(),
+            endpoint: Some("http://localhost:9000".to_owned()),
+            region: Some("us-east-1".to_owned()),
+            anonymous: false,
+        };
+        let deployment = empty_deployment_with_storage(&deployment_dir(), "test", &storage);
+        validate(&deployment, &[]).expect("object store deployment should validate");
+
+        let repodata = &deployment["storage"]["repodata"];
+        assert_eq!(
+            repodata["blobstore"]["object_store"],
+            serde_json::json!({
+                "url": "s3://bucket/monolode/blobs",
+                "endpoint": "http://localhost:9000",
+                "region": "us-east-1",
+            })
+        );
+        for (blobstore, name) in [
+            (&repodata["mutable_blobstore"], "mutable_blobs"),
+            (
+                &repodata["ephemeral_blobstore"]["blobstore"],
+                "ephemeral_blobs",
+            ),
+            (
+                &deployment["common"]["async_requests_config"]["blobstore_config"],
+                "async_requests_blobs",
+            ),
+        ] {
+            assert_eq!(
+                blobstore["object_store"]["url"],
+                format!("s3://bucket/monolode/{name}")
+            );
+        }
+        assert!(
+            !deployment.to_string().contains("blob_files"),
+            "no blobstore is left on local files"
         );
     }
 

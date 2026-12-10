@@ -265,6 +265,10 @@ mod tests {
             oss: false,
             dev: false,
             mode: None,
+            blobstore_url: None,
+            blobstore_endpoint: None,
+            blobstore_region: None,
+            blobstore_anonymous: false,
         })
         .expect("init");
         deployment_dir

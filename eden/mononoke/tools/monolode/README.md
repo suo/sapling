@@ -95,6 +95,23 @@ A test group stages only the binaries its BUCK target depends on, so
 the deployment holds just those; starting a service whose binary was
 not staged fails with a message naming the variable to add.
 
+## Blob storage
+
+By default blobs are files under `data/`. `init --blobstore-url URL`
+keeps them in an object store instead (`gs://bucket/prefix`,
+`s3://bucket/prefix` or `file:///directory`); each blobstore gets its
+own sub-prefix (`blobs`, `mutable_blobs`, `ephemeral_blobs`,
+`async_requests_blobs`). Credentials come from the environment the
+servers run in. For an emulator or a compatible service add
+`--blobstore-endpoint URL`, `--blobstore-region REGION` and, if it takes
+unsigned requests, `--blobstore-anonymous`:
+
+```sh
+monolode init ~/local/my-deployment --bin-dir ~/bin \
+    --blobstore-url s3://bucket/monolode \
+    --blobstore-endpoint http://localhost:9000 --blobstore-region us-east-1
+```
+
 ## Repos, config, knobs
 
 ```sh
