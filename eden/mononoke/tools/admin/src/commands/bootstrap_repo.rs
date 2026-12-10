@@ -34,7 +34,8 @@ const HEAD: &str = "HEAD";
 ///
 /// A Git repo gets a `HEAD` symbolic ref, which names the branch a clone
 /// checks out, and Mononoke recorded as its source of truth, without which
-/// the Git server refuses pushes. Repos of other kinds need nothing.
+/// the Git server refuses pushes. Repos of other kinds need nothing, unless
+/// Git clients use them too (`--git`).
 ///
 /// State that already exists is left as it is, so this can be run again,
 /// and against repos that are in use.
@@ -45,6 +46,10 @@ pub struct CommandArgs {
     /// Bootstrap every enabled repo in the config
     #[clap(long, conflicts_with = "multirepos")]
     all_repos: bool,
+    /// Prepare the repos for Git clients whatever their commit identity
+    /// scheme is, as for a Sapling repo that the Git server serves too
+    #[clap(long)]
+    git: bool,
     /// The branch `HEAD` of a Git repo is made to point to
     #[clap(long, default_value = "main")]
     default_branch: String,
@@ -60,6 +65,7 @@ pub struct CommandArgs {
 /// How to bootstrap a repo.
 #[derive(Clone, Copy)]
 struct Options<'a> {
+    git: bool,
     default_branch: &'a str,
     check: bool,
     replace_stale_rows: bool,
@@ -119,6 +125,7 @@ async fn bootstrap_git(
         default_branch,
         check,
         replace_stale_rows,
+        ..
     } = options;
     let head = match symrefs.get_ref_by_symref(ctx, HEAD.to_owned()).await? {
         Some(entry) => Outcome::Present(entry.ref_name_with_type()),
@@ -174,29 +181,26 @@ async fn bootstrap(
     let repo: Repo = app.open_repo(repo).await.context("Failed to open repo")?;
     let repo_id = repo.repo_identity.id();
     let repo_name = repo.repo_identity.name();
-    match &repo.repo_config.default_commit_identity_scheme {
-        CommitIdentityScheme::GIT => {
-            let done = bootstrap_git(
-                ctx,
-                repo_id,
-                repo_name,
-                repo.git_symbolic_refs.as_ref(),
-                repo.git_source_of_truth_config.as_ref(),
-                options,
-            )
-            .await?;
-            println!(
-                "{repo_name} (id {repo_id}): HEAD: {}, source of truth: {}",
-                done.head.describe(),
-                done.source_of_truth.describe(),
-            );
-            Ok(done.is_complete())
-        }
-        scheme => {
-            println!("{repo_name} (id {repo_id}): {scheme:?} repo, nothing to do");
-            Ok(true)
-        }
+    let scheme = &repo.repo_config.default_commit_identity_scheme;
+    if *scheme != CommitIdentityScheme::GIT && !options.git {
+        println!("{repo_name} (id {repo_id}): {scheme:?} repo, nothing to do");
+        return Ok(true);
     }
+    let done = bootstrap_git(
+        ctx,
+        repo_id,
+        repo_name,
+        repo.git_symbolic_refs.as_ref(),
+        repo.git_source_of_truth_config.as_ref(),
+        options,
+    )
+    .await?;
+    println!(
+        "{repo_name} (id {repo_id}): HEAD: {}, source of truth: {}",
+        done.head.describe(),
+        done.source_of_truth.describe(),
+    );
+    Ok(done.is_complete())
 }
 
 fn describe(repo: &RepoArg) -> String {
@@ -226,6 +230,7 @@ pub async fn run(app: MononokeApp, args: CommandArgs) -> Result<()> {
         bail!("no repo to bootstrap: name one with -R or pass --all-repos");
     }
     let options = Options {
+        git: args.git,
         default_branch,
         check: args.check,
         replace_stale_rows: args.replace_stale_rows,
@@ -272,6 +277,7 @@ mod tests {
 
     fn options(default_branch: &str, check: bool) -> Options<'_> {
         Options {
+            git: false,
             default_branch,
             check,
             replace_stale_rows: false,

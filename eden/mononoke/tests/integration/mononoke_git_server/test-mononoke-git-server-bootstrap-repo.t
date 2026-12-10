@@ -69,6 +69,10 @@ branch is
   $ cat file1
   this is file1
 
+A repo of another kind is prepared for Git clients on request
+  $ mononoke_admin bootstrap-repo -R hgrepo --git --default-branch trunk
+  hgrepo (id 1): HEAD: refs/heads/trunk (created), source of truth: mononoke (created)
+
 A source of truth an operator chose is left alone
   $ mononoke_admin git-source-of-truth -R repo set locked
   repo (id 0): mononoke -> locked
