@@ -64,13 +64,25 @@ variable "control_plane_cidr" {
   default     = "172.16.0.0/28"
 }
 
-variable "control_plane_authorized_cidrs" {
-  description = "Address ranges allowed to reach the Kubernetes API: where kubectl, helm and terraform run. There is no default, because without one nothing can reach the cluster."
-  type        = list(string)
+variable "control_plane_access" {
+  description = "How kubectl and helm reach the Kubernetes API. authorized_networks: at a public address that admits control_plane_authorized_cidrs only. dns: by the cluster's DNS name, from any address, where Google admits a caller by its IAM identity (the permission container.clusters.connect) and Kubernetes RBAC then applies; the API has no public address, and its private one admits the node and pod ranges and control_plane_authorized_cidrs only."
+  type        = string
+  default     = "authorized_networks"
 
   validation {
-    condition     = length(var.control_plane_authorized_cidrs) > 0 && alltrue([for cidr in var.control_plane_authorized_cidrs : can(cidrhost(cidr, 0))])
-    error_message = "Give at least one address range, such as 203.0.113.7/32."
+    condition     = contains(["authorized_networks", "dns"], var.control_plane_access)
+    error_message = "control_plane_access must be authorized_networks or dns."
+  }
+}
+
+variable "control_plane_authorized_cidrs" {
+  description = "Address ranges allowed to reach the Kubernetes API by address. With control_plane_access authorized_networks: where kubectl, helm and terraform run; at least one, because nothing else can reach the cluster. With dns: further private ranges for the API's private address, which may be none."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for cidr in var.control_plane_authorized_cidrs : can(cidrhost(cidr, 0))]) && (var.control_plane_access == "dns" || length(var.control_plane_authorized_cidrs) > 0)
+    error_message = "Give at least one address range, such as 203.0.113.7/32, or set control_plane_access to dns."
   }
 }
 

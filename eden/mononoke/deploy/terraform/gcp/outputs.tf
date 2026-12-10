@@ -6,13 +6,18 @@ output "cluster_name" {
 }
 
 output "cluster_endpoint" {
-  description = "Address of the Kubernetes API."
-  value       = google_container_cluster.this.endpoint
+  description = "Address of the Kubernetes API: with control_plane_access dns, the cluster's DNS name."
+  value       = local.dns_access ? google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].endpoint : google_container_cluster.this.endpoint
+}
+
+output "cluster_dns_endpoint" {
+  description = "The DNS name the Kubernetes API is reached by with control_plane_access dns; null otherwise."
+  value       = local.dns_access ? google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].endpoint : null
 }
 
 output "kubeconfig_command" {
   description = "Command that adds the cluster to the local kubeconfig."
-  value       = "gcloud container clusters get-credentials ${google_container_cluster.this.name} --location ${local.cluster_location} --project ${var.project}"
+  value       = "gcloud container clusters get-credentials ${google_container_cluster.this.name} --location ${local.cluster_location} --project ${var.project}${local.dns_access ? " --dns-endpoint" : ""}"
 }
 
 output "image_repository" {

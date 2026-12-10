@@ -194,6 +194,21 @@ run "application_load_balancer" {
   }
 
   assert {
+    condition     = !google_container_cluster.this.private_cluster_config[0].enable_private_endpoint && [for block in google_container_cluster.this.master_authorized_networks_config[0].cidr_blocks : block.cidr_block] == ["203.0.113.7/32"] && length(google_container_cluster.this.control_plane_endpoints_config) == 0
+    error_message = "By default the Kubernetes API is reached at its public address, from the given ranges."
+  }
+
+  assert {
+    condition     = output.cluster_dns_endpoint == null && !strcontains(output.kubeconfig_command, "--dns-endpoint") && output.cluster_endpoint == google_container_cluster.this.endpoint
+    error_message = "By default the outputs name the API's address."
+  }
+
+  assert {
+    condition     = !google_container_cluster.this.master_auth[0].client_certificate_config[0].issue_client_certificate
+    error_message = "The cluster issues no client certificate."
+  }
+
+  assert {
     condition     = length(google_compute_router.this) == 1 && length(google_compute_router_nat.this) == 1 && google_compute_subnetwork.nodes.private_ip_google_access
     error_message = "By default nodes reach the internet through NAT, and Google's APIs without it."
   }
@@ -311,6 +326,73 @@ run "network_load_balancers" {
     condition     = jsonencode(output.helm_values) == jsonencode(jsondecode(file("${path.module}/../../chart/mononoke/values/example-terraform-gke-network.json")))
     error_message = "The chart's example values must be what this module outputs: regenerate chart/mononoke/values/example-terraform-gke-network.json."
   }
+}
+
+# The Kubernetes API by its DNS name: no public address, and nothing to
+# list where operators come from.
+run "dns_control_plane" {
+  command = apply
+
+  variables {
+    control_plane_access           = "dns"
+    control_plane_authorized_cidrs = []
+  }
+
+  assert {
+    condition     = google_container_cluster.this.private_cluster_config[0].enable_private_nodes && google_container_cluster.this.private_cluster_config[0].enable_private_endpoint
+    error_message = "Neither the nodes nor the API have a public address."
+  }
+
+  assert {
+    condition     = google_container_cluster.this.master_authorized_networks_config[0].private_endpoint_enforcement_enabled && google_container_cluster.this.master_authorized_networks_config[0].gcp_public_cidrs_access_enabled == false
+    error_message = "The authorized networks are enforced on the API's private address."
+  }
+
+  assert {
+    condition     = toset([for block in google_container_cluster.this.master_authorized_networks_config[0].cidr_blocks : block.cidr_block]) == toset(["10.10.0.0/20", "10.12.0.0/16"])
+    error_message = "The private address admits the node and pod ranges and nothing else."
+  }
+
+  assert {
+    condition     = google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].allow_external_traffic && google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].enable_k8s_certs_via_dns == false && google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].enable_k8s_tokens_via_dns == false
+    error_message = "The DNS name is reachable from anywhere, by IAM identities only: no client certificates, no service account tokens."
+  }
+
+  assert {
+    condition     = !google_container_cluster.this.master_auth[0].client_certificate_config[0].issue_client_certificate
+    error_message = "The cluster issues no client certificate."
+  }
+
+  # The mocked provider names the endpoint only of a cluster it creates.
+  assert {
+    condition     = output.cluster_endpoint == output.cluster_dns_endpoint && endswith(output.kubeconfig_command, " --dns-endpoint")
+    error_message = "The outputs name the DNS endpoint, and the kubeconfig uses it."
+  }
+}
+
+run "dns_control_plane_with_private_ranges" {
+  command = apply
+
+  variables {
+    control_plane_access           = "dns"
+    control_plane_authorized_cidrs = ["10.50.0.0/24"]
+  }
+
+  assert {
+    condition     = toset([for block in google_container_cluster.this.master_authorized_networks_config[0].cidr_blocks : block.cidr_block]) == toset(["10.10.0.0/20", "10.12.0.0/16", "10.50.0.0/24"])
+    error_message = "Ranges given with dns access are admitted to the private address, beside the nodes and pods."
+  }
+}
+
+# Without the DNS name, a cluster that admits no address is out of reach.
+run "authorized_networks_need_a_range" {
+  command = plan
+
+  variables {
+    control_plane_authorized_cidrs = []
+  }
+
+  expect_failures = [var.control_plane_authorized_cidrs]
 }
 
 run "without_nat" {

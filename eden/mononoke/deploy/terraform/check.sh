@@ -77,9 +77,9 @@ names() {
 }
 
 # What only one cloud has.
-gcp_only_variables="bucket_soft_delete_retention_days cluster_logging_components cluster_monitoring_components cluster_zone control_plane_cidr database_edition database_final_backup_retention_days dns_zone enable_apis enable_nat pods_cidr project services_cidr"
+gcp_only_variables="bucket_soft_delete_retention_days cluster_logging_components cluster_monitoring_components cluster_zone control_plane_access control_plane_cidr database_edition database_final_backup_retention_days dns_zone enable_apis enable_nat pods_cidr project services_cidr"
 aws_only_variables="certificate_validation_zone_id"
-gcp_only_outputs="database_ca_certificate dns_records load_balancer_addresses"
+gcp_only_outputs="cluster_dns_endpoint database_ca_certificate dns_records load_balancer_addresses"
 aws_only_outputs="oidc_provider_arn vpc_id"
 
 status=0

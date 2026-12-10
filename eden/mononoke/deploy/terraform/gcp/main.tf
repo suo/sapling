@@ -17,6 +17,9 @@ locals {
   # One zone, or the region.
   cluster_location = coalesce(var.cluster_zone, var.region)
   application_lb   = var.load_balancer == "application"
+  dns_access       = var.control_plane_access == "dns"
+  # Which private addresses reach the Kubernetes API's private address.
+  control_plane_private_cidrs = distinct(concat([var.network_cidr, var.pods_cidr], var.control_plane_authorized_cidrs))
   apis = var.enable_apis ? toset([
     "artifactregistry.googleapis.com",
     "cloudkms.googleapis.com",
@@ -214,23 +217,54 @@ resource "google_container_cluster" "this" {
     services_secondary_range_name = "services"
   }
 
+  # authorized_networks: the API has a public address. dns: a private one
+  # only.
   private_cluster_config {
     enable_private_nodes    = true
-    enable_private_endpoint = false
+    enable_private_endpoint = local.dns_access
     master_ipv4_cidr_block  = var.control_plane_cidr
   }
 
-  # The endpoint has a public address that admits only these ranges, and
-  # not other Google Cloud customers' addresses.
+  # authorized_networks: the public address admits only these ranges, and
+  # not other Google Cloud customers' addresses. dns: the private address
+  # admits the nodes, the pods and the ranges given, and nothing else.
   master_authorized_networks_config {
-    gcp_public_cidrs_access_enabled = false
+    gcp_public_cidrs_access_enabled      = false
+    private_endpoint_enforcement_enabled = local.dns_access ? true : null
 
     dynamic "cidr_blocks" {
-      for_each = var.control_plane_authorized_cidrs
+      for_each = local.dns_access ? local.control_plane_private_cidrs : var.control_plane_authorized_cidrs
 
       content {
         cidr_block = cidr_blocks.value
       }
+    }
+  }
+
+  # dns: kubectl and helm reach the API by the cluster's DNS name, from any
+  # address. Google admits a caller by its IAM identity
+  # (container.clusters.connect) before Kubernetes RBAC sees the request;
+  # client certificates and service account tokens are not accepted there.
+  dynamic "control_plane_endpoints_config" {
+    for_each = local.dns_access ? [1] : []
+
+    content {
+      dns_endpoint_config {
+        allow_external_traffic    = true
+        enable_k8s_certs_via_dns  = false
+        enable_k8s_tokens_via_dns = false
+      }
+
+      ip_endpoints_config {
+        enabled = true
+      }
+    }
+  }
+
+  # No client certificate is issued for the cluster.
+  master_auth {
+    client_certificate_config {
+      issue_client_certificate = false
     }
   }
 
