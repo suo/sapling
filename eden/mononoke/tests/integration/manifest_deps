@@ -39,6 +39,10 @@ MONONOKE_BINS = {
     "MONONOKE_WALKER": "walker",
     "MONONOKE_X_REPO_SYNC": "mononoke_x_repo_sync_job",
     "MONOLODE": "monolode",
+    "MONONOKE_MODERN_SYNC": "mononoke_modern_sync_job",
+    "BOOKMARKS_VALIDATOR": "bookmarks_validator",
+    "ASYNC_REQUESTS_WORKER": "worker",
+    "BACKFILL_WORKER": "backfill_worker",
 }
 
 # The "//" in the values here corresponds to the root of repo (both GitHub and
