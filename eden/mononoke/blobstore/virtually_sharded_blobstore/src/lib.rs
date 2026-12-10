@@ -702,7 +702,7 @@ impl<T: Blobstore + 'static> Blobstore for VirtuallyShardedBlobstore<T> {
     }
 }
 
-#[cfg(all(test, fbcode_build))]
+#[cfg(test)]
 mod test {
     use std::sync::OnceLock;
 
@@ -735,14 +735,29 @@ mod test {
         blob_pool_name: &str,
         cache_filter: fn(&Bytes) -> Result<()>,
     ) -> Result<Cache> {
+        // cargo runs all tests in one process: there, each test gets pools
+        // of its own, named after its thread.
+        let per_test_pools = cfg!(not(fbcode_build));
         static INSTANCE: OnceLock<()> = OnceLock::new();
         INSTANCE.get_or_init(|| {
-            let config = cachelib::LruCacheConfig::new(64 * 1024 * 1024);
+            let megabytes = if per_test_pools { 1024 } else { 64 };
+            let config = cachelib::LruCacheConfig::new(megabytes * 1024 * 1024);
             cachelib::init_cache(fb, config).unwrap();
         });
+        let thread = std::thread::current();
+        let test = match thread.name() {
+            Some(name) if per_test_pools => name,
+            _ => "",
+        };
 
-        let blob_pool = cachelib::get_or_create_volatile_pool(blob_pool_name, 8 * 1024 * 1024)?;
-        let presence_pool = cachelib::get_or_create_volatile_pool("presence", 8 * 1024 * 1024)?;
+        let blob_pool = cachelib::get_or_create_volatile_pool(
+            &format!("{blob_pool_name}{test}"),
+            8 * 1024 * 1024,
+        )?;
+        let presence_pool = cachelib::get_or_create_volatile_pool(
+            &format!("presence{test}"),
+            8 * 1024 * 1024,
+        )?;
 
         Ok(Cache {
             presence_pool,

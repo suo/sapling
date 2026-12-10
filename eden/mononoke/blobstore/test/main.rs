@@ -318,26 +318,22 @@ async fn fileblob_put_with_expiry_ignores_expiry(fb: FacebookInit) -> Result<(),
     Ok(())
 }
 
-#[cfg(fbcode_build)]
 fn create_cache(fb: FacebookInit) -> Result<(), Error> {
     let config = cachelib::LruCacheConfig::new(128 * 1024 * 1024);
     cachelib::init_cache(fb, config)?;
     Ok(())
 }
 
-#[cfg(fbcode_build)]
 #[mononoke::fbinit_test]
 async fn test_cache_blob_maybe_zstd(fb: FacebookInit) -> Result<(), Error> {
     cache_blob_tests(fb, true).await
 }
 
-#[cfg(fbcode_build)]
 #[mononoke::fbinit_test]
 async fn test_cache_blob_no_zstd(fb: FacebookInit) -> Result<(), Error> {
     cache_blob_tests(fb, false).await
 }
 
-#[cfg(fbcode_build)]
 async fn cache_blob_tests(fb: FacebookInit, expect_zstd: bool) -> Result<(), Error> {
     let options = cacheblob::CachelibBlobstoreOptions::new_eager(Some(expect_zstd));
     let suffix = if expect_zstd { "_maybe_zstd" } else { "_raw" };
