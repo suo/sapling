@@ -37,6 +37,10 @@ use context::CoreContext;
 use dbbookmarks::SqlBookmarks;
 use dbbookmarks::SqlBookmarksBuilder;
 use fbinit::FacebookInit;
+use futures::FutureExt;
+use justknobs::test_helpers::JustKnobsInMemory;
+use justknobs::test_helpers::KnobVal;
+use justknobs::test_helpers::with_just_knobs_async;
 use mononoke_macros::mononoke;
 use mononoke_types::ChangesetId;
 use mononoke_types::RepositoryId;
@@ -351,5 +355,48 @@ async fn a_bookmark_name_that_is_too_long_is_an_error(fb: FacebookInit) -> Resul
         store.get(ctx, &fits, Freshness::MostRecent).await?,
         Some(commit("x", 9, 9, 2))
     );
+    Ok(())
+}
+
+/// The schema keeps log ids unique within a repository, so the mode that
+/// allocates them per bookmark name has to stay off. Turned on all the
+/// same, it fails instead of storing an id twice.
+#[mononoke::fbinit_test]
+async fn log_ids_by_name_are_refused(fb: FacebookInit) -> Result<()> {
+    if env::var(WORKER_DATABASE).is_ok() {
+        return Ok(());
+    }
+    let ctx = CoreContext::test_mock(fb);
+    let store = SqlBookmarksBuilder::with_sqlite_in_memory()?.with_repo_id(REPO);
+    if !store.write_connection().is_stock_mysql() {
+        return Ok(());
+    }
+    let knobs = JustKnobsInMemory::new(HashMap::from(
+        [
+            "scm/mononoke_bookmark_log_migration:bookmark_log_ids_by_name",
+            "scm/mononoke_bookmark_log_migration:bookmark_log_guard_enabled",
+        ]
+        .map(|knob| (knob.to_owned(), KnobVal::Bool(true))),
+    ));
+    let (one, two) = (BookmarkKey::new("one")?, BookmarkKey::new("two")?);
+    with_just_knobs_async(
+        knobs,
+        async {
+            let mut txn = store.create_transaction(ctx.clone());
+            txn.create(&one, commit("n", 1, 1, 1), BookmarkUpdateReason::TestMove)?;
+            assert!(txn.commit().await?.is_some());
+            // The first id of another name is the first id of that one again.
+            let mut txn = store.create_transaction(ctx.clone());
+            txn.create(&two, commit("n", 1, 1, 2), BookmarkUpdateReason::TestMove)?;
+            let err = txn.commit().await.unwrap_err();
+            assert!(format!("{err:#}").contains("Duplicate entry"), "{err:#}");
+            anyhow::Ok(())
+        }
+        .boxed(),
+    )
+    .await?;
+    assert_eq!(store.get(ctx.clone(), &two, Freshness::MostRecent).await?, None);
+    let log = SelectLog::query(store.write_connection(), ctx.sql_query_telemetry(), &REPO).await?;
+    assert_eq!(log.len(), 1);
     Ok(())
 }

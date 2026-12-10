@@ -69,6 +69,12 @@ async fn only_activated_name_mode_can_retire_the_guard(fb: FacebookInit) -> Resu
         for by_name in [false, true] {
             for retired in [false, true] {
                 let store = SqlBookmarksBuilder::with_sqlite_in_memory()?.with_repo_id(REPO_ZERO);
+                // Ids repeat within a repository in this mode, which the MySQL schema
+                // refuses (see mysql-bookmarks.sql and tests/mysql_concurrency.rs).
+                #[cfg(all(not(fbcode_build), mononoke_test_mysql))]
+                if store.write_connection().is_stock_mysql() {
+                    return Ok(());
+                }
                 with_just_knobs_async(
                     knobs(enabled, by_name, retired),
                     async {
@@ -162,6 +168,12 @@ async fn retired_name_mode_neither_reads_nor_writes_the_guard(fb: FacebookInit) 
 async fn guard_restoration_precedes_allocation_rollback(fb: FacebookInit) -> Result<()> {
     let ctx = CoreContext::test_mock(fb);
     let store = SqlBookmarksBuilder::with_sqlite_in_memory()?.with_repo_id(REPO_ZERO);
+    // Ids repeat within a repository in this mode, which the MySQL schema
+    // refuses (see mysql-bookmarks.sql and tests/mysql_concurrency.rs).
+    #[cfg(all(not(fbcode_build), mononoke_test_mysql))]
+    if store.write_connection().is_stock_mysql() {
+        return Ok(());
+    }
     // Sequential fixture phases test restoring capture and insertion, not draining
     // concurrent production transactions or validating a live rollback protocol.
     for (by_name, retired, name, expected_id, expected_ticket) in [
