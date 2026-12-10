@@ -67,6 +67,11 @@ fn log_stats(state: &mut State, status: StatusCode) -> Option<()> {
     }
 
     let ctx = state.try_borrow::<RequestContext>()?;
+    // Open-source builds export a series per repository, so a name that
+    // only came from the request must not create one.
+    if !cfg!(fbcode_build) && !ctx.repository_resolved {
+        return None;
+    }
     let method = ctx.method?;
     let repo = ctx.repository.clone()?;
     let repo_and_method = format!("{repo}.{method}");
