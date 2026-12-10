@@ -22,6 +22,8 @@ struct Row {
     running: bool,
     pid: Option<i32>,
     address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics_address: Option<String>,
 }
 
 fn row(deployment: &LocalDeployment, service: Service) -> Row {
@@ -32,6 +34,7 @@ fn row(deployment: &LocalDeployment, service: Service) -> Row {
         running: running_pid.is_some(),
         pid: running_pid,
         address: running_pid.and_then(|_| services::read_addr(deployment, service)),
+        metrics_address: running_pid.and_then(|_| services::read_metrics_addr(deployment, service)),
     }
 }
 
@@ -47,9 +50,12 @@ pub(crate) fn run(deployment: &LocalDeployment, json_output: bool) -> Result<()>
     for row in rows {
         match row.pid {
             Some(pid) => println!(
-                "{} server: up pid {pid} at {}",
+                "{} server: up pid {pid} at {}{}",
                 row.service,
-                row.address.as_deref().unwrap_or("?")
+                row.address.as_deref().unwrap_or("?"),
+                row.metrics_address
+                    .map(|addr| format!(", metrics at http://{addr}/metrics"))
+                    .unwrap_or_default()
             ),
             None => println!("{} server: down", row.service),
         }
