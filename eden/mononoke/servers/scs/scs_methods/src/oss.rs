@@ -13,23 +13,53 @@ use mononoke_thrift_server::RequestContext;
 use permission_checker::MononokeIdentity;
 use repo_authorization::AuthorizationContext;
 use scuba_ext::MononokeScubaSampleBuilder;
+use stats::prelude::*;
 
 use crate::request_observability::RequestEvent;
 use crate::request_observability::RequestOutcome;
 use crate::request_observability::RequestType;
 use crate::specifiers::SpecifierExt;
 
-/// No-op: the fbcode implementation feeds an ods3 schematized logger, which
-/// has no OSS counterpart. Scuba request logging is unaffected and still works
-/// via `--scuba-log-file`.
+define_stats! {
+    prefix = "mononoke.scs_server.method";
+    requests: dynamic_timeseries("{}.requests", (method: String); Rate, Sum),
+    request_errors: dynamic_timeseries("{}.request_errors", (method: String); Rate, Sum),
+    internal_errors: dynamic_timeseries("{}.internal_errors", (method: String); Rate, Sum),
+    overload_errors: dynamic_timeseries("{}.overload_errors", (method: String); Rate, Sum),
+    cancelled: dynamic_timeseries("{}.cancelled", (method: String); Rate, Sum),
+    duration_ms: dynamic_quantile_stat("{}.duration_ms", (method: String); Average, Sum, Count; P 50, P 95, P 99; Duration::from_secs(60)),
+}
+
+/// Count finished requests by method and outcome, and record their duration.
+/// The fbcode implementation feeds a schematized logger instead.
 pub(crate) fn observe_request(
-    _method: &str,
+    method: &str,
     _repo: Option<String>,
     _request_type: RequestType,
-    _event: RequestEvent,
-    _outcome: Option<RequestOutcome>,
-    _duration: Option<std::time::Duration>,
+    event: RequestEvent,
+    outcome: Option<RequestOutcome>,
+    duration: Option<std::time::Duration>,
 ) {
+    let method = || (method.to_string(),);
+    match event {
+        // A request ends once: a started stream reports its end separately.
+        RequestEvent::StreamStarted | RequestEvent::StreamChunk => return,
+        RequestEvent::Cancelled => STATS::cancelled.add_value(1, method()),
+        RequestEvent::Complete | RequestEvent::StreamComplete => {}
+    }
+    STATS::requests.add_value(1, method());
+    match outcome {
+        Some(RequestOutcome::RequestError) => STATS::request_errors.add_value(1, method()),
+        Some(RequestOutcome::InternalError | RequestOutcome::PollError) => {
+            STATS::internal_errors.add_value(1, method())
+        }
+        Some(RequestOutcome::OverloadError) => STATS::overload_errors.add_value(1, method()),
+        Some(RequestOutcome::Success) | None => {}
+    }
+    if let Some(duration) = duration {
+        let millis = duration.as_millis().try_into().unwrap_or(i64::MAX);
+        STATS::duration_ms.add_value(millis, method());
+    }
 }
 
 #[derive(Clone, Default)]
