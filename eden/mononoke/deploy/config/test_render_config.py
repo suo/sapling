@@ -400,7 +400,28 @@ class Render(unittest.TestCase):
             deployment["presets"]["git"]["filestore"], {"chunk_size": 786432, "concurrency": 4}
         )
 
-    def test_storage_shorthands_and_pending_schema(self):
+    def test_pending_schema_names_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pending = Path(tmp) / "pending.json"
+            pending.write_text(
+                json.dumps({"fields": {"RawBlobstoreObjectStore": {"storage_class": "string"}}})
+            )
+            schemas = render_config.Schemas(pending=pending)
+        self.assertEqual(schemas.pending, ["RawBlobstoreObjectStore.storage_class"])
+        storage = copy.deepcopy(CLOUD_STORAGE)
+        files = render_config.render(spec(development=False, storage=storage))
+        self.assertEqual(render_config.pending_in_use(files, schemas), [])
+        path = "config/deployments/test.json"
+        deployment = json.loads(files[path])
+        store = deployment["storage"]["repodata"]["blobstore"]["object_store"]
+        store["storage_class"] = "x"
+        files[path] = json.dumps(deployment)
+        self.assertEqual(
+            render_config.pending_in_use(files, schemas),
+            ["RawBlobstoreObjectStore.storage_class"],
+        )
+
+    def test_storage_shorthands(self):
         storage = copy.deepcopy(CLOUD_STORAGE)
         files = render_config.render(spec(development=False, storage=storage))
         repodata = json.loads(files["config/deployments/test.json"])["storage"]["repodata"]
@@ -426,13 +447,10 @@ class Render(unittest.TestCase):
         self.assertEqual(metadata["primary"], metadata["commit_graph"])
         # The bookmarks tables cannot share a database with the rest.
         self.assertEqual(metadata["bookmarks"]["database"], "mononoke_bookmarks")
-        # Checked against the tree's schema alone, the pending names are errors.
-        self.assertEqual(
-            render_config.pending_in_use(files), ["RawBlobstoreConfig.object_store"]
-        )
-        self.assertEqual(render_config.pending_in_use(render_config.render(SPEC)), [])
+        # The tree's schema alone accepts it: nothing in it is pending.
+        self.assertEqual(render_config.pending_in_use(files), [])
         strict = render_config.Schemas(pending=None)
-        self.assertTrue(render_config.validate(files, strict))
+        self.assertEqual(render_config.validate(files, strict), [])
 
         mistakes = {
             "already given": {**storage, "blobstore": {"blob_files": {"path": "/x"}}},

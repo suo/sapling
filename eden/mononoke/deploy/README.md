@@ -48,7 +48,7 @@ fails on the flag, command or config it does not know.
 
 | Change | What the deployment uses | Where it is set |
 |---|---|---|
-| Object store blobstore | The blobstore config `object_store`: a `url` (`gs://`, `s3://`), and `region` or `endpoint` where needed. Credentials come from the pod's cloud identity. | `storage.object_store` in the config input; the schema it is checked against, until the tree has it, is `config/pending_schema.json` |
+| Object store blobstore | The blobstore config `object_store`: a `url` (`gs://`, `s3://`), and `region` or `endpoint` where needed. Credentials come from the pod's cloud identity. | `storage.object_store` in the config input |
 | MySQL connector and schema | The `oss_remote` metadata config with `file://` references to mounted credentials; two databases, as the bookmarks tables cannot share one with the rest; the tree's migration tool (`tools/mysql_schema`), which the tools image carries and `mononoke-migrate` runs. | `storage.metadata.mysql` in the config input; `database` and `migrations` in `values.yaml` |
 | Token login | `--auth-token-file`, `--auth-oidc-config`, `--auth-behind-tls-proxy` and the other `--auth-*` flags; `--disable-mtls` on all three servers; `admin token mint`. | `auth` and `tls` in `values.yaml` |
 | Metrics and health listener | `--metrics-host-port`, serving `/metrics`, `/healthz` and `/readyz` on a port of its own; `--log-format json`. | `metrics` and `common.logFormat` in `values.yaml` |
