@@ -20,7 +20,9 @@
 //!   object names. Stores limit the length of a name, the strictest being a
 //!   local directory at about 240 bytes.
 //! * Keys can be enumerated by range, a page at a time.
-//! * Blob expiry is not recorded; use the store's own lifecycle rules.
+//! * Blobs do not expire: `BlobstoreWithExpiry` is not implemented, so an
+//!   ephemeral store on this blobstore refuses expiry requests and has to
+//!   delete its blobs itself.
 //!
 //! Credentials are never part of the configuration: they come from the
 //! environment the process runs in (workload identity, instance metadata,

@@ -516,6 +516,18 @@ pub async fn raw_blobstore_enumerable_with_unlink<'a>(
     }
 }
 
+/// Whether the blobstore can expire blobs by itself, that is whether
+/// `make_blobstore_enumerable_with_expiry` can build it. One that cannot is
+/// built with `make_blobstore_enumerable_with_unlink`.
+pub fn blobstore_offers_expiry(blobconfig: &BlobConfig) -> bool {
+    use BlobConfig::*;
+    match blobconfig {
+        Pack { blobconfig, .. } => blobstore_offers_expiry(blobconfig),
+        Manifold { .. } | ManifoldWithTtl { .. } | Files { .. } => true,
+        _ => false,
+    }
+}
+
 // Constructs the BlobstoreEnumerableWithExpiry store implementations
 // for blobstores. If the blobstore is a wrapper blobstore, the inner
 // physical blobstore construction is delegated to another function
@@ -558,8 +570,9 @@ pub async fn raw_blobstore_enumerable_with_expiry<'a>(
         Files { .. } => make_files_blobstore(blobconfig, blobstore_options)
             .await
             .map(|store| Arc::new(store) as Arc<dyn BlobstoreEnumerableWithExpiry>),
-        ObjectStore { .. } => make_objectstore_blobstore(blobconfig, blobstore_options)
-            .map(|store| Arc::new(store) as Arc<dyn BlobstoreEnumerableWithExpiry>),
+        ObjectStore { .. } => bail!(
+            "An object store blobstore has no blob expiry: build it with unlink and enumeration only"
+        ),
         _ => bail!("Not a physical blobstore that supports unlink + keysource"),
     }
 }
@@ -896,7 +909,6 @@ mod tests {
     use std::num::NonZeroU32;
     use std::path::Path;
 
-    use blobstore::BlobExpiry;
     use blobstore::BlobstoreBytes;
     use blobstore::BlobstoreKeyParam;
     use context::CoreContext;
@@ -1036,7 +1048,7 @@ mod tests {
         assert!(store.get(&ctx, "missing").await?.is_none());
 
         // The leaf holds the packed form under the pack key.
-        let raw = make_with(fb, leaf, false, &options).await?;
+        let raw = make_with(fb, leaf.clone(), false, &options).await?;
         assert!(raw.get(&ctx, "key").await?.is_none());
         let stored = raw.get(&ctx, "key.pack").await?.expect("packed blob");
         assert!(stored.len() < value.len(), "the stored form is compressed");
@@ -1058,29 +1070,26 @@ mod tests {
                 .is_err()
         );
 
-        // Enumeration, expiry and unlink through the pack wrapper, as
-        // ephemeral storage uses them.
-        let with_expiry =
-            make_blobstore_enumerable_with_expiry(fb, packed.clone(), &options).await?;
-        with_expiry
-            .put_with_expiry(
+        // An object store has no blob expiry and is not offered as if it had.
+        assert!(!blobstore_offers_expiry(&leaf));
+        assert!(!blobstore_offers_expiry(&packed));
+        assert!(blobstore_offers_expiry(&BlobConfig::Files {
+            path: dir.path().join("files"),
+        }));
+        let with_expiry = make_blobstore_enumerable_with_expiry(fb, packed.clone(), &options).await;
+        let refusal = format!("{:#}", with_expiry.expect_err("no expiry on offer"));
+        assert!(refusal.contains("has no blob expiry"), "{refusal}");
+
+        // Enumeration and unlink through the pack wrapper, as ephemeral
+        // storage uses them.
+        let with_unlink = make_blobstore_enumerable_with_unlink(fb, packed, &options).await?;
+        with_unlink
+            .put(
                 &ctx,
                 "eph1.key".to_string(),
                 BlobstoreBytes::from_bytes("v"),
-                None,
-                BlobExpiry::AtUnixSeconds(100),
             )
             .await?;
-        with_expiry
-            .set_expiry(&ctx, "eph1.key", BlobExpiry::Never)
-            .await?;
-        assert!(
-            with_expiry
-                .set_expiry(&ctx, "eph1.missing", BlobExpiry::Never)
-                .await
-                .is_err()
-        );
-        let with_unlink = make_blobstore_enumerable_with_unlink(fb, packed, &options).await?;
         let everything = BlobstoreKeyParam::from(..);
         let listed = with_unlink.enumerate(&ctx, &everything).await?;
         assert_eq!(

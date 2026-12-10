@@ -16,7 +16,6 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use async_trait::async_trait;
-use blobstore::BlobExpiry;
 use blobstore::Blobstore;
 use blobstore::BlobstoreBytes;
 use blobstore::BlobstoreEnumerationData;
@@ -25,7 +24,6 @@ use blobstore::BlobstoreIsPresent;
 use blobstore::BlobstoreKeyParam;
 use blobstore::BlobstoreKeySource;
 use blobstore::BlobstoreMetadata;
-use blobstore::BlobstoreWithExpiry;
 use blobstore::CountedBlobstore;
 use blobstore::OverwriteStatus;
 use blobstore::PutBehaviour;
@@ -261,35 +259,6 @@ impl Blobstore for ObjectStoreBlob {
                 async move { client.delete(&name).await }
             })
             .await
-    }
-}
-
-/// Expiry is left to the store (for example a lifecycle rule on the bucket):
-/// the requested expiry is not recorded.
-#[async_trait]
-impl BlobstoreWithExpiry for ObjectStoreBlob {
-    async fn put_with_expiry<'a>(
-        &'a self,
-        ctx: &'a CoreContext,
-        key: String,
-        value: BlobstoreBytes,
-        put_behaviour: Option<PutBehaviour>,
-        _expiry: BlobExpiry,
-    ) -> Result<OverwriteStatus> {
-        self.put_explicit(ctx, key, value, put_behaviour.unwrap_or(self.put_behaviour))
-            .await
-    }
-
-    async fn set_expiry<'a>(
-        &'a self,
-        ctx: &'a CoreContext,
-        key: &'a str,
-        _expiry: BlobExpiry,
-    ) -> Result<()> {
-        if !self.object_exists(ctx, key).await? {
-            bail!("ObjectStoreBlob::set_expiry: key {key} not present");
-        }
-        Ok(())
     }
 }
 

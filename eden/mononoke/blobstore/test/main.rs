@@ -973,38 +973,6 @@ async fn objectstoreblob_instances_share_storage(fb: FacebookInit) -> Result<(),
 }
 
 #[mononoke::fbinit_test]
-async fn objectstoreblob_put_with_expiry_ignores_expiry(fb: FacebookInit) -> Result<(), Error> {
-    let ctx = CoreContext::test_mock(fb);
-    borrowed!(ctx);
-    let blobstore = ObjectStoreTest::memory().open(PutBehaviour::IfAbsent)?;
-    let value = BlobstoreBytes::from_bytes(Bytes::copy_from_slice(b"appleveldata"));
-
-    let status = blobstore
-        .put_with_expiry(
-            ctx,
-            "k".to_string(),
-            value.clone(),
-            None,
-            BlobExpiry::AtUnixSeconds(100),
-        )
-        .await?;
-    assert_eq!(status, OverwriteStatus::New);
-    assert_eq!(
-        blobstore.get(ctx, "k").await?.map(|b| b.into_bytes()),
-        Some(value)
-    );
-
-    blobstore.set_expiry(ctx, "k", BlobExpiry::Never).await?;
-    assert!(
-        blobstore
-            .set_expiry(ctx, "missing", BlobExpiry::Never)
-            .await
-            .is_err()
-    );
-    Ok(())
-}
-
-#[mononoke::fbinit_test]
 async fn objectstoreblob_rejects_bad_configuration(fb: FacebookInit) -> Result<(), Error> {
     let ctx = CoreContext::test_mock(fb);
     borrowed!(ctx);
