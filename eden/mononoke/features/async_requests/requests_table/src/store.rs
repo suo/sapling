@@ -2339,6 +2339,10 @@ impl LongRunningRequestsQueue for SqlLongRunningRequestsQueue {
         ctx: &CoreContext,
         request_types: &[&str],
     ) -> Result<i64> {
+        if request_types.is_empty() {
+            // `IN ()` is not valid on every server; it would count nothing.
+            return Ok(0);
+        }
         let types: Vec<RequestType> = request_types
             .iter()
             .map(|t| RequestType(t.to_string()))

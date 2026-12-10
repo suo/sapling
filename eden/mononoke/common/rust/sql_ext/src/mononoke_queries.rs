@@ -55,6 +55,24 @@ const RETRY_ATTEMPTS: usize = 2;
 /// without running a query, and a list longer than `MAX_UNION_LIST_LEN` (1000) is rejected
 /// before running one. SQLite caps compound `SELECT`s, so there the copies run in
 /// statements of at most 100.
+/// Stock MySQL rejects `x IN ()`. Answer for it when the statement cannot
+/// touch a row with one of its lists empty (see `oss::empty_list`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! _answer_for_empty_list_on_stock_mysql {
+    ($is_stock_mysql:expr, $sql:expr, ($( $lname:ident )*), $answer:expr) => {
+        #[cfg(not(fbcode_build))]
+        {
+            let empty: &[&str] = &[$( if $lname.is_empty() { stringify!($lname) } else { "" } ),*];
+            if $is_stock_mysql
+                && $crate::_macro_internal::empty_lists_mean_no_rows($sql, empty)
+            {
+                return $answer;
+            }
+        }
+    };
+}
+
 #[macro_export]
 macro_rules! mononoke_queries {
     () => {};
@@ -805,6 +823,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<(Vec<($( $rtype, )*)>, Option<QueryTelemetry>)> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok((Vec::new(), None))
+                    );
                     let query_name = stringify!($name);
                     let shard_name = connection.shard_name();
                     // Check if any parameter is a RepositoryId and pass it to telemetry
@@ -856,6 +880,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<(Transaction, Vec<($( $rtype, )*)>)> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok((transaction, Vec::new()))
+                    );
                     let query_name = stringify!($name);
                     let query_repo_ids = $crate::extract_repo_ids_from_queries!($($pname: $ptype; )*);
                     $crate::read_query_with_transaction!(
@@ -1015,6 +1045,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<Vec<($( $rtype, )*)>> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok(Vec::new())
+                    );
                     // Prepare cache data
                     let mut hasher = XxHash3_128::with_seed(0);
                     $(
@@ -1090,6 +1126,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<(Transaction, Vec<($( $rtype, )*)>)> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok((transaction, Vec::new()))
+                    );
                     let query_name = stringify!($name);
                     let query_repo_ids = $crate::extract_repo_ids_from_queries!($($pname: $ptype; )*);
                     $crate::read_query_with_transaction!(
@@ -1333,6 +1375,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<WriteResult> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok(WriteResult::new(None, 0, None))
+                    );
                     let query_name = stringify!($name);
                     let cri = sql_query_tel.client_request_info();
                     // Convert ClientRequestInfo to string if present
@@ -1383,6 +1431,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<(Transaction, WriteResult)> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok((transaction, WriteResult::new(None, 0, None)))
+                    );
                     let query_name = stringify!($name);
 
                     let Transaction {

@@ -83,6 +83,8 @@ pub mod _macro_internal {
     pub use crate::SqlConnections;
     pub use crate::Transaction;
     pub use crate::hasher::XxHash3_128;
+    #[cfg(not(fbcode_build))]
+    pub use crate::oss::empty_lists_mean_no_rows;
     pub use crate::mononoke_queries::CacheData;
     pub use crate::mononoke_queries::CachedQueryResult;
     pub use crate::mononoke_queries::query_with_consistency_no_cache;

@@ -5,6 +5,7 @@
  * GNU General Public License version 2.
  */
 
+mod empty_list;
 mod errors;
 #[cfg(test)]
 mod live_tests;
@@ -21,6 +22,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use fbinit::FacebookInit;
 
+pub use self::empty_list::empty_lists_mean_no_rows;
 pub use self::errors::MysqlErrorKind;
 pub use self::errors::classify;
 pub use self::errors::is_lock_wait_timeout;

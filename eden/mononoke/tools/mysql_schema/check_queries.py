@@ -17,6 +17,9 @@ fails the check; warnings such as deprecations are reported.
 The databases must have the schema applied (see migrate.py). Known rejects are
 listed in known_query_failures.txt; the check fails on any other reject, and
 on a listed query that is now accepted.
+
+It also fails for a query with a list parameter that could reach the server
+with an empty list unnoticed (see empty_lists.py).
 """
 
 import argparse
@@ -26,6 +29,7 @@ import re
 import subprocess
 import sys
 
+import empty_lists
 import schema_lib
 
 KNOWN_FAILURES = os.path.join(schema_lib.HERE, "known_query_failures.txt")
@@ -238,6 +242,8 @@ def main():
 
     for key in sorted(set(known) - seen_known):
         unexpected.append(f"{key}: listed in known_query_failures.txt but not rejected")
+    empty_list_summary, empty_list_failures = empty_lists.check(queries)
+    unexpected.extend(empty_list_failures)
 
     if args.json:
         with open(args.json, "w") as f:
@@ -246,6 +252,7 @@ def main():
         f"{len(queries)} queries: {counts['ok']} accepted, {counts['warning']} accepted with warnings, "
         f"{counts['rejected']} rejected ({len(seen_known)} known), {counts['skipped']} skipped"
     )
+    print(empty_list_summary)
     for line in unexpected:
         print(f"FAIL {line}", file=sys.stderr)
     return 1 if unexpected else 0
