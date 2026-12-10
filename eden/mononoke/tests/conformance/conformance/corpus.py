@@ -236,9 +236,8 @@ def shape_history(s: Stream, p: Params) -> list[int]:
 
 
 def shape_refs(s: Stream, p: Params, history: list[int]) -> None:
-    """Many branches and tags, with awkward but legal names."""
+    """Many branches and tags, with awkward but legal ASCII names."""
     names = [
-        "feature/ünïcode",
         "user/name/topic",
         "UPPER",
         "with.dot",
@@ -264,7 +263,19 @@ def shape_refs(s: Stream, p: Params, history: list[int]) -> None:
         s.light_tag(f"v0.{i}", at)
         s.tag(f"release-{i}", at, f"Release {i}\n\nAnnotated tag number {i}.\n")
     s.light_tag("v1.0.0-rc.1+build.5", history[-1])
-    s.tag("ünïcode-tag", history[-1], "Tag with a non-ASCII name.\n")
+
+
+def shape_refs_unicode(s: Stream, p: Params) -> None:
+    """Branch and tag names outside ASCII, which git stores as UTF-8."""
+    blob = s.blob("ünïcode\n".encode())
+    tip = s.commit(
+        "feature/ünïcode",
+        "Branch with a non-ASCII name\n",
+        [("M", "100644", blob, "file")],
+    )
+    s.branch("日本語/ブランチ", tip)
+    s.light_tag("ünïcode-light", tip)
+    s.tag("ünïcode-tag", tip, "Tag with a non-ASCII name.\n")
 
 
 def shape_merges(s: Stream, p: Params, history: list[int]) -> None:
@@ -570,6 +581,7 @@ def shape_raw(s: Stream, p: Params) -> None:
 SHAPES = (
     "history",
     "refs",
+    "refs-unicode",
     "merges",
     "submodules",
     "lfs",
@@ -596,6 +608,7 @@ def build(
     if {"history", "refs", "merges"} & set(shapes):
         history = shape_history(s, p)
     simple = {
+        "refs-unicode": shape_refs_unicode,
         "submodules": shape_submodules,
         "lfs": shape_lfs,
         "large": shape_large,
@@ -632,7 +645,7 @@ def digest(refs: dict[str, str], objects: set[str]) -> str:
 
 # digest() of build(SHAPES) with default parameters, whatever git built it.
 # It changes only when the corpus is changed on purpose.
-FULL_DIGEST = "f14176ea69bdc8da7f34be38fbd2fc71f11bd3f32d6bb3141e252a46bbd511a5"
+FULL_DIGEST = "701de7a4f8923548b54b43de4207123390502ebd1c6709c7327d2500cca94283"
 
 
 def materialize(git: Git, corpus: Corpus, name: str) -> str:

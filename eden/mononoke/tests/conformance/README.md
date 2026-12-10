@@ -121,8 +121,8 @@ of reachable object IDs. Each corpus shape also runs alone
 The corpus (`conformance/corpus.py`) is generated, deterministic, and
 needs no network: a `git fast-import` stream plus a short plumbing script.
 Shapes: `history` (long linear history with edits, deletions, renames),
-`refs` (many branches and tags), `merges` (two-parent, criss-cross,
-octopus), `submodules`, `lfs`, `large`, `modes` (executables, symlinks,
+`refs` (many branches and tags), `refs-unicode` (ref names outside
+ASCII), `merges` (two-parent, criss-cross, octopus), `submodules`, `lfs`, `large`, `modes` (executables, symlinks,
 type changes), `names` (unicode, spaces, leading dashes, case-only
 differences), `names-bytes` (names that are not UTF-8), `empty` (empty
 commits and an empty root), `raw` (signed commits, non-UTF-8 messages,
