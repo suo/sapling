@@ -120,6 +120,7 @@ members = [
   "common/scuba_ext",
   "common/session_id",
   "common/sql_construct",
+  "common/stats_prometheus",
   "common/three_way_merge",
   "common/thrift_convert",
   "common/thrift_convert/proc_macros",

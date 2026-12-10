@@ -18681,6 +18681,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "stats_prometheus"
+version = "0.1.0"
+dependencies = [
+ "fbinit",
+ "libc",
+ "mononoke_macros",
+ "regex",
+ "stats",
+ "stats_traits",
+ "tracing",
+]
+
+[[package]]
 name = "stats_traits"
 version = "0.1.0"
 dependencies = [
