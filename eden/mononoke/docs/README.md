@@ -114,6 +114,9 @@ Metrics (ODS/stats), logging (Scuba), tracing, dashboards, health checks, and pe
 **[6.4 - SCS Reduced Availability Workarounds](6.4-scs-reduced-availability.md)**
 How to work around SCS reduced availability when downstream consequences would be SEV1 or above. Covers immediate mitigation actions, alternative access paths, and guidance for downstream service owners.
 
+**[6.7 - Repository Lifecycle](6.7-repository-lifecycle.md)**
+Operator runbook: create a repo, import an existing Git repository, verify that a repo's data is complete, and retire or rename a repo.
+
 ### Appendix A. Future Improvements
 
 **[A.1 - Better Engineering](A.1-better-engineering.md)**

@@ -23,7 +23,9 @@ use bonsai_git_mapping::SqlBonsaiGitMappingBuilder;
 use context::CoreContext;
 use fbinit::FacebookInit;
 use mononoke_macros::mononoke;
+use mononoke_types::ChangesetId;
 use mononoke_types::RepositoryId;
+use mononoke_types::hash::Blake2;
 use mononoke_types::hash::GitSha1;
 use mononoke_types_mocks::changesetid as bonsai;
 use mononoke_types_mocks::hash::*;
@@ -132,6 +134,46 @@ async fn test_add_and_get(fb: FacebookInit) -> Result<(), Error> {
         .get_bonsai_from_git_sha1(&ctx, ONES_GIT_SHA1)
         .await?;
     assert_eq!(result, Some(bonsai::ONES_CSID));
+
+    Ok(())
+}
+
+/// A clone looks up every commit of a repo at once, which is more ids than
+/// one SQLite statement takes variables.
+#[cfg(not(fbcode_build))]
+#[mononoke::fbinit_test]
+async fn test_get_more_ids_than_a_statement_takes(fb: FacebookInit) -> Result<(), Error> {
+    let ctx = CoreContext::test_mock(fb);
+    let mapping = SqlBonsaiGitMappingBuilder::with_sqlite_in_memory()?
+        .build(REPO_ZERO, RendezVousOptions::for_test());
+
+    let entries: Vec<_> = (0..40_000u32)
+        .map(|i| {
+            let mut bcs_id = [0u8; 32];
+            bcs_id[..4].copy_from_slice(&i.to_be_bytes());
+            let mut git_sha1 = [1u8; 20];
+            git_sha1[..4].copy_from_slice(&i.to_be_bytes());
+            BonsaiGitMappingEntry {
+                bcs_id: ChangesetId::new(Blake2::from_byte_array(bcs_id)),
+                git_sha1: GitSha1::from_byte_array(git_sha1),
+            }
+        })
+        .collect();
+    for chunk in entries.chunks(5_000) {
+        mapping.bulk_add(&ctx, chunk).await?;
+    }
+
+    let bcs_ids = entries.iter().map(|entry| entry.bcs_id).collect();
+    let mut by_bonsai = mapping.get(&ctx, BonsaisOrGitShas::Bonsai(bcs_ids)).await?;
+    by_bonsai.sort_by_key(|entry| entry.bcs_id);
+    assert_eq!(by_bonsai, entries);
+
+    let git_sha1s = entries.iter().map(|entry| entry.git_sha1).collect();
+    let mut by_git = mapping
+        .get(&ctx, BonsaisOrGitShas::GitSha1(git_sha1s))
+        .await?;
+    by_git.sort_by_key(|entry| entry.bcs_id);
+    assert_eq!(by_git, entries);
 
     Ok(())
 }

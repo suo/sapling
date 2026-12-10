@@ -23,6 +23,12 @@ fn sqlite_setup_connection(con: &SqliteConnection) {
     // By default, the `LIKE` operator is case-insensitive.  This doesn't
     // match MySQL, so change it to case-sensitive.
     let _ = con.pragma_update(None, "case_sensitive_like", true);
+
+    // The SQLite that open source builds bundle enforces foreign keys by
+    // default. Stores bind strings as blobs, which never equal the text keys
+    // of a referenced table, so a write to a referencing table always fails.
+    #[cfg(not(fbcode_build))]
+    let _ = con.pragma_update(None, "foreign_keys", false);
 }
 
 // Open a single sqlite connection to a new in memory database
