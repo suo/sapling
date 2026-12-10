@@ -13,7 +13,7 @@
 //!
 //! | Variable | Meaning | Default |
 //! |---|---|---|
-//! | `MONONOKE_MYSQL_TLS_MODE` | `disabled`, `required` (encrypt, do not verify the server), `verify-ca` or `verify-identity` | `verify-identity` if a CA is given, else `required` |
+//! | `MONONOKE_MYSQL_TLS_MODE` | `disabled` (plaintext), `required` (encrypt, do not verify the server), `verify-ca` or `verify-identity` | `verify-identity`; `required` for a loopback host when no CA is given |
 //! | `MONONOKE_MYSQL_TLS_CA` | PEM file with the CA certificates to trust instead of the system ones | none |
 //! | `MONONOKE_MYSQL_POOL_MAX` | most connections per pool | 50 |
 //! | `MONONOKE_MYSQL_POOL_MIN` | idle connections a pool keeps open | 2 |
@@ -26,6 +26,7 @@
 //! by every store that uses the database.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -70,7 +71,8 @@ pub(crate) enum TlsMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
-    pub tls_mode: TlsMode,
+    /// `None` when not configured: see `tls_mode_for`.
+    pub tls_mode: Option<TlsMode>,
     pub tls_ca: Option<PathBuf>,
     pub pool_min: usize,
     pub pool_max: usize,
@@ -97,12 +99,11 @@ impl Settings {
 
         let tls_ca = var("MONONOKE_MYSQL_TLS_CA").map(PathBuf::from);
         let tls_mode = match var("MONONOKE_MYSQL_TLS_MODE").as_deref() {
-            None if tls_ca.is_some() => TlsMode::VerifyIdentity,
-            None => TlsMode::Required,
-            Some("disabled") => TlsMode::Disabled,
-            Some("required") => TlsMode::Required,
-            Some("verify-ca") => TlsMode::VerifyCa,
-            Some("verify-identity") => TlsMode::VerifyIdentity,
+            None => None,
+            Some("disabled") => Some(TlsMode::Disabled),
+            Some("required") => Some(TlsMode::Required),
+            Some("verify-ca") => Some(TlsMode::VerifyCa),
+            Some("verify-identity") => Some(TlsMode::VerifyIdentity),
             Some(other) => bail!(
                 "MONONOKE_MYSQL_TLS_MODE={other:?}: expected disabled, required, verify-ca or verify-identity"
             ),
@@ -126,14 +127,25 @@ impl Settings {
         })
     }
 
-    fn ssl_opts(&self) -> Option<SslOpts> {
+    /// The server is verified unless the mode says otherwise. The one
+    /// exception is a loopback host with no CA to check it against, where a
+    /// self-signed server certificate is the norm.
+    pub(crate) fn tls_mode_for(&self, host: &str) -> TlsMode {
+        match self.tls_mode {
+            Some(mode) => mode,
+            None if self.tls_ca.is_none() && is_loopback(host) => TlsMode::Required,
+            None => TlsMode::VerifyIdentity,
+        }
+    }
+
+    fn ssl_opts(&self, host: &str) -> Option<SslOpts> {
         let trusted = |opts: SslOpts| match &self.tls_ca {
             Some(ca) => opts
                 .with_root_certs(vec![ca.clone().into()])
                 .with_disable_built_in_roots(true),
             None => opts,
         };
-        match self.tls_mode {
+        match self.tls_mode_for(host) {
             TlsMode::Disabled => None,
             TlsMode::Required => Some(SslOpts::default().with_danger_accept_invalid_certs(true)),
             TlsMode::VerifyCa => {
@@ -141,6 +153,14 @@ impl Settings {
             }
             TlsMode::VerifyIdentity => Some(trusted(SslOpts::default())),
         }
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
     }
 }
 
@@ -266,7 +286,7 @@ pub(crate) fn build_opts(
         .tcp_keepalive(Some(TCP_KEEPALIVE))
         .conn_ttl(MAX_IDLE)
         .init(init_statements(settings, key))
-        .ssl_opts(settings.ssl_opts())
+        .ssl_opts(settings.ssl_opts(&key.host))
         .pool_opts(pool_opts);
     Ok(Opts::from(builder))
 }
@@ -425,7 +445,7 @@ mod tests {
     #[mononoke::test]
     fn default_settings() {
         let settings = settings_from(&[]).unwrap();
-        assert_eq!(settings.tls_mode, TlsMode::Required);
+        assert_eq!(settings.tls_mode, None);
         assert_eq!(settings.tls_ca, None);
         assert_eq!((settings.pool_min, settings.pool_max), (2, 50));
         assert_eq!(settings.conn_max_age, Some(Duration::from_secs(1800)));
@@ -435,20 +455,40 @@ mod tests {
     #[mononoke::test]
     fn a_ca_turns_on_verification() {
         let settings = settings_from(&[("MONONOKE_MYSQL_TLS_CA", "/certs/ca.pem")]).unwrap();
-        assert_eq!(settings.tls_mode, TlsMode::VerifyIdentity);
-        let ssl = settings.ssl_opts().unwrap();
-        assert!(!ssl.accept_invalid_certs());
-        assert!(!ssl.skip_domain_validation());
-        assert_eq!(ssl.root_certs().len(), 1);
+        for host in ["db.example", "127.0.0.1"] {
+            assert_eq!(settings.tls_mode_for(host), TlsMode::VerifyIdentity);
+            let ssl = settings.ssl_opts(host).unwrap();
+            assert!(!ssl.accept_invalid_certs());
+            assert!(!ssl.skip_domain_validation());
+            assert_eq!(ssl.root_certs().len(), 1);
+        }
 
         let settings = settings_from(&[
             ("MONONOKE_MYSQL_TLS_CA", "/certs/ca.pem"),
             ("MONONOKE_MYSQL_TLS_MODE", "verify-ca"),
         ])
         .unwrap();
-        let ssl = settings.ssl_opts().unwrap();
+        let ssl = settings.ssl_opts("db.example").unwrap();
         assert!(!ssl.accept_invalid_certs());
         assert!(ssl.skip_domain_validation());
+    }
+
+    #[mononoke::test]
+    fn the_server_is_verified_by_default() {
+        let settings = settings_from(&[]).unwrap();
+        // Against the system trust store: there is no CA to add.
+        for host in ["db.example", "10.1.2.3", "2001:db8::1", "localhost.example"] {
+            assert_eq!(settings.tls_mode_for(host), TlsMode::VerifyIdentity, "{host}");
+            let ssl = settings.ssl_opts(host).unwrap();
+            assert!(!ssl.accept_invalid_certs(), "{host}");
+            assert!(!ssl.skip_domain_validation(), "{host}");
+            assert!(ssl.root_certs().is_empty(), "{host}");
+        }
+        // Still encrypted, never plaintext.
+        for host in ["127.0.0.1", "127.8.9.10", "::1", "[::1]", "localhost", "LOCALHOST"] {
+            assert_eq!(settings.tls_mode_for(host), TlsMode::Required, "{host}");
+            assert!(settings.ssl_opts(host).unwrap().accept_invalid_certs(), "{host}");
+        }
     }
 
     #[mononoke::test]
@@ -456,11 +496,14 @@ mod tests {
         let ssl = |mode| {
             settings_from(&[("MONONOKE_MYSQL_TLS_MODE", mode)])
                 .unwrap()
-                .ssl_opts()
+                .ssl_opts("db.example")
         };
+        // Only an explicit choice gives up verification or encryption.
         assert!(ssl("disabled").is_none());
         assert!(ssl("required").unwrap().accept_invalid_certs());
         assert!(!ssl("verify-identity").unwrap().accept_invalid_certs());
+        let loopback = settings_from(&[("MONONOKE_MYSQL_TLS_MODE", "verify-identity")]).unwrap();
+        assert!(!loopback.ssl_opts("127.0.0.1").unwrap().accept_invalid_certs());
         assert!(settings_from(&[("MONONOKE_MYSQL_TLS_MODE", "preferred")]).is_err());
     }
 

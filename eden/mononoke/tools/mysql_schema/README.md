@@ -72,7 +72,7 @@ environment variables:
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `MONONOKE_MYSQL_TLS_MODE` | `disabled`, `required` (encrypt without verifying the server), `verify-ca`, `verify-identity` | `verify-identity` with a CA, else `required` |
+| `MONONOKE_MYSQL_TLS_MODE` | `disabled` (plaintext), `required` (encrypt without verifying the server), `verify-ca`, `verify-identity` | `verify-identity`; `required` for a loopback host when no CA is given |
 | `MONONOKE_MYSQL_TLS_CA` | PEM file with the CA certificates to trust instead of the system ones | none |
 | `MONONOKE_MYSQL_POOL_MAX` | most connections per pool | 50 |
 | `MONONOKE_MYSQL_POOL_MIN` | idle connections a pool keeps open | 2 |
