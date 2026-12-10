@@ -12,10 +12,12 @@ use std::sync::atomic::Ordering;
 use mononoke_macros::mononoke;
 use tokio::sync::Notify;
 use tokio::task::yield_now;
+use tracing::Dispatch;
 use tracing::Event;
 use tracing::Level;
 use tracing::Metadata;
 use tracing::Subscriber;
+use tracing::level_filters::LevelFilter;
 use tracing::span;
 
 use super::*;
@@ -133,6 +135,40 @@ impl Subscriber for WarningCounter {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
+
+    fn enter(&self, _span: &span::Id) {}
+
+    fn exit(&self, _span: &span::Id) {}
+}
+
+/// A subscriber that wants nothing, to be the first of two in the process.
+///
+/// While a process has one subscriber, tracing lets the thread that first
+/// reaches an event decide for every thread whether the event is wanted. A
+/// test that runs at the same time has no subscriber, and its thread
+/// decides that the event is not. With two subscribers, tracing asks them
+/// instead. This one is made first and keeps all levels off, so that no
+/// thread gets to decide before the second exists.
+struct Uninterested;
+
+impl Subscriber for Uninterested {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        false
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::OFF)
+    }
+
+    fn new_span(&self, _attributes: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+
+    fn event(&self, _event: &Event<'_>) {}
 
     fn enter(&self, _span: &span::Id) {}
 
@@ -266,6 +302,7 @@ async fn does_not_use_credentials_inside_expiry_margin() -> Result<()> {
 #[mononoke::test]
 async fn limits_failure_warnings_to_one_per_interval() -> Result<()> {
     tokio::time::pause();
+    let _uninterested = Dispatch::new(Uninterested);
     let warnings = WarningCounter::default();
     let _subscriber = tracing::subscriber::set_default(warnings.clone());
     let provider = CachingCredentialsProvider::new(
