@@ -4,7 +4,7 @@
 # column <group> <MySQL table> <column> <most it holds, or -> [chars|bytes]
 group blobstore_wal 1
 group bonsai_hg_mapping 1
-group bookmarks 1
+group bookmarks 2
 group commit_derived_data_mapping 1
 group commit_graph 1
 group ephemeral_blobstore 1
