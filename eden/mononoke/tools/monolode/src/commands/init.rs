@@ -81,7 +81,7 @@ pub(crate) struct Args {
     /// Endpoint of the object store, for an emulator or a compatible service
     #[arg(long, requires = "blobstore_url")]
     pub(crate) blobstore_endpoint: Option<String>,
-    /// Region of the object store's bucket
+    /// Region of the object store's bucket (s3:// only)
     #[arg(long, requires = "blobstore_url")]
     pub(crate) blobstore_region: Option<String>,
     /// Send unsigned requests to the object store

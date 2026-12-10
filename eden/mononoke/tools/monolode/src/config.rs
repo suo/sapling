@@ -194,7 +194,11 @@ fn storage_config(deployment_dir: &Path, storage: &BlobStorage) -> RawStorageCon
             metadata: RawDbConfig::local(local_db(&sqlite)),
             initial_bubble_lifespan_secs: 1000,
             bubble_expiration_grace_secs: 1000,
-            bubble_deletion_mode: RawBubbleDeletionMode::DISABLED,
+            bubble_deletion_mode: match storage {
+                BlobStorage::Files => RawBubbleDeletionMode::DISABLED,
+                // An object store cannot expire blobs: cleanup deletes them.
+                BlobStorage::ObjectStore { .. } => RawBubbleDeletionMode::MARK_AND_DELETE,
+            },
         }),
         ..Default::default()
     }
@@ -582,6 +586,10 @@ mod tests {
         assert!(
             !deployment.to_string().contains("blob_files"),
             "no blobstore is left on local files"
+        );
+        assert_eq!(
+            repodata["ephemeral_blobstore"]["bubble_deletion_mode"], 2,
+            "expired snapshots are deleted, not left to a blob expiry"
         );
     }
 

@@ -112,6 +112,12 @@ monolode init ~/local/my-deployment --bin-dir ~/bin \
     --blobstore-endpoint http://localhost:9000 --blobstore-region us-east-1
 ```
 
+The servers check the store when they start, and stop with an error if
+the bucket cannot be listed. An object store has no blob expiry and no
+links: the deployment deletes expired snapshots itself (bubble deletion
+mode mark-and-delete, run by `ephemeral-store cleanup`), and the packer
+refuses to run on it. `--blobstore-region` applies to `s3://` only.
+
 ## Repos, config, knobs
 
 ```sh

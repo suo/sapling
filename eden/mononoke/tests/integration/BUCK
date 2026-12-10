@@ -165,7 +165,7 @@ dott_test(
 
 dott_test(
     name = "object-store-blobstore",
-    dott_files = ["test-object-store-blobstore.t"],
+    dott_files = glob(["test-object-store-blobstore*.t"]),
     enable_remote_execution = True,
     deps = [
         "//eden/mononoke:mononoke",
