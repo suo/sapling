@@ -111,7 +111,8 @@ an attacker's push.
    Jobs of the chart (README, "Add a repo"):
 
    ```sh
-   # one per repo; each must end with "PASSED verify"
+   # one per repo; each must end with "PASSED verify". A repo that had no
+   # commits at T fails unless "--allow-empty" follows its name
    ... --set adminJob.command=mononoke_repo.py --set-json 'adminJob.args=["verify", "--repo", "NAME"]'
    # every Git repo still has its HEAD and its owner
    ... --set adminJob.command=admin --set-json 'adminJob.args=["bootstrap-repo", "--all-repos", "--check"]'
