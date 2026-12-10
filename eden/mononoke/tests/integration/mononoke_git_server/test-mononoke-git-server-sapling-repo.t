@@ -30,6 +30,10 @@ Prepare the repo for Git clients as well, then serve it to them
   repo (id 0): HG repo, nothing to do
   $ mononoke_admin bootstrap-repo -R repo --git
   repo (id 0): HEAD: refs/heads/main (created), source of truth: mononoke (created)
+
+From then on it is checked like a Git repo
+  $ mononoke_admin bootstrap-repo --all-repos --check
+  repo (id 0): HEAD: refs/heads/main, source of truth: mononoke
   $ mononoke_git_service
   $ cd "$TESTTMP"
   $ quiet git_client clone "$MONONOKE_GIT_SERVICE_BASE_URL/repo.git" git

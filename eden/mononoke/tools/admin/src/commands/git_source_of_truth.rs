@@ -119,6 +119,17 @@ fn describe_stale(stale: &[GitSourceOfTruthConfigEntry]) -> String {
         .join(", ")
 }
 
+/// The rows that have the repo's name or id but belong to another repo, as
+/// a deleted or renamed repo leaves behind.
+pub(crate) async fn stale_rows(
+    ctx: &CoreContext,
+    config: &dyn GitSourceOfTruthConfig,
+    repo_id: RepositoryId,
+    repo_name: &str,
+) -> Result<Vec<GitSourceOfTruthConfigEntry>> {
+    Ok(rows(ctx, config, repo_id, repo_name).await?.stale)
+}
+
 /// The source of truth recorded for the repo, if any. Fails when a row has
 /// the repo's name or id but belongs to another repo.
 pub(crate) async fn current(
@@ -157,16 +168,29 @@ pub(crate) async fn set(
                 describe_stale(&stale),
             );
         }
-        // The store deletes only reserved rows.
-        let names: Vec<RepositoryName> = stale.into_iter().map(|entry| entry.repo_name).collect();
-        config
-            .update_source_of_truth_by_repo_names(ctx, GitSourceOfTruth::Reserved, &names)
-            .await
-            .context("reserving the stale rows")?;
-        config
-            .delete_source_of_truth_by_repo_names_for_reserved_repos(ctx, &names)
-            .await
-            .context("deleting the stale rows")?;
+        for entry in stale {
+            // The store deletes only reserved rows, and only the row it is
+            // shown: one that changed in between stays.
+            config
+                .update_source_of_truth_by_repo_names(
+                    ctx,
+                    GitSourceOfTruth::Reserved,
+                    std::slice::from_ref(&entry.repo_name),
+                )
+                .await
+                .context("reserving the stale row")?;
+            let deleted = config
+                .delete_reserved_row(ctx, entry.id, entry.mutation_id)
+                .await
+                .context("deleting the stale row")?;
+            if deleted != 1 {
+                bail!(
+                    "the row of {} (id {}) changed while it was being replaced; run again",
+                    entry.repo_name,
+                    entry.repo_id,
+                );
+            }
+        }
     }
     let name = RepositoryName(repo_name.to_owned());
     let previous = own.map(|entry| entry.source_of_truth);
@@ -178,9 +202,14 @@ pub(crate) async fn set(
                 .await?
         }
         None => {
+            // An insert, not an upsert: a row that appeared since the read
+            // above is someone else's decision and must not be overwritten.
             config
-                .insert_or_update_repo(ctx, repo_id, name.clone(), target)
-                .await?
+                .insert_repos(ctx, &[(repo_id, name.clone(), target, None)])
+                .await
+                .with_context(|| {
+                    format!("{repo_name} (id {repo_id}) got a row in the meantime; run again")
+                })?
         }
     }
     // A write that matched no row, or another row, reports no error.
@@ -216,6 +245,14 @@ pub async fn run(app: MononokeApp, args: CommandArgs) -> Result<()> {
         }
         GitSourceOfTruthSubcommand::Set(set_args) => {
             let target = set_args.source_of_truth.into();
+            if set_args.replace_stale_row {
+                for entry in stale_rows(&ctx, config, repo_id, repo_name).await? {
+                    println!(
+                        "replacing the row of {} (id {}), which was {}",
+                        entry.repo_name, entry.repo_id, entry.source_of_truth
+                    );
+                }
+            }
             let previous = set(
                 &ctx,
                 config,

@@ -8,6 +8,14 @@
   $ COMMIT_IDENTITY_SCHEME=3 setup_common_config blob_files
   $ REPOID=1 REPONAME=hgrepo setup_mononoke_repo_config hgrepo
 
+A name that cannot be a branch is not stored as HEAD
+  $ mononoke_admin bootstrap-repo -R repo --default-branch "../../etc"
+  Error: --default-branch
+  
+  Caused by:
+      "../../etc" is not a valid branch name
+  [1]
+
 A Git repo that is only in the config lacks what Git clients need
   $ mononoke_admin bootstrap-repo -R repo --check
   repo (id 0): HEAD: missing, source of truth: missing

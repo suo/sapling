@@ -42,6 +42,7 @@ behind, is reported and only replaced on request
   Error: the source of truth table has repo (id 7) where repo (id 0) is expected; pass --replace-stale-row to replace it
   [1]
   $ mononoke_admin git-source-of-truth -R repo set mononoke --replace-stale-row
+  replacing the row of repo (id 7), which was locked
   repo (id 0): not set -> mononoke
   $ mononoke_admin git-source-of-truth -R repo list
   repo (id 0): mononoke
