@@ -40,7 +40,8 @@ pub fn init_cachelib(
         // The local cache is in process memory. There is no shared cache.
         assert!(
             args.cache_mode == CacheMode::LocalOnly,
-            "open source builds support --cache-mode=local-only and --cache-mode=disabled",
+            "a shared cache needs cachelib, and cachelib works only for fbcode builds: \
+             use --cache-mode=local-only or --cache-mode=disabled",
         );
         oss::init_cachelib_from_settings(fb, settings)
             .expect("cache initialization should always succeed");
