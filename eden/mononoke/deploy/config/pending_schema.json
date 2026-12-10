@@ -1,0 +1,24 @@
+{
+  "comment": [
+    "Config schema that a server change adds and this tree does not have yet: the object",
+    "store blobstore, with the names it landed under. render_config.py lays it over",
+    "repos.thrift so that config for it can be rendered and checked now. An entry that",
+    "repos.thrift has gained is ignored: remove this file's entries once it has them all."
+  ],
+  "structs": {
+    "RawBlobstoreObjectStore": {
+      "url": "string",
+      "endpoint": "optional string",
+      "region": "optional string",
+      "anonymous": "optional bool",
+      "num_concurrent_operations": "optional i32",
+      "request_timeout_ms": "optional i64",
+      "max_retries": "optional i32"
+    }
+  },
+  "fields": {
+    "RawBlobstoreConfig": {
+      "object_store": "RawBlobstoreObjectStore"
+    }
+  }
+}

@@ -1,0 +1,329 @@
+# Checks, with mocked providers, what the module would create and the shape
+# of the outputs the chart and render_config.py consume. Nothing is created,
+# so nothing here shows that a cloud accepts it.
+
+mock_provider "google" {
+  mock_data "google_project" {
+    defaults = {
+      number = "123456789012"
+    }
+  }
+
+  mock_resource "google_compute_network" {
+    defaults = {
+      id = "projects/example-project/global/networks/mononoke"
+    }
+  }
+
+  mock_resource "google_service_account" {
+    defaults = {
+      name   = "projects/example-project/serviceAccounts/mononoke@example-project.iam.gserviceaccount.com"
+      email  = "mononoke@example-project.iam.gserviceaccount.com"
+      member = "serviceAccount:mononoke@example-project.iam.gserviceaccount.com"
+    }
+  }
+
+  mock_resource "google_sql_database_instance" {
+    defaults = {
+      private_ip_address = "10.20.0.3"
+    }
+  }
+}
+mock_provider "random" {}
+mock_provider "time" {}
+
+variables {
+  project                        = "example-project"
+  region                         = "us-central1"
+  domain                         = "scm.example.com"
+  control_plane_authorized_cidrs = ["203.0.113.7/32"]
+}
+
+run "application_load_balancer" {
+  command = apply
+
+  variables {
+    dns_zone = "example-zone"
+  }
+
+  assert {
+    condition     = output.helm_values.tls.mode == "loadBalancer" && output.helm_values.ingress.enabled
+    error_message = "An application load balancer ends the clients' TLS at an Ingress."
+  }
+
+  assert {
+    condition = alltrue([
+      for annotation in ["kubernetes.io/ingress.global-static-ip-name", "ingress.gcp.kubernetes.io/pre-shared-cert"] :
+      contains(keys(output.helm_values.ingress.annotations), annotation)
+    ])
+    error_message = "The Ingress needs the reserved address and the certificate."
+  }
+
+  assert {
+    condition     = sort(keys(output.helm_values.services)) == tolist(["gitServer", "lfsServer", "mononoke"])
+    error_message = "Service keys must be the chart's."
+  }
+
+  assert {
+    condition = alltrue([
+      for name, service in output.helm_values.services :
+      service.service.type == "ClusterIP" && service.service.annotations["cloud.google.com/app-protocols"] == "{\"https\":\"HTTPS\"}"
+    ])
+    error_message = "Every server is a TLS backend of the load balancer."
+  }
+
+  assert {
+    condition     = output.helm_values.services.gitServer.service.annotations["cloud.google.com/backend-config"] == "{\"default\":\"mononoke-git-server\"}"
+    error_message = "Each Service names the backend config of values/gke.yaml."
+  }
+
+  assert {
+    condition     = output.helm_values.services.lfsServer.publicUrl == "https://lfs.scm.example.com/"
+    error_message = "The LFS server needs its public URL."
+  }
+
+  assert {
+    condition     = output.hostnames == { mononoke = "sl.scm.example.com", gitServer = "git.scm.example.com", lfsServer = "lfs.scm.example.com" }
+    error_message = "Unexpected host names."
+  }
+
+  assert {
+    condition     = length(google_dns_record_set.hostnames) == 3 && length(google_compute_address.service) == 0 && length(output.dns_records) == 3
+    error_message = "One DNS record per host name, on the one global address."
+  }
+
+  assert {
+    condition     = output.blobstore_url == "gs://example-project-mononoke-blobs" && output.config_storage.object_store.url == output.blobstore_url
+    error_message = "Unexpected bucket URL."
+  }
+
+  assert {
+    condition     = output.config_storage.metadata.mysql.password_file == "/etc/mononoke/secrets/database/password" && output.helm_values.database.secretName == "mononoke-database"
+    error_message = "The config must name the files the chart mounts."
+  }
+
+  assert {
+    condition     = output.database_user == "mononoke" && output.database_admin_user == "mononoke_admin" && output.helm_values.migrations.secretName == "mononoke-database-admin"
+    error_message = "The migration connects as the schema's owner, the servers as another user."
+  }
+
+  assert {
+    condition     = output.config_storage.metadata.mysql.bookmarks_database == "mononoke_bookmarks" && output.helm_values.database.bookmarksName == "mononoke_bookmarks"
+    error_message = "The bookmarks tables need their own database."
+  }
+
+  # Data safety.
+
+  assert {
+    condition     = google_sql_database.this.deletion_policy == "PREVENT" && google_sql_database.bookmarks.deletion_policy == "PREVENT" && google_sql_user.admin.deletion_policy == "ABANDON"
+    error_message = "A destroy must not drop the databases or the admin user: the instance's protection is checked only after they are gone."
+  }
+
+  assert {
+    condition     = google_sql_database_instance.this.deletion_protection && google_sql_database_instance.this.settings[0].deletion_protection_enabled
+    error_message = "The instance must be protected from Terraform and from everyone else."
+  }
+
+  assert {
+    condition     = google_sql_database_instance.this.settings[0].retain_backups_on_delete && google_sql_database_instance.this.settings[0].final_backup_config[0].enabled && google_sql_database_instance.this.settings[0].final_backup_config[0].retention_days == 30
+    error_message = "Backups must outlive the instance, and deleting it must take a final one."
+  }
+
+  assert {
+    condition     = google_sql_database_instance.this.database_version == "MYSQL_8_4" && google_sql_database_instance.this.settings[0].backup_configuration[0].binary_log_enabled
+    error_message = "MySQL 8.4 with binary logs, for point-in-time recovery."
+  }
+
+  assert {
+    condition     = google_sql_database_instance.this.settings[0].edition == "ENTERPRISE" && google_sql_database_instance.this.settings[0].tier == "db-custom-4-16384"
+    error_message = "A db-custom tier needs the edition spelt out: the service's default refuses it."
+  }
+
+  assert {
+    condition     = !google_sql_database_instance.this.settings[0].ip_configuration[0].ipv4_enabled
+    error_message = "The database must have no public address."
+  }
+
+  assert {
+    condition     = !google_storage_bucket.blobs.force_destroy && google_storage_bucket.blobs.versioning[0].enabled && google_storage_bucket.blobs.soft_delete_policy[0].retention_duration_seconds == 30 * 86400
+    error_message = "The bucket keeps versions, keeps deleted objects restorable, and is never emptied by a destroy."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for rule in google_storage_bucket.blobs.lifecycle_rule : [
+        for condition in rule.condition :
+        condition.age == null && length(coalesce(condition.matches_prefix, [])) == 0 && condition.days_since_noncurrent_time == 30
+      ]
+    ])) && length(google_storage_bucket.blobs.lifecycle_rule) == 1
+    error_message = "No lifecycle rule may delete a live object: the servers do not expire blobs."
+  }
+
+  assert {
+    condition     = google_container_cluster.this.deletion_protection
+    error_message = "The cluster is protected by default."
+  }
+
+  # Passwords stay out of the state.
+
+  assert {
+    condition     = google_sql_user.admin.password == null && google_sql_user.admin.password_wo_version == 1
+    error_message = "The admin password must be a write-only argument."
+  }
+
+  assert {
+    condition     = google_secret_manager_secret_version.database_password.secret_data == null && google_secret_manager_secret_version.database_admin_password.secret_data == null
+    error_message = "The secret versions must take their data through the write-only argument."
+  }
+
+  # Access.
+
+  assert {
+    condition     = google_service_account_iam_member.workload_identity.member == "serviceAccount:example-project.svc.id.goog[mononoke/mononoke]"
+    error_message = "Workload Identity must bind the chart's service account."
+  }
+
+  assert {
+    condition     = !contains(keys(google_project_iam_member.nodes), "roles/artifactregistry.reader") && google_artifact_registry_repository_iam_member.nodes.role == "roles/artifactregistry.reader"
+    error_message = "Nodes read images of the one repository, not of the project."
+  }
+
+  assert {
+    condition     = google_container_cluster.this.master_authorized_networks_config[0].gcp_public_cidrs_access_enabled == false && google_container_cluster.this.database_encryption[0].state == "ENCRYPTED"
+    error_message = "The control plane admits the given ranges only, and Secrets are encrypted with the module's key."
+  }
+
+  assert {
+    condition     = contains(local.apis, "cloudresourcemanager.googleapis.com") && contains(local.apis, "iamcredentials.googleapis.com")
+    error_message = "The module must enable the APIs its resources and Workload Identity use."
+  }
+
+  assert {
+    condition     = google_container_node_pool.this.autoscaling[0].total_min_node_count == 3 && google_container_cluster.this.location == "us-central1"
+    error_message = "Node counts are totals, and the cluster is regional unless a zone is given."
+  }
+
+  assert {
+    condition     = output.helm_values.networkPolicy.ingressFrom == [{ ipBlock = { cidr = "130.211.0.0/22" } }, { ipBlock = { cidr = "35.191.0.0/16" } }] && output.helm_values.networkPolicy.egress.database == [{ ipBlock = { cidr = "10.20.0.3/32" } }]
+    error_message = "Only the load balancer reaches the serving ports, and the servers reach the database."
+  }
+
+  assert {
+    condition = output.helm_values.extraValues.securityPolicy == "mononoke" && output.helm_values.extraValues.sslPolicy == "mononoke" && anytrue([
+      for rule in google_compute_security_policy.this[0].rule :
+      rule.action == "throttle" && rule.rate_limit_options[0].rate_limit_threshold[0].count == 3000
+    ])
+    error_message = "Behind the application load balancer, requests are limited there."
+  }
+
+  assert {
+    condition     = jsonencode(output.helm_values) == jsonencode(jsondecode(file("${path.module}/../../chart/mononoke/values/example-terraform-gke.json")))
+    error_message = "The chart's example values must be what this module outputs: regenerate chart/mononoke/values/example-terraform-gke.json."
+  }
+}
+
+# Unprotecting the cluster must leave the data protected.
+# A new admin password does not touch the servers' password, and an
+# instance restored under another name can be adopted.
+run "admin_password_and_instance_name" {
+  command = apply
+
+  variables {
+    database_admin_password_version = 2
+    database_instance_name          = "mononoke-restored"
+  }
+
+  assert {
+    condition     = google_sql_user.admin.password_wo_version == 2 && google_secret_manager_secret_version.database_admin_password.secret_data_wo_version == 2 && google_secret_manager_secret_version.database_password.secret_data_wo_version == 1
+    error_message = "The admin password has its own version."
+  }
+
+  assert {
+    condition     = google_sql_database_instance.this.name == "mononoke-restored" && google_sql_database.this.instance == "mononoke-restored"
+    error_message = "The instance takes the name it is given."
+  }
+}
+
+run "cluster_unprotected" {
+  command = apply
+
+  variables {
+    cluster_deletion_protection = false
+  }
+
+  assert {
+    condition     = !google_container_cluster.this.deletion_protection
+    error_message = "The cluster's protection follows its variable."
+  }
+
+  assert {
+    condition     = google_sql_database_instance.this.deletion_protection && google_sql_database_instance.this.settings[0].deletion_protection_enabled && google_sql_database.this.deletion_policy == "PREVENT"
+    error_message = "The database must stay protected when the cluster is not."
+  }
+
+  assert {
+    condition     = !google_storage_bucket.blobs.force_destroy
+    error_message = "The bucket must stay protected when the cluster is not."
+  }
+}
+
+run "network_load_balancers" {
+  command = apply
+
+  variables {
+    load_balancer = "network"
+  }
+
+  assert {
+    condition     = output.helm_values.tls.mode == "server" && !output.helm_values.ingress.enabled && output.certificate == null
+    error_message = "With passthrough load balancers the servers end the clients' TLS."
+  }
+
+  assert {
+    condition = alltrue([
+      for name, service in output.helm_values.services :
+      service.service.type == "LoadBalancer" && service.service.externalTrafficPolicy == "Local" && !contains(keys(service.service.annotations), "cloud.google.com/backend-config")
+    ])
+    error_message = "Each server gets its own load balancer, which keeps client addresses and carries nothing of the Ingress."
+  }
+
+  assert {
+    condition     = length(google_compute_address.service) == 3 && length(google_dns_record_set.hostnames) == 0
+    error_message = "One reserved address per server; no records without a zone."
+  }
+
+  assert {
+    condition     = length(google_compute_security_policy.this) == 0 && output.helm_values.extraValues.securityPolicy == ""
+    error_message = "No request limit where there is no application load balancer."
+  }
+
+  assert {
+    condition     = jsonencode(output.helm_values) == jsonencode(jsondecode(file("${path.module}/../../chart/mononoke/values/example-terraform-gke-network.json")))
+    error_message = "The chart's example values must be what this module outputs: regenerate chart/mononoke/values/example-terraform-gke-network.json."
+  }
+}
+
+# The shape for a first evaluation: one zone, no standby.
+run "small" {
+  command = apply
+
+  variables {
+    cluster_zone               = "us-central1-a"
+    node_machine_type          = "e2-standard-2"
+    node_count_min             = 2
+    node_count_max             = 3
+    database_tier              = "db-custom-2-8192"
+    database_high_availability = false
+    database_storage_gb        = 20
+  }
+
+  assert {
+    condition     = google_container_cluster.this.location == "us-central1-a" && google_container_node_pool.this.location == "us-central1-a"
+    error_message = "A zone makes the cluster zonal."
+  }
+
+  assert {
+    condition     = google_sql_database_instance.this.settings[0].availability_type == "ZONAL" && google_sql_database_instance.this.settings[0].deletion_protection_enabled
+    error_message = "A small database is still a protected one."
+  }
+}

@@ -1,0 +1,190 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+{{- $fullname := include "mononoke.fullname" . }}
+{{- $release := dict "app.kubernetes.io/name" (include "mononoke.name" .) "app.kubernetes.io/instance" .Release.Name }}
+{{- $dns := list (dict "port" 53 "protocol" "UDP") (dict "port" 53 "protocol" "TCP") }}
+{{- /* Where the database is: the given peers, or the development pod. */}}
+{{- $database := $np.egress.database }}
+{{- if and (not .Values.database.host) .Values.development.mysql.enabled }}
+{{- $database = list (dict "podSelector" (dict "matchLabels" (merge (dict "app.kubernetes.io/component" "dev-mysql") $release))) }}
+{{- end }}
+{{- if $np.namespaceDefaultDeny }}
+# Nothing in the namespace is reached, or reaches anything, unless a policy
+# below allows it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-default-deny
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+{{- end }}
+{{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
+{{- $svc := index $.Values.services $name }}
+{{- if $svc.enabled }}
+---
+# Into a server: the serving port from where clients come, and from the
+# pod of `helm test`; the metrics port from where it is scraped.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-{{ $kind.component }}
+  labels:
+    {{- include "mononoke.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $kind.component }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "mononoke.selectorLabels" (dict "root" $ "component" $kind.component) | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: service
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "mononoke.selectorLabels" (dict "root" $ "component" "test") | nindent 14 }}
+        {{- with $np.ingressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    {{- if and $.Values.metrics.enabled $np.metricsFrom }}
+    - ports:
+        - port: metrics
+          protocol: TCP
+      from:
+        {{- toYaml $np.metricsFrom | nindent 8 }}
+    {{- end }}
+{{- end }}
+{{- end }}
+---
+# Out of the servers and the admin and bootstrap Jobs: DNS, the database,
+# and port 443 of the object store and the services that issue and check
+# credentials (and of a Git repository being imported).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-egress
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $release | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: ["mononoke", "git-server", "lfs-server", "admin", "bootstrap"]
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        {{- toYaml $np.egress.dns | nindent 8 }}
+      ports:
+        {{- toYaml $dns | nindent 8 }}
+    {{- with $database }}
+    - to:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - port: {{ $.Values.database.port }}
+          protocol: TCP
+    {{- end }}
+    {{- with $np.egress.https }}
+    - to:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - port: 443
+          protocol: TCP
+    {{- end }}
+    {{- if .Values.development.objectStore.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "mononoke.selectorLabels" (dict "root" . "component" "dev-objects") | nindent 14 }}
+      ports:
+        - port: {{ .Values.development.objectStore.port }}
+          protocol: TCP
+    {{- end }}
+    {{- with $np.egress.extra }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- if eq .Values.migrations.mode "hook" }}
+---
+# Out of the schema migration: DNS and the database. A hook like the Job, so
+# that it is there before the Job runs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-migrate
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "mononoke.selectorLabels" (dict "root" . "component" "migrate") | nindent 6 }}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        {{- toYaml $np.egress.dns | nindent 8 }}
+      ports:
+        {{- toYaml $dns | nindent 8 }}
+    {{- with $database }}
+    - to:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - port: {{ $.Values.database.port }}
+          protocol: TCP
+    {{- end }}
+{{- end }}
+---
+# Out of the pod of `helm test`: DNS and the servers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-test
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "mononoke.selectorLabels" (dict "root" . "component" "test") | nindent 6 }}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        {{- toYaml $np.egress.dns | nindent 8 }}
+      ports:
+        {{- toYaml $dns | nindent 8 }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $release | nindent 14 }}
+{{- if or .Values.development.mysql.enabled .Values.development.objectStore.enabled }}
+---
+# Into the development database and object store: this release's pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-dev
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $release | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: ["dev-mysql", "dev-objects"]
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $release | nindent 14 }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,10 @@
+# terraform init -backend-config=backend.hcl
+#
+# Create the bucket first, with versioning, and give access to the people
+# who apply and to nobody else:
+#
+#   gcloud storage buckets create gs://EXAMPLE-terraform-state --project=PROJECT \
+#       --location=REGION --uniform-bucket-level-access --public-access-prevention
+#   gcloud storage buckets update gs://EXAMPLE-terraform-state --versioning
+bucket = "EXAMPLE-terraform-state"
+prefix = "mononoke"

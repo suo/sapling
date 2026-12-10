@@ -1,0 +1,25 @@
+Mononoke {{ .Chart.AppVersion }} is installed as release {{ .Release.Name }}, serving deployment
+"{{ .Values.configBundle.deployment }}" in TLS mode "{{ .Values.tls.mode }}".
+
+  kubectl -n {{ .Release.Namespace }} get deploy,svc,pdb -l app.kubernetes.io/instance={{ .Release.Name }}
+  helm -n {{ .Release.Namespace }} test {{ .Release.Name }}
+
+{{- if not .Values.metrics.enabled }}
+
+The metrics listener is off: nothing can be scraped, and readiness is probed on the
+serving port, which stays ready while a server shuts down.
+{{- end }}
+{{- if eq .Values.tls.mode "loadBalancer" }}
+
+The servers trust that the load balancer is the only way to their serving ports
+(networkPolicy.ingressFrom) and do not limit failed logins themselves: limit requests
+at the load balancer.
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+
+The network policies do nothing on a cluster that does not enforce NetworkPolicy.
+{{- else }}
+
+networkPolicy is off: this release limits neither who reaches the serving and metrics
+ports nor what the servers reach. Limit both by other means.
+{{- end }}

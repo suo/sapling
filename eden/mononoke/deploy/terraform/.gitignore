@@ -1,0 +1,6 @@
+.terraform/
+*.tfstate*
+tests-generated/
+# backend.hcl names your state bucket; *.auto.tfvars your project.
+backend.hcl
+*.auto.tfvars

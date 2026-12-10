@@ -1,0 +1,101 @@
+{
+  "database": {
+    "bookmarksName": "mononoke_bookmarks",
+    "host": "mononoke.example.us-east-1.rds.amazonaws.com",
+    "name": "mononoke",
+    "port": 3306,
+    "secretName": "mononoke-database",
+    "tlsMode": "required"
+  },
+  "image": {
+    "repository": "123456789012.dkr.ecr.us-east-1.amazonaws.com/mononoke"
+  },
+  "ingress": {
+    "annotations": {},
+    "enabled": false,
+    "hosts": {
+      "gitServer": "git.scm.example.com",
+      "lfsServer": "lfs.scm.example.com",
+      "mononoke": "sl.scm.example.com"
+    }
+  },
+  "migrations": {
+    "secretName": "mononoke-database-admin"
+  },
+  "networkPolicy": {
+    "egress": {
+      "database": [
+        {
+          "ipBlock": {
+            "cidr": "10.10.128.0/20"
+          }
+        },
+        {
+          "ipBlock": {
+            "cidr": "10.10.144.0/20"
+          }
+        },
+        {
+          "ipBlock": {
+            "cidr": "10.10.160.0/20"
+          }
+        }
+      ]
+    },
+    "ingressFrom": [
+      {
+        "ipBlock": {
+          "cidr": "0.0.0.0/0"
+        }
+      }
+    ]
+  },
+  "serviceAccount": {
+    "annotations": {
+      "eks.amazonaws.com/role-arn": "arn:aws:iam::123456789012:role/mononoke"
+    },
+    "name": "mononoke"
+  },
+  "services": {
+    "gitServer": {
+      "service": {
+        "annotations": {
+          "service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip",
+          "service.beta.kubernetes.io/aws-load-balancer-scheme": "internet-facing",
+          "service.beta.kubernetes.io/aws-load-balancer-target-group-attributes": "preserve_client_ip.enabled=true",
+          "service.beta.kubernetes.io/aws-load-balancer-type": "external"
+        },
+        "externalTrafficPolicy": "Local",
+        "type": "LoadBalancer"
+      }
+    },
+    "lfsServer": {
+      "publicUrl": "https://lfs.scm.example.com/",
+      "service": {
+        "annotations": {
+          "service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip",
+          "service.beta.kubernetes.io/aws-load-balancer-scheme": "internet-facing",
+          "service.beta.kubernetes.io/aws-load-balancer-target-group-attributes": "preserve_client_ip.enabled=true",
+          "service.beta.kubernetes.io/aws-load-balancer-type": "external"
+        },
+        "externalTrafficPolicy": "Local",
+        "type": "LoadBalancer"
+      }
+    },
+    "mononoke": {
+      "service": {
+        "annotations": {
+          "service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip",
+          "service.beta.kubernetes.io/aws-load-balancer-scheme": "internet-facing",
+          "service.beta.kubernetes.io/aws-load-balancer-target-group-attributes": "preserve_client_ip.enabled=true",
+          "service.beta.kubernetes.io/aws-load-balancer-type": "external"
+        },
+        "externalTrafficPolicy": "Local",
+        "type": "LoadBalancer"
+      }
+    }
+  },
+  "tls": {
+    "mode": "server"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "deployment": "local",
+  "development": true,
+  "repos": [
+    {"name": "app", "id": 1, "scheme": "git"},
+    {"name": "tools", "id": 2, "scheme": "sapling"}
+  ],
+  "storage": {
+    "object_store": {
+      "url": "gs://mononoke",
+      "endpoint": "http://mononoke-dev-objects:4443",
+      "anonymous": true
+    },
+    "metadata": {
+      "mysql": {
+        "host": "mononoke-dev-mysql",
+        "database": "mononoke",
+        "user_file": "/etc/mononoke/secrets/database/username",
+        "password_file": "/etc/mononoke/secrets/database/password"
+      }
+    }
+  },
+  "acls": {
+    "repos": {
+      "default": {"actions": {"read": ["USER:dev"], "write": ["USER:dev"]}}
+    }
+  }
+}
