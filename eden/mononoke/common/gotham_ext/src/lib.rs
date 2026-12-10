@@ -10,6 +10,7 @@ pub mod content_encoding;
 pub mod error;
 pub mod handler;
 pub mod middleware;
+pub mod redact;
 pub mod response;
 pub mod serve;
 pub mod socket_data;

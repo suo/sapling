@@ -471,7 +471,10 @@ where
         async move {
             let method = req.method().clone();
             let uri = req.uri().clone();
+            #[cfg(fbcode_build)]
             debug!("{} {}", method, uri);
+            #[cfg(not(fbcode_build))]
+            debug!("{} {}", method, gotham_ext::redact::redact_uri(&uri));
 
             this.handle(req)
                 .await
