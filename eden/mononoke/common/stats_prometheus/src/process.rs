@@ -52,7 +52,9 @@ mod linux {
         max_fds: Option<u64>,
     }
 
-    /// The fields of `/proc/<pid>/stat` this module reports.
+    /// The fields of `/proc/<pid>/stat` this module reports. Resident
+    /// memory is not one of them: the kernel keeps that count per CPU and
+    /// `stat` shows an approximation that can be far off on large hosts.
     #[derive(Debug, PartialEq)]
     pub(super) struct Stat {
         pub(super) utime_ticks: u64,
@@ -60,7 +62,6 @@ mod linux {
         pub(super) threads: u64,
         pub(super) start_ticks: u64,
         pub(super) virtual_bytes: u64,
-        pub(super) resident_pages: u64,
     }
 
     /// Parse `/proc/<pid>/stat`. The command name is in parentheses and may
@@ -79,8 +80,20 @@ mod linux {
             threads: field(20)?,
             start_ticks: field(22)?,
             virtual_bytes: field(23)?,
-            resident_pages: field(24)?,
         })
+    }
+
+    /// Resident memory in bytes, from `VmRSS` in `/proc/<pid>/status`.
+    pub(super) fn parse_resident_bytes(status: &str) -> Option<u64> {
+        let kilobytes: u64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))?
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse()
+            .ok()?;
+        kilobytes.checked_mul(1024)
     }
 
     /// Boot time in seconds since the epoch, from `/proc/stat`.
@@ -114,7 +127,8 @@ mod linux {
         pub(super) fn read() -> Option<Self> {
             let stat = parse_stat(&fs::read_to_string("/proc/self/stat").ok()?)?;
             let ticks_per_second = sysconf(libc::_SC_CLK_TCK)?;
-            let page_size = sysconf(libc::_SC_PAGESIZE)? as u64;
+            let resident_bytes =
+                parse_resident_bytes(&fs::read_to_string("/proc/self/status").ok()?)?;
             let boot_time = fs::read_to_string("/proc/stat")
                 .ok()
                 .and_then(|stat| parse_boot_time(&stat));
@@ -127,7 +141,7 @@ mod linux {
                 .and_then(|limits| parse_max_fds(&limits));
             Some(Self {
                 cpu_seconds: (stat.utime_ticks + stat.stime_ticks) as f64 / ticks_per_second,
-                resident_bytes: stat.resident_pages * page_size,
+                resident_bytes,
                 virtual_bytes: stat.virtual_bytes,
                 threads: stat.threads,
                 start_time_seconds: boot_time
@@ -221,11 +235,37 @@ mod tests {
                 threads: 7,
                 start_ticks: 123456,
                 virtual_bytes: 1048576,
-                resident_pages: 256,
             })
         );
         assert_eq!(linux::parse_stat("garbage"), None);
         assert_eq!(linux::parse_stat("1 (x) R 1"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[mononoke::test]
+    fn resident_memory_is_read_from_status() {
+        let status =
+            "Name:\tmononoke\nVmSize:\t  204800 kB\nVmRSS:\t   99392 kB\nRssAnon:\t 1 kB\n";
+        assert_eq!(linux::parse_resident_bytes(status), Some(99392 * 1024));
+        assert_eq!(linux::parse_resident_bytes("Name:\tkthreadd\n"), None);
+        assert_eq!(linux::parse_resident_bytes("VmRSS:\t12 MB\n"), None);
+
+        // The rendered value is what the kernel reports as VmRSS now, give
+        // or take what this test itself allocates in between.
+        let mut out = String::new();
+        render(&mut out);
+        let rendered: f64 = out
+            .lines()
+            .find_map(|line| line.strip_prefix("process_resident_memory_bytes "))
+            .expect("resident memory is rendered")
+            .parse()
+            .expect("a number");
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        let now = linux::parse_resident_bytes(&status).expect("VmRSS") as f64;
+        assert!(
+            (rendered - now).abs() < 64.0 * 1024.0 * 1024.0,
+            "{rendered} vs {now}"
+        );
     }
 
     #[cfg(target_os = "linux")]
