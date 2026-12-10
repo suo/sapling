@@ -88,6 +88,7 @@ use crate::extension::AppExtension;
 use crate::extension::AppExtensionArgsBox;
 use crate::extension::BoxedAppExtensionArgs;
 use crate::monitoring::MonitoringAppExtension;
+use crate::monitoring::ReadyFlagService;
 use crate::repos_manager::ManagedRepos;
 use crate::repos_manager::MononokeReposManager;
 #[cfg(fbcode_build)]
@@ -107,6 +108,7 @@ pub struct MononokeApp {
     extension_args: HashMap<TypeId, Box<dyn BoxedAppExtensionArgs>>,
     configs: Arc<MononokeConfigs>,
     repo_factory: Arc<RepoFactory>,
+    ready: ReadyFlagService,
     quiescing: Arc<AtomicBool>,
 }
 
@@ -145,8 +147,16 @@ impl MononokeApp {
             extension_args,
             configs,
             repo_factory,
+            ready: ReadyFlagService::new(),
             quiescing: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// The flag that says this process is ready to serve. A server sets it
+    /// once its repos are loaded and its listeners are up. In open-source
+    /// builds, `/readyz` on the metrics listener answers from it.
+    pub fn ready_flag(&self) -> ReadyFlagService {
+        self.ready.clone()
     }
 
     pub fn extension_args<Ext>(&self) -> Result<&Ext::Args>
@@ -312,6 +322,9 @@ impl MononokeApp {
     ///
     /// When the termination signal is received, the same quiesce-shutdown
     /// procedure as for `run_until_terminated` is followed.
+    ///
+    /// The listeners are already serving when this is called, so it marks
+    /// the process ready (see `ready_flag`).
     pub fn wait_until_terminated<QuiesceFn, ShutdownFut>(
         self,
         quiesce: QuiesceFn,
@@ -324,6 +337,7 @@ impl MononokeApp {
         QuiesceFn: FnOnce(),
         ShutdownFut: Future<Output = ()>,
     {
+        self.ready.set_ready();
         let (exit_tx, exit_rx) = oneshot::channel();
         let server = move |app| async move {
             exit_rx.await?;
