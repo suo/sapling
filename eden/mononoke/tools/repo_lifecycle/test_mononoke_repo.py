@@ -30,7 +30,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import mononoke_repo  # noqa: E402
-from mononoke_repo import Failure, GitAccess, Runner  # noqa: E402
+from mononoke_repo import Failure, GitAccess, RepoRef, Runner  # noqa: E402
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "test",
@@ -40,6 +40,10 @@ GIT_ENV = {
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_CONFIG_SYSTEM": "/dev/null",
 }
+
+
+B1, B2 = "a" * 64, "b" * 64
+G1, G2 = "c" * 40, "d" * 40
 
 
 class TempDirTest(unittest.TestCase):
@@ -167,6 +171,47 @@ class ParseTest(unittest.TestCase):
         self.assertTrue(mononoke_repo.derives_git_data(types))
         self.assertFalse(mononoke_repo.derives_git_data(types[1:]))
         self.assertFalse(mononoke_repo.derives_git_data(["git_commits", "unodes"]))
+
+    def test_repo_refs(self) -> None:
+        listing = f"bonsai={B1} git={G1} heads/main\n{B2} tags/no git id\n"
+        self.assertEqual(
+            mononoke_repo.parse_repo_refs(listing),
+            {
+                "refs/heads/main": RepoRef(B1, G1),
+                "refs/tags/no git id": RepoRef(B2, ""),
+            },
+        )
+        # A line that is not understood must not make a ref look absent.
+        with self.assertRaises(Failure):
+            mononoke_repo.parse_repo_refs(f"{G1} heads/main\n")
+
+    def test_ref_changes(self) -> None:
+        before = {"refs/heads/a": RepoRef(B1, ""), "refs/heads/gone": RepoRef(B2, "")}
+        now = {"refs/heads/a": RepoRef(B1, G1), "refs/heads/new": RepoRef(B2, G2)}
+        self.assertEqual(
+            mononoke_repo.ref_changes(before, now),
+            [
+                f"    refs/heads/gone: {B2[:12]} -> absent",
+                f"    refs/heads/new: absent -> {G2[:12]}",
+            ],
+        )
+        moved = {**before, "refs/heads/a": RepoRef(B2, G2)}
+        self.assertEqual(
+            mononoke_repo.ref_changes(before, moved),
+            [f"    refs/heads/a: {B1[:12]} -> {G2[:12]}"],
+        )
+        self.assertEqual(mononoke_repo.ref_changes(before, dict(before)), [])
+
+    def test_keeping_and_deleting_missing_refs_contradict(self) -> None:
+        argv = ["import-git", "--repo", "r", "--source", "s"]
+        mononoke_repo.parse_args(argv + ["--keep-missing-refs"])
+        mononoke_repo.parse_args(argv + ["--delete-missing-refs"])
+        err = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+            mononoke_repo.parse_args(
+                argv + ["--keep-missing-refs", "--delete-missing-refs"]
+            )
+        self.assertIn("not allowed with argument", err.getvalue())
 
     def test_sorted_diff(self) -> None:
         diff = list(
@@ -411,6 +456,93 @@ class CompareTest(TempDirTest):
         with self.assertRaises(Failure) as raised:
             mononoke_repo.compare_git(self.runner, clone, source)
         self.assertIn("only in other", str(raised.exception))
+
+    def push_branch(self, bare: Path, name: str) -> str:
+        """Give a bare repository a branch with a commit of its own."""
+        user = self.tmp / f"user-{name}"
+        subprocess.run(["git", "clone", "-q", str(bare), str(user)], check=True)
+        self.git(user, "checkout", "-q", "-b", name)
+        (user / name).write_text("only here\n")
+        self.git(user, "add", name)
+        self.git(user, "commit", "-q", "-m", name)
+        self.git(user, "push", "-q", "origin", name)
+        return self.git(user, "rev-parse", "HEAD")
+
+    def test_kept_refs_are_expected_where_they_were(self) -> None:
+        source = self.make_repo("source")
+        clone = self.clone(source, "clone.git")
+        commit = self.push_branch(clone, "only-here")
+        with self.assertRaises(Failure) as raised:
+            mononoke_repo.compare_git(self.runner, source, clone)
+        self.assertIn("ref refs/heads/only-here: source absent", str(raised.exception))
+        self.assertIn("only in other", str(raised.exception))
+        kept = {"refs/heads/only-here": commit}
+        self.assertEqual(
+            mononoke_repo.compare_git(self.runner, source, clone, kept=kept),
+            "4 refs and 10 objects identical; "
+            "1 kept refs unchanged, which alone reach 3 objects",
+        )
+
+    def test_a_kept_annotated_tag_is_compared_by_its_commit(self) -> None:
+        source = self.make_repo("source")
+        clone = self.clone(source, "clone.git")
+        self.git(clone, "tag", "-a", "-m", "kept", "kept-tag", "refs/heads/side")
+        kept = {"refs/tags/kept-tag": self.git(source, "rev-parse", "refs/heads/side")}
+        self.assertEqual(
+            mononoke_repo.compare_git(self.runner, source, clone, kept=kept),
+            "4 refs and 10 objects identical; "
+            "1 kept refs unchanged, which alone reach 1 objects",
+        )
+
+    def test_a_kept_ref_that_moved_or_is_gone_is_reported(self) -> None:
+        source = self.make_repo("source")
+        clone = self.clone(source, "clone.git")
+        commit = self.push_branch(clone, "only-here")
+        elsewhere = self.git(source, "rev-parse", "refs/heads/trunk")
+        with self.assertRaises(Failure) as raised:
+            mononoke_repo.compare_git(
+                self.runner, source, clone, kept={"refs/heads/only-here": elsewhere}
+            )
+        self.assertIn(
+            f"kept ref refs/heads/only-here: was on {elsewhere}, other {commit}",
+            str(raised.exception),
+        )
+        self.git(clone, "update-ref", "-d", "refs/heads/only-here")
+        with self.assertRaises(Failure) as raised:
+            mononoke_repo.compare_git(
+                self.runner, source, clone, kept={"refs/heads/only-here": commit}
+            )
+        self.assertIn(
+            f"kept ref refs/heads/only-here: was on {commit}, other absent",
+            str(raised.exception),
+        )
+
+    def test_everything_besides_the_kept_refs_still_has_to_match(self) -> None:
+        source = self.make_repo("source")
+        clone = self.clone(source, "clone.git")
+        kept = {"refs/heads/only-here": self.push_branch(clone, "only-here")}
+        # A ref that is neither the source's nor kept.
+        stray = self.push_branch(clone, "stray")
+        with self.assertRaises(Failure) as raised:
+            mononoke_repo.compare_git(self.runner, source, clone, kept=kept)
+        self.assertIn(
+            f"ref refs/heads/stray: source absent, other {stray}", str(raised.exception)
+        )
+        self.git(clone, "update-ref", "-d", "refs/heads/stray")
+        mononoke_repo.compare_git(self.runner, source, clone, kept=kept)
+        # A ref of the source that reaches what only the kept ref may reach.
+        self.git(clone, "update-ref", "refs/heads/side", "refs/heads/only-here")
+        with self.assertRaises(Failure) as raised:
+            mononoke_repo.compare_git(self.runner, source, clone, kept=kept)
+        self.assertIn("ref refs/heads/side: source ", str(raised.exception))
+        self.assertIn("only in other", str(raised.exception))
+        # A ref of the source that is gone, with what only it reached.
+        self.git(clone, "update-ref", "refs/heads/side", "refs/heads/trunk~2")
+        self.git(clone, "update-ref", "-d", "refs/tags/v1")
+        with self.assertRaises(Failure) as raised:
+            mononoke_repo.compare_git(self.runner, source, clone, kept=kept)
+        self.assertIn("ref refs/tags/v1: source ", str(raised.exception))
+        self.assertIn("missing from other", str(raised.exception))
 
     def test_head_is_compared_on_request(self) -> None:
         source = self.make_repo("source")
@@ -763,6 +895,96 @@ class CheckTest(TempDirTest):
         )
 
 
+class LockTest(TempDirTest):
+    """What happens to a repo this run locked when a later stage fails."""
+
+    LISTING = f"bonsai={B1} git={G1} heads/main\n"
+
+    def fake_admin(
+        self, bookmarks: str, head: str = "main", fail: bool = False
+    ) -> None:
+        """An `admin` that answers from what it is given here, and records
+        how it is called."""
+        (self.tmp / "bookmarks").write_text(bookmarks)
+        script = self.tmp / "admin"
+        script.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" >> "{self.tmp}/calls"\n'
+            'case "$*" in\n'
+            f'  *" bookmarks "*) cat "{self.tmp}/bookmarks"; exit {int(fail)};;\n'
+            f'  *" git-symref "*) echo "The symbolic ref HEAD points to branch {head}";;\n'
+            "esac\n"
+        )
+        script.chmod(0o755)
+        patch = unittest.mock.patch.dict(os.environ, {"MONONOKE_ADMIN": str(script)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def calls(self) -> str:
+        calls = self.tmp / "calls"
+        return calls.read_text() if calls.exists() else ""
+
+    def settle(self) -> str:
+        before = mononoke_repo.parse_repo_refs(self.LISTING)
+        return mononoke_repo.settle_lock(self.runner, "r", before, "main")
+
+    def test_a_repo_whose_refs_are_as_before_is_opened_again(self) -> None:
+        self.fake_admin(self.LISTING)
+        self.assertIn("so it was opened again", self.settle())
+        self.assertIn("git-source-of-truth -R r set mononoke\n", self.calls())
+
+    def test_a_repo_whose_refs_the_run_changed_stays_locked(self) -> None:
+        self.fake_admin(self.LISTING + f"bonsai={B2} git={G2} tags/v2\n")
+        note = self.settle()
+        self.assertIn(
+            "This run changed 1 refs of r before it failed:\n"
+            f"    refs/tags/v2: absent -> {G2[:12]}\n",
+            note,
+        )
+        self.assertIn("stays locked", note)
+        self.assertIn("with `admin git-source-of-truth -R r set mononoke`", note)
+        self.assertNotIn("set mononoke", self.calls())
+
+    def test_a_changed_head_counts_as_a_changed_ref(self) -> None:
+        self.fake_admin(self.LISTING, head="trunk")
+        note = self.settle()
+        self.assertIn("    HEAD: main -> trunk\n", note)
+        self.assertIn("stays locked", note)
+        self.assertNotIn("set mononoke", self.calls())
+
+    def test_a_repo_whose_refs_cannot_be_read_stays_locked(self) -> None:
+        self.fake_admin(self.LISTING, fail=True)
+        note = self.settle()
+        self.assertIn("is locked now", note)
+        self.assertIn("could not be read", note)
+        self.assertIn("with `admin git-source-of-truth -R r set mononoke`", note)
+        self.assertNotIn("set mononoke", self.calls())
+
+    def test_kept_refs_have_to_be_where_they_were(self) -> None:
+        kept = mononoke_repo.kept_ref_commits
+        name = "refs/heads/only-here"
+        self.assertEqual(kept(self.runner, "r", {}), {})
+        self.assertEqual(self.calls(), "", "nothing to keep, nothing to ask")
+
+        self.fake_admin(self.LISTING + f"bonsai={B2} git={G2} heads/only-here\n")
+        self.assertEqual(kept(self.runner, "r", {name: RepoRef(B2, G2)}), {name: G2})
+        # Its commit got its Git id when the repo's data was derived.
+        self.assertEqual(kept(self.runner, "r", {name: RepoRef(B2, "")}), {name: G2})
+        with self.assertRaises(Failure) as raised:
+            kept(self.runner, "r", {name: RepoRef(B1, G1)})
+        self.assertIn(f"    {name}: {G1[:12]} -> {G2[:12]}", str(raised.exception))
+
+        self.fake_admin(self.LISTING)
+        with self.assertRaises(Failure) as raised:
+            kept(self.runner, "r", {name: RepoRef(B2, G2)})
+        self.assertIn(f"    {name}: {G2[:12]} -> absent", str(raised.exception))
+
+        self.fake_admin(self.LISTING + f"{B2} heads/only-here\n")
+        with self.assertRaises(Failure) as raised:
+            kept(self.runner, "r", {name: RepoRef(B2, "")})
+        self.assertIn(f"    {name}: its commit has no Git id", str(raised.exception))
+
+
 class RefPlanTest(TempDirTest):
     def test_refs_an_import_would_rewind_or_delete_are_told_apart(self) -> None:
         source = self.make_repo("source")
@@ -793,12 +1015,12 @@ class RefPlanTest(TempDirTest):
             [("refs/heads/side", tip, first), ("refs/tags/light", "1" * 40, parent)],
         )
         self.assertEqual(
-            plan.deleted, [("refs/heads/team-work", first, ""), ("refs/main", "", "")]
+            plan.missing, [("refs/heads/team-work", first, ""), ("refs/main", "", "")]
         )
         self.assertEqual((plan.created, plan.unchanged), ([], 1))
         empty = mononoke_repo.plan_refs(self.runner, mirror, {})
         self.assertEqual(len(empty.created), 4)
-        self.assertEqual((empty.forward, empty.rewound, empty.deleted), ([], [], []))
+        self.assertEqual((empty.forward, empty.rewound, empty.missing), ([], [], []))
 
 
 class ResumeTest(TempDirTest):

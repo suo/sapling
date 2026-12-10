@@ -43,7 +43,9 @@ from typing import Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequenc
 COMMANDS = ("verify", "import-git", "compare-git")
 GIT_SCHEME = 3
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+BOOKMARK_RE = re.compile(
+    r"^(?:bonsai=([0-9a-f]{64}) git=([0-9a-f]{40})|([0-9a-f]{64})) (.+)$"
+)
 DEFAULT_REFSPECS = ("+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*")
 URL_USERINFO_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
 # Git servers keep the symbolic refs of a repo they loaded unless this is on.
@@ -413,7 +415,9 @@ def derives_git_data(derived_data_types: Iterable[str]) -> bool:
 
 def has_bookmarks(runner: Runner, repo: str) -> bool:
     _, out = runner.run(
-        runner.mononoke("admin", "bookmarks", "-R", repo, "list", "--limit", "1"),
+        runner.mononoke(
+            "admin", "bookmarks", "-R", repo, "list", "--fresh", "--limit", "1"
+        ),
         capture=True,
     )
     return bool(out.strip())
@@ -436,16 +440,46 @@ def source_of_truth(runner: Runner, repo: str) -> str:
     return out.strip().rsplit(": ", 1)[-1]
 
 
-def repo_git_refs(runner: Runner, repo: str) -> Dict[str, str]:
-    """Every bookmark of the repo as the Git ref it is served as, with the
-    Git commit it is on (empty if the commit has no Git id)."""
-    argv = ["admin", "bookmarks", "-R", repo, "list", "-S", "git"]
-    _, out = runner.run(runner.mononoke(*argv, "--limit", str(10**9)), capture=True)
+class RepoRef(NamedTuple):
+    """Where a bookmark of a repo is: its commit, and the Git id of that
+    commit, which is empty if it has none."""
+
+    bonsai: str
+    git: str
+
+
+def parse_repo_refs(text: str) -> Dict[str, RepoRef]:
+    """Read what `admin bookmarks list -S bonsai,git` prints: every
+    bookmark, as the Git ref it is served as."""
     refs = {}
-    for line in out.splitlines():
-        commit, _, name = line.rpartition(" ")
-        refs["refs/" + name] = commit if GIT_SHA_RE.match(commit) else ""
+    for line in text.splitlines():
+        match = BOOKMARK_RE.match(line)
+        if not match:
+            raise Failure(f"cannot read the bookmark listing: {line!r}")
+        bonsai, git_id, bonsai_alone, name = match.groups()
+        refs["refs/" + name] = RepoRef(bonsai or bonsai_alone, git_id or "")
     return refs
+
+
+def repo_refs(runner: Runner, repo: str) -> Dict[str, RepoRef]:
+    """Every bookmark of the repo, as the store has it now."""
+    argv = ["admin", "bookmarks", "-R", repo, "list", "--fresh", "-S", "bonsai,git"]
+    _, out = runner.run(runner.mononoke(*argv, "--limit", str(10**9)), capture=True)
+    return parse_repo_refs(out)
+
+
+def ref_changes(before: Dict[str, RepoRef], now: Dict[str, RepoRef]) -> List[str]:
+    """A line for each ref that is not on the commit it was on."""
+
+    def show(ref: Optional[RepoRef]) -> str:
+        return (ref.git or ref.bonsai)[:12] if ref else "absent"
+
+    return [
+        f"    {name}: {show(before.get(name))} -> {show(now.get(name))}"
+        for name in sorted(set(before) | set(now))
+        if before.get(name, RepoRef("", "")).bonsai
+        != now.get(name, RepoRef("", "")).bonsai
+    ]
 
 
 # Git helpers.
@@ -597,20 +631,29 @@ def head_ref(runner: Runner, repo_dir: Path) -> str:
     return out.strip() if code == 0 else ""
 
 
-def write_object_list(runner: Runner, repo_dir: Path, out_path: Path) -> int:
-    """Write the sorted ids of every object reachable from any ref."""
-    rev_list = [
-        runner.tool("git"),
-        "-C",
-        str(repo_dir),
-        "rev-list",
-        "--objects",
-        "--all",
-        "--no-object-names",
-    ]
-    with open(out_path, "wb") as out:
+def list_ref_commits(runner: Runner, repo_dir: Path) -> Dict[str, str]:
+    """Every ref of a repository with the commit it is on: for an annotated
+    tag, the commit it peels to."""
+    fmt = "--format=%(refname) %(objectname) %(*objectname)"
+    _, out = git(runner, repo_dir, "for-each-ref", fmt, capture=True)
+    return {fields[0]: fields[-1] for fields in map(str.split, out.splitlines())}
+
+
+def write_object_list(
+    runner: Runner, repo_dir: Path, out_path: Path, refs: Optional[Iterable[str]] = None
+) -> int:
+    """Write the sorted ids of every object reachable from any ref, or from
+    these refs."""
+    argv = [runner.tool("git"), "-C", str(repo_dir)]
+    argv += ["rev-list", "--objects", "--no-object-names"]
+    names = out_path.with_suffix(".refs")
+    names.write_text("".join(ref + "\n" for ref in refs or ()))
+    with open(out_path, "wb") as out, open(names, "rb") as stdin:
         lister = subprocess.Popen(
-            rev_list, stdout=subprocess.PIPE, env=git_env(repo_dir)
+            argv + ["--all" if refs is None else "--stdin"],
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            env=git_env(repo_dir),
         )
         sorter = subprocess.Popen(
             ["sort", "-u"],
@@ -621,6 +664,7 @@ def write_object_list(runner: Runner, repo_dir: Path, out_path: Path) -> int:
         lister.stdout.close()
         if sorter.wait() != 0 or lister.wait() != 0:
             raise Failure(f"cannot list the objects of {repo_dir}")
+    names.unlink()
     with open(out_path, "rb") as f:
         return sum(1 for _ in f)
 
@@ -718,13 +762,28 @@ def sorted_diff(left: Iterable[str], right: Iterable[str]) -> Iterator[Tuple[str
 
 
 def compare_git(
-    runner: Runner, source: Path, other: Path, compare_head: bool = True
+    runner: Runner,
+    source: Path,
+    other: Path,
+    compare_head: bool = True,
+    kept: Optional[Dict[str, str]] = None,
 ) -> str:
     """Fail unless `other` has the refs and reachable objects of `source`,
-    no more and no fewer. Returns a summary."""
+    no more and no fewer, besides the refs in `kept`. Each of those has to
+    be on the commit given for it, and only they may reach objects that the
+    source lacks. Returns a summary."""
+    kept = kept or {}
     problems = []
     source_refs, other_refs = list_refs(runner, source), list_refs(runner, other)
-    for name in sorted(set(source_refs) | set(other_refs)):
+    other_commits = list_ref_commits(runner, other) if kept else {}
+    for name in sorted(set(source_refs) | set(other_refs) | set(kept)):
+        if name in kept and name not in source_refs:
+            want, got = kept[name], other_commits.get(name)
+            if want != got:
+                problems.append(
+                    f"kept ref {name}: was on {want}, other {got or 'absent'}"
+                )
+            continue
         want, got = source_refs.get(name), other_refs.get(name)
         if want != got:
             problems.append(
@@ -738,7 +797,9 @@ def compare_git(
     scratch = runner.work_dir / "compare"
     scratch.mkdir(parents=True, exist_ok=True)
     source_count = write_object_list(runner, source, scratch / "source.objects")
-    other_count = write_object_list(runner, other, scratch / "other.objects")
+    # What the source's refs reach in `other`; the rest is for the kept refs.
+    shared = None if not kept else sorted(set(other_refs) & set(source_refs))
+    write_object_list(runner, other, scratch / "other.objects", shared)
     with open(scratch / "source.objects") as a, open(scratch / "other.objects") as b:
         differing = 0
         for side, line in sorted_diff(a, b):
@@ -753,7 +814,14 @@ def compare_git(
             f"{other} differs from {source}:\n"
             + "\n".join("    " + p for p in problems[:40])
         )
-    return f"{len(source_refs)} refs and {source_count} objects identical"
+    summary = f"{len(source_refs)} refs and {source_count} objects identical"
+    if kept:
+        everything = write_object_list(runner, other, scratch / "other.objects")
+        summary += (
+            f"; {len(kept)} kept refs unchanged, which alone reach "
+            f"{everything - source_count} objects"
+        )
+    return summary
 
 
 # verify
@@ -786,7 +854,8 @@ def check_expected_refs(
             )
         actual = list_refs(runner, unpacked)
     else:
-        argv = ["admin", "bookmarks", "-R", repo, "list", "--limit", str(10**9)]
+        argv = ["admin", "bookmarks", "-R", repo, "list", "--fresh"]
+        argv += ["--limit", str(10**9)]
         _, out = runner.run(runner.mononoke(*argv), capture=True)
         actual = {name: value for value, name in map(str.split, out.splitlines())}
     problems = []
@@ -1108,29 +1177,26 @@ class RefPlan(NamedTuple):
     created: List[Tuple[str, str, str]]
     forward: List[Tuple[str, str, str]]
     rewound: List[Tuple[str, str, str]]
-    deleted: List[Tuple[str, str, str]]
+    missing: List[Tuple[str, str, str]]
     unchanged: int
 
     def summary(self) -> str:
         return (
             f"refs: {len(self.created)} new, {len(self.forward)} moved forward, "
-            f"{len(self.rewound)} not fast-forward, {len(self.deleted)} missing from "
+            f"{len(self.rewound)} not fast-forward, {len(self.missing)} missing from "
             f"the source, {self.unchanged} unchanged"
         )
 
 
 def plan_refs(runner: Runner, mirror: Path, repo_refs: Dict[str, str]) -> RefPlan:
     """Compare the refs of the repo with those of the mirror."""
-    fmt = "--format=%(refname) %(objectname) %(*objectname)"
-    _, out = git(runner, mirror, "for-each-ref", fmt, capture=True)
-    # An annotated tag is on the commit it peels to.
-    mirror_refs = {f[0]: f[-1] for f in map(str.split, out.splitlines())}
+    mirror_refs = list_ref_commits(runner, mirror)
     plan = RefPlan([], [], [], [], 0)
     unchanged = 0
     for ref, old in sorted(repo_refs.items()):
         new = mirror_refs.get(ref)
         if new is None:
-            plan.deleted.append((ref, old, ""))
+            plan.missing.append((ref, old, ""))
         elif new == old:
             unchanged += 1
         else:
@@ -1150,6 +1216,67 @@ def describe_refs(refs: Sequence[Tuple[str, str, str]], limit: int = 20) -> str:
     if len(refs) > limit:
         lines.append(f"    ... {len(refs)} in all (report.json lists them)")
     return "\n".join(lines)
+
+
+def kept_ref_commits(
+    runner: Runner, repo: str, before: Dict[str, RepoRef]
+) -> Dict[str, str]:
+    """The Git commits of the refs an import was told to keep. Fails unless
+    each of them is still on the commit it was on before the import."""
+    if not before:
+        return {}
+    now = repo_refs(runner, repo)
+    problems = ref_changes(before, {name: now[name] for name in before if name in now})
+    problems += [
+        f"    {name}: its commit has no Git id"
+        for name in sorted(before)
+        if name in now and now[name].bonsai == before[name].bonsai and not now[name].git
+    ]
+    if problems:
+        raise Failure(
+            f"{runner.stage}: refs of {repo} that the import was to keep are not as they "
+            "were before it:\n" + "\n".join(problems[:20])
+        )
+    return {name: now[name].git for name in before}
+
+
+def settle_lock(
+    runner: Runner,
+    repo: str,
+    refs_before: Dict[str, RepoRef],
+    head_before: Optional[str],
+) -> str:
+    """After a stage failed in a repo that accepted pushes until this run
+    locked it: open it again if its refs are as they were, and leave it
+    locked if this run changed them. Returns what to tell the operator."""
+    reopen = ["admin", "git-source-of-truth", "-R", repo, "set", "mononoke"]
+    command = f"`admin git-source-of-truth -R {repo} set mononoke`"
+    try:
+        changes = ref_changes(refs_before, repo_refs(runner, repo))
+        head = git_head(runner, repo)
+        if head != head_before:
+            changes.append(
+                f"    HEAD: {head_before or 'not set'} -> {head or 'not set'}"
+            )
+        if not changes:
+            runner.run(runner.mononoke(*reopen))
+            return (
+                f"{repo} has the refs it had before this run, so it was opened again: "
+                "it accepts pushes as before"
+            )
+    except Failure as failure:
+        reason = str(failure).splitlines()[0]
+        return (
+            f"{repo} accepted pushes before this run and is locked now. Whether this run "
+            f"changed its refs could not be read ({reason}). Reopen it with {command}"
+        )
+    more = [f"    ... {len(changes)} in all"] if len(changes) > 20 else []
+    return (
+        f"This run changed {len(changes)} refs of {repo} before it failed:\n"
+        + "\n".join(changes[:20] + more)
+        + f"\n{repo} accepted pushes before this run and stays locked. Run the import "
+        f"again to finish it, or reopen the repo as it is with {command}"
+    )
 
 
 def gitimport_needs_service(mononoke_args: Sequence[str]) -> bool:
@@ -1185,7 +1312,7 @@ def wait_for_served_refs(
     """Ask a Git server for its refs until they are the expected ones: a
     server takes a moment to see refs that another tool wrote."""
     deadline = time.monotonic() + patience
-    pause = 1.0
+    pause = 0.25
     while True:
         head, refs = served_refs(runner, access)
         if refs == expected or time.monotonic() >= deadline:
@@ -1234,15 +1361,25 @@ def import_git(
         set_source_of_truth("locked")
         detail += ", locked for the import"
     try:
-        plan = plan_refs(runner, mirror, repo_git_refs(runner, repo))
+        refs_before = repo_refs(runner, repo)
+        git_ids = {name: ref.git for name, ref in refs_before.items()}
+        plan = plan_refs(runner, mirror, git_ids)
+        keeps = args.keep_missing_refs
+        kept_before = {name: refs_before[name] for name, _, _ in plan.missing if keeps}
+
+        def listed(refs: Sequence[Tuple[str, str, str]]) -> List[Dict[str, str]]:
+            return [dict(zip(("ref", "from", "to"), ref)) for ref in refs]
+
         runner.report["refs"] = {
-            kind: [dict(zip(("ref", "from", "to"), ref)) for ref in refs]
-            for kind, refs in plan._asdict().items()
-            if kind not in ("created", "unchanged")
+            "created": len(plan.created),
+            "unchanged": plan.unchanged,
+            "forward": listed(plan.forward),
+            "rewound": listed(plan.rewound),
+            "deleted": [] if keeps else listed(plan.missing),
+            "kept": [
+                {"ref": name, "commit": ref.git} for name, ref in kept_before.items()
+            ],
         }
-        runner.report["refs"].update(
-            created=len(plan.created), unchanged=plan.unchanged
-        )
         refusals = []
         if plan.rewound and not args.allow_non_fast_forward:
             refusals.append(
@@ -1250,11 +1387,10 @@ def import_git(
                 "do not contain the commits they are on, which would then be on no ref:\n"
                 f"{describe_refs(plan.rewound)}\nPass --allow-non-fast-forward to move them"
             )
-        keeps = args.keep_missing_refs or args.delete_missing_refs
-        if plan.deleted and not keeps:
+        if plan.missing and not (keeps or args.delete_missing_refs):
             refusals.append(
-                f"{repo} has {len(plan.deleted)} refs that the source does not have:\n"
-                f"{describe_refs(plan.deleted)}\nPass --keep-missing-refs to keep them, "
+                f"{repo} has {len(plan.missing)} refs that the source does not have:\n"
+                f"{describe_refs(plan.missing)}\nPass --keep-missing-refs to keep them, "
                 "or --delete-missing-refs to delete them"
             )
         if refusals:
@@ -1275,9 +1411,17 @@ def import_git(
                     "pushrebase.casefolding_check_excluded_paths and pass --no-case-check"
                 )
             detail += ", no paths that differ only by case"
-    except Failure:
+    except Failure as failure:
         if locked_here:
-            set_source_of_truth("mononoke")
+            # Nothing was changed yet.
+            try:
+                set_source_of_truth("mononoke")
+            except Failure:
+                failure.args = (
+                    f"{failure}\n{repo} accepted pushes before this run and could not be "
+                    "opened again. Reopen it with "
+                    f"`admin git-source-of-truth -R {repo} set mononoke`",
+                )
         raise
     runner.report["fsck_tolerated"] = fsck_kinds
     runner.end(f"{detail}; {plan.summary()}")
@@ -1291,10 +1435,20 @@ def import_git(
         runner.say(
             f"moving refs that are not fast-forward:\n{describe_refs(plan.rewound)}"
         )
-    deletes = bool(plan.deleted) and args.delete_missing_refs
+    deletes = bool(plan.missing) and args.delete_missing_refs
     if deletes:
         runner.say(
-            f"deleting refs the source does not have:\n{describe_refs(plan.deleted)}"
+            f"deleting refs the source does not have:\n{describe_refs(plan.missing)}"
+        )
+    if kept_before:
+        lines = [
+            f"    {name}: {(ref.git or ref.bonsai)[:12]}"
+            for name, ref in sorted(kept_before.items())
+        ]
+        more = [f"    ... {len(lines)} in all (report.json lists them)"]
+        runner.say(
+            "keeping refs the source does not have:\n"
+            + "\n".join(lines[:20] + (more if len(lines) > 20 else []))
         )
 
     try:
@@ -1367,19 +1521,25 @@ def import_git(
         runner.begin("compare")
         if unpacked is None:
             raise Failure(f"compare: there is no bundle of {repo} to compare")
+        kept = kept_ref_commits(runner, repo, kept_before)
+        runner.report["refs"]["kept"] = [
+            {"ref": name, "commit": commit} for name, commit in kept.items()
+        ]
         # A bundle carries the value of HEAD, not the ref it names.
-        summary = compare_git(runner, mirror, unpacked, compare_head=False)
+        summary = compare_git(runner, mirror, unpacked, compare_head=False, kept=kept)
         stored_head = git_head(runner, repo)
         stored = f"refs/heads/{stored_head}"
         if head and head != stored:
             raise Failure(f"compare: HEAD of the source is {head}, of {repo} {stored}")
         runner.end(summary)
+        # The source's refs and the kept ones, as a Git server shows them.
+        expected = list_refs(runner, unpacked)
         shutil.rmtree(unpacked.parent, ignore_errors=True)
 
         if clone:
             runner.begin("clone")
             served, refs = wait_for_served_refs(
-                runner, clone, list_refs(runner, mirror), args.clone_wait
+                runner, clone, expected, args.clone_wait
             )
             if stored in refs and served != stored:
                 raise Failure(
@@ -1392,33 +1552,34 @@ def import_git(
             argv = ["clone", "-q", "--mirror", clone.url, str(target)]
             git(runner, runner.work_dir, *argv, env=clone.env())
             fsck_or_fail(runner, target, fsck_kinds)
-            runner.end(compare_git(runner, mirror, target, compare_head=bool(head)))
+            runner.end(
+                compare_git(runner, mirror, target, compare_head=bool(head), kept=kept)
+            )
             shutil.rmtree(target, ignore_errors=True)
+
+        if args.mirror or not config.is_git:
+            if locked_here and not args.mirror:
+                # Not a repo this command opens; it is left as it was found.
+                set_source_of_truth("mononoke")
+            state = source_of_truth(runner, repo)
+            if state != "mononoke":
+                runner.say(
+                    f"{repo} is closed to Git pushes (source of truth: {state}); "
+                    f"open it with `admin git-source-of-truth -R {repo} set mononoke`"
+                )
+        else:
+            runner.begin("open")
+            runner.run(runner.mononoke("admin", "bootstrap-repo", "-R", repo))
+            # Bootstrap leaves a state someone chose, such as `locked`, alone.
+            if source_of_truth(runner, repo) != "mononoke":
+                set_source_of_truth("mononoke")
+            runner.end(f"source of truth: {source_of_truth(runner, repo)}")
     except Failure as failure:
         if locked_here:
-            failure.args = (
-                f"{failure}\n{repo} accepted pushes before this run and is locked now. Run "
-                f"again, or reopen it as it is with `admin git-source-of-truth -R {repo} set mononoke`",
-            )
+            note = settle_lock(runner, repo, refs_before, head_before)
+            failure.args = (f"{failure}\n{note}",)
         raise
 
-    if args.mirror or not config.is_git:
-        if locked_here and not args.mirror:
-            # Not a repo this command opens; it is left as it was found.
-            set_source_of_truth("mononoke")
-        state = source_of_truth(runner, repo)
-        if state != "mononoke":
-            runner.say(
-                f"{repo} is closed to Git pushes (source of truth: {state}); "
-                f"open it with `admin git-source-of-truth -R {repo} set mononoke`"
-            )
-    else:
-        runner.begin("open")
-        runner.run(runner.mononoke("admin", "bootstrap-repo", "-R", repo))
-        # Bootstrap leaves a state someone chose, such as `locked`, alone.
-        if source_of_truth(runner, repo) != "mononoke":
-            set_source_of_truth("mononoke")
-        runner.end(f"source of truth: {source_of_truth(runner, repo)}")
     if head_before != stored_head:
         runner.report["head"] = {"from": head_before, "to": stored_head}
         runner.say(
@@ -1556,16 +1717,17 @@ def parse_args(rest: Sequence[str]) -> argparse.Namespace:
         help="move refs of the repo to commits that do not contain the ones they are on,\n"
         "which takes commits that only the repo has off those refs",
     )
-    p.add_argument(
+    missing = p.add_mutually_exclusive_group()
+    missing.add_argument(
         "--delete-missing-refs",
         **flag,
         help="delete the refs of the repo that the source does not have",
     )
-    p.add_argument(
+    missing.add_argument(
         "--keep-missing-refs",
         "--no-prune",
         **flag,
-        help="keep the refs of the repo that the source does not have",
+        help="keep the refs of the repo that the source does not have, where they are",
     )
     p.add_argument("--no-walk", **flag, help="skip the walk over every stored object")
     p.add_argument(

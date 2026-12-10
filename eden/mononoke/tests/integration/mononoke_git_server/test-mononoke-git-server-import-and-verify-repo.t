@@ -98,7 +98,8 @@ serves the HEAD it loaded, which the clone at the end finds out
   [git-bundle] ok: bundle of * bytes unpacks and passes fsck (glob)
   [compare] ok: 4 refs and 7 objects identical
   FAILED clone: https://localhost:$LOCAL_PORT/repos/git/ro/repo.git serves HEAD as no symbolic ref, repo has refs/heads/trunk: the Git servers loaded the repo before its HEAD changed. Restart them, or set the JustKnob scm/mononoke:disable_git_symbolic_refs_caching to true, and run again
-  repo accepted pushes before this run and is locked now. Run again, or reopen it as it is with `admin git-source-of-truth -R repo set mononoke`
+  This run changed 5 refs of repo before it failed:
+  repo accepted pushes before this run and stays locked. Run the import again to finish it, or reopen the repo as it is with `admin git-source-of-truth -R repo set mononoke`
   $ mononoke_admin bootstrap-repo -R repo --check --git-server-url "$MONONOKE_GIT_SERVICE_BASE_URL" --git-command-path "$TESTTMP/git_client.sh"
   repo (id 0): HEAD: refs/heads/trunk, source of truth: locked
   Error: repo https://localhost:$LOCAL_PORT/repos/git/ro/repo.git serves HEAD as no symbolic ref, the repo has refs/heads/trunk: the Git servers loaded the repo before its HEAD changed. Restart them, or set the JustKnob scm/mononoke:disable_git_symbolic_refs_caching to true
