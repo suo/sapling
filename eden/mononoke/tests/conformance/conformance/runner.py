@@ -182,7 +182,8 @@ class Run:
                 f"{self.name_prefix}{self.runid}-{suffix}",
                 env.image,
                 self.work_dir / suffix,
-                mounts=[(self.secrets_dir, "/secrets", "ro")],
+                mounts=[(self.secrets_dir, "/secrets", "ro")]
+                + [(host, inside, "rw") for host, inside in self.target.client_mounts],
                 network=self.network,
                 env=self.client_env,
             )
@@ -301,11 +302,14 @@ class Run:
     def run_scenario(self, scenario: Scenario, env: ClientEnv) -> Outcome:
         client = env.alias if scenario.per_client else ALL_CLIENTS
         outcome = Outcome(scenario.name, client, PASS, doc=scenario.doc)
-        for capability in scenario.requires:
-            missing = self.target.has(capability)
-            if missing:
-                outcome.status, outcome.message = SKIP, missing
-                return outcome
+        try:
+            missing = [m for m in map(self.target.has, scenario.requires) if m]
+        except HarnessError as e:
+            outcome.status, outcome.message = ERROR, str(e)
+            return outcome
+        if missing:
+            outcome.status, outcome.message = SKIP, missing[0]
+            return outcome
         ctx = Context(self, f"{scenario.name}-{client}", env, self.next_index())
         try:
             scenario.func(ctx)
@@ -320,6 +324,8 @@ class Run:
             outcome.message = self.redact(f"{type(e).__name__}: {e}")
             ctx.log.append(self.redact(traceback.format_exc()))
         finally:
+            if outcome.status in (FAIL, ERROR):
+                ctx.save_traces(self.outdir / "logs")
             ctx.close()
         outcome.seconds = ctx.seconds
         outcome.notes = [self.redact(n) for n in ctx.notes]

@@ -13,6 +13,7 @@ import shlex
 import shutil
 import time
 from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from .auth import SCHEMES
@@ -62,6 +63,8 @@ def scenario(
     def register(func):
         if name in SCENARIOS:
             raise HarnessError(f"duplicate scenario {name}")
+        if not isinstance(requires, tuple):
+            raise HarnessError(f"scenario {name}: requires must be a tuple")
         doc = (func.__doc__ or "").strip().splitlines()
         SCENARIOS[name] = Scenario(
             name,
@@ -201,6 +204,15 @@ class Context:
                     text = text[:1000] + "\n  [...]\n" + text[-2000:]
                 lines.append(f"  {label}: " + text.replace("\n", "\n  "))
         self.log.append(self.run.redact("\n".join(lines)))
+
+    def save_traces(self, logs: Path, limit: int = 256 * 1024) -> None:
+        """Keep the tail of each client trace, for diagnosing a failure."""
+        for ws in self._workspaces:
+            for trace in sorted(ws.host().glob("trace-*.log")):
+                dest = logs / f"{self.slug}.{ws.container.name}.{trace.name}"
+                logs.mkdir(parents=True, exist_ok=True)
+                data = trace.read_bytes()[-limit:]
+                dest.write_text(self.run.redact(data.decode("utf-8", "replace")))
 
     def close(self) -> None:
         if not self.run.keep_work:
