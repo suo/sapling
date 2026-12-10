@@ -711,6 +711,15 @@ impl BonsaiHgMapping for SqlBonsaiHgMapping {
     }
 }
 
+/// The most ids one query names. A pull or clone asks for every commit it
+/// transfers at once; in the databases open source builds use a statement
+/// has a bounded number of variables (32766 in SQLite), and a list this
+/// short keeps MySQL looking each id up in the index.
+#[cfg(not(fbcode_build))]
+const MAX_IDS_PER_QUERY: usize = 10_000;
+#[cfg(fbcode_build)]
+const MAX_IDS_PER_QUERY: usize = usize::MAX;
+
 async fn select_mapping(
     ctx: &CoreContext,
     connection: &RendezVousConnection,
@@ -736,45 +745,49 @@ async fn select_mapping(
 
                     move |bcs_ids| async move {
                         let bcs_ids = bcs_ids.into_iter().collect::<Vec<_>>();
-
-                        let res = if let Some(cons_read_opts) = cons_read_opts {
-                            let sql_connections = SqlConnections {
-                                // The write connections won't be used, but pass the read-only
-                                // connection to ensure that it can't be used by accident in the future.
-                                write_connection: conn.clone(),
-                                read_connection: conn,
-                                read_master_connection: read_master_conn,
-                            };
-
-                            let return_early_if: Arc<
-                                Box<
-                                    dyn for<'a> Fn(&'a Vec<(HgChangesetId, ChangesetId)>) -> bool
-                                        + Send
-                                        + Sync,
-                                >,
-                            > = Arc::new(Box::new(move |query_res| {
-                                query_res.len() == num_ids_requested
-                            }));
-
-                            SelectMappingByBonsai::query_with_consistency(
-                                &sql_connections,
-                                sql_query_tel.clone(),
-                                Some(Timestamp::now()),
-                                Some(return_early_if),
-                                cons_read_opts,
-                                &repo_id,
-                                &bcs_ids[..],
-                            )
-                            .await?
-                        } else {
-                            SelectMappingByBonsai::query(
-                                &conn,
-                                sql_query_tel.clone(),
-                                &repo_id,
-                                &bcs_ids[..],
-                            )
-                            .await?
+                        // With every id in one query, as outside open
+                        // source builds, all of them have to be found.
+                        let all_found = |ids: &[_]| match ids.len() == bcs_ids.len() {
+                            true => num_ids_requested,
+                            false => ids.len(),
                         };
+
+                        let mut res = Vec::with_capacity(bcs_ids.len());
+                        for bcs_ids in bcs_ids.chunks(MAX_IDS_PER_QUERY) {
+                            let rows = if let Some(cons_read_opts) = cons_read_opts.clone() {
+                                let sql_connections = SqlConnections {
+                                    // The write connections won't be used, but pass the read-only
+                                    // connection to ensure that it can't be used by accident in the future.
+                                    write_connection: conn.clone(),
+                                    read_connection: conn.clone(),
+                                    read_master_connection: read_master_conn.clone(),
+                                };
+
+                                let expected = all_found(bcs_ids);
+                                let return_early_if: Arc<
+                                    Box<
+                                        dyn for<'a> Fn(&'a Vec<(HgChangesetId, ChangesetId)>) -> bool
+                                            + Send
+                                            + Sync,
+                                    >,
+                                > = Arc::new(Box::new(move |query_res| query_res.len() == expected));
+
+                                SelectMappingByBonsai::query_with_consistency(
+                                    &sql_connections,
+                                    sql_query_tel.clone(),
+                                    Some(Timestamp::now()),
+                                    Some(return_early_if),
+                                    cons_read_opts,
+                                    &repo_id,
+                                    bcs_ids,
+                                )
+                                .await?
+                            } else {
+                                SelectMappingByBonsai::query(&conn, sql_query_tel.clone(), &repo_id, bcs_ids)
+                                    .await?
+                            };
+                            res.extend(rows);
+                        }
 
                         Ok(res
                             .into_iter()
@@ -806,45 +819,49 @@ async fn select_mapping(
                     let read_master_conn = read_master_connection.conn.clone();
                     move |hg_cs_ids| async move {
                         let hg_cs_ids = hg_cs_ids.into_iter().collect::<Vec<_>>();
-
-                        let res = if let Some(cons_read_opts) = cons_read_opts {
-                            let sql_connections = SqlConnections {
-                                // The write connections won't be used, but pass the read-only
-                                // connection to ensure that it can't be used by accident in the future.
-                                write_connection: conn.clone(),
-                                read_connection: conn,
-                                read_master_connection: read_master_conn,
-                            };
-
-                            let return_early_if: Arc<
-                                Box<
-                                    dyn for<'a> Fn(&'a Vec<(HgChangesetId, ChangesetId)>) -> bool
-                                        + Send
-                                        + Sync,
-                                >,
-                            > = Arc::new(Box::new(move |query_res| {
-                                query_res.len() == num_ids_requested
-                            }));
-
-                            SelectMappingByHg::query_with_consistency(
-                                &sql_connections,
-                                sql_query_tel.clone(),
-                                Some(Timestamp::now()),
-                                Some(return_early_if),
-                                cons_read_opts,
-                                &repo_id,
-                                &hg_cs_ids[..],
-                            )
-                            .await?
-                        } else {
-                            SelectMappingByHg::query(
-                                &conn,
-                                sql_query_tel.clone(),
-                                &repo_id,
-                                &hg_cs_ids[..],
-                            )
-                            .await?
+                        // With every id in one query, as outside open
+                        // source builds, all of them have to be found.
+                        let all_found = |ids: &[_]| match ids.len() == hg_cs_ids.len() {
+                            true => num_ids_requested,
+                            false => ids.len(),
                         };
+
+                        let mut res = Vec::with_capacity(hg_cs_ids.len());
+                        for hg_cs_ids in hg_cs_ids.chunks(MAX_IDS_PER_QUERY) {
+                            let rows = if let Some(cons_read_opts) = cons_read_opts.clone() {
+                                let sql_connections = SqlConnections {
+                                    // The write connections won't be used, but pass the read-only
+                                    // connection to ensure that it can't be used by accident in the future.
+                                    write_connection: conn.clone(),
+                                    read_connection: conn.clone(),
+                                    read_master_connection: read_master_conn.clone(),
+                                };
+
+                                let expected = all_found(hg_cs_ids);
+                                let return_early_if: Arc<
+                                    Box<
+                                        dyn for<'a> Fn(&'a Vec<(HgChangesetId, ChangesetId)>) -> bool
+                                            + Send
+                                            + Sync,
+                                    >,
+                                > = Arc::new(Box::new(move |query_res| query_res.len() == expected));
+
+                                SelectMappingByHg::query_with_consistency(
+                                    &sql_connections,
+                                    sql_query_tel.clone(),
+                                    Some(Timestamp::now()),
+                                    Some(return_early_if),
+                                    cons_read_opts,
+                                    &repo_id,
+                                    hg_cs_ids,
+                                )
+                                .await?
+                            } else {
+                                SelectMappingByHg::query(&conn, sql_query_tel.clone(), &repo_id, hg_cs_ids)
+                                    .await?
+                            };
+                            res.extend(rows);
+                        }
 
                         Ok(res.into_iter().collect())
                     }

@@ -449,7 +449,7 @@ impl From<Vec1<SqlConnections>> for SqlShardedConnections {
     }
 }
 
-#[derive(Debug, Derivative)]
+#[derive(Clone, Debug, Derivative)]
 #[derivative(Default)]
 pub struct ConsistentReadOptions {
     /// Maximum number of retry attempts.
