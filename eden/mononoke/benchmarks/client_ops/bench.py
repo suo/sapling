@@ -580,11 +580,11 @@ class Bench:
 
     # -- measurement -----------------------------------------------------
 
-    def proxy_stats(self) -> dict[str, dict]:
+    def proxy_stats(self, path: str = "/stats") -> dict[str, dict]:
         stats = {}
         for name, url in self.proxies.items():
             try:
-                with urllib.request.urlopen(url.rstrip("/") + "/stats", timeout=10) as r:
+                with urllib.request.urlopen(url.rstrip("/") + path, timeout=10) as r:
                     stats[name] = json.loads(r.read())
             except OSError:
                 stats[name] = {}
@@ -620,7 +620,7 @@ class Bench:
         cpu0 = {s.name: s.cpu_seconds() for s in servers}
         metrics0 = {s.name: s.metrics() for s in servers}
         offsets = {s.name: s.scuba_offset() for s in servers}
-        proxy0 = self.proxy_stats()
+        proxy0 = self.proxy_stats("/reset-peak")
         began = time.monotonic()
         proc = self.run(argv, cwd=cwd, check=False)
         wall = time.monotonic() - began
@@ -660,6 +660,7 @@ class Bench:
                     - proxy0.get(name, {}).get("injected_delay_s", 0),
                     2,
                 ),
+                "peak_open_connections": proxy1[name].get("peak_open_connections", 0),
             }
             for name in proxy1
             if proxy1[name]
@@ -693,6 +694,8 @@ class Bench:
         )
         for name, stats in proxies.items():
             text += f", {name} round trips {stats['requests']}"
+            if stats.get("peak_open_connections"):
+                text += f" (peak {stats['peak_open_connections']} connections)"
         return text
 
     def save(self) -> None:
@@ -862,6 +865,76 @@ class Bench:
         )
         self.visible_after(repo, corpus.head())
         self.clone_set(scenario, repo, corpus.head(), {"after": "shapes"})
+
+    def scenario_git_concurrent(self) -> None:
+        """Several clients at once: clones of one repository, pushes to several."""
+        scenario = "git-concurrent"
+        n = self.args.clients
+        repo = "shared"
+        self.create_repo(repo, "git")
+        corpus = self.corpus(repo, "shared")
+        corpus.initial(self.args.files)
+        corpus.edits_history(self.args.concurrent_commits)
+        self.push(scenario, "push-setup", corpus, repo,
+                  params={"commits": self.args.concurrent_commits})
+        head = corpus.head()
+        self.visible_after(repo, head)
+        clones = self.work / "clones"
+
+        def together(commands: list[list[str]]) -> list[str]:
+            script = " & ".join(shlex.join(c) for c in commands) + " & wait"
+            return ["sh", "-c", script]
+
+        for op, flags in (("clone", []), ("clone-depth1", ["--depth=1"])):
+            for round_ in ("first", "again"):
+                dests = [clones / f"{repo}-{op}-{round_}-{i}" for i in range(n)]
+                self.measure(
+                    scenario, f"{op}-x{n}",
+                    together([
+                        self.git_argv("clone", "--quiet", *flags, self.git_url(repo), str(d))
+                        for d in dests
+                    ]),
+                    params={"clients": n, "round": round_,
+                            "commits": self.args.concurrent_commits},
+                )
+                row = self.results[-1]
+                bad = [
+                    d.name for d in dests
+                    if self.run(self.git_argv("-C", str(d), "rev-parse", "HEAD"), check=False)
+                    .stdout.decode().strip() != head
+                ]
+                if bad:
+                    row["exit"] = 1
+                    row["error"] = f"clones not at {head}: {bad}"
+                    self.save()
+        # Pushes: one repository per client, the same stack size each.
+        corpora = []
+        for i in range(n):
+            name = f"client{i}"
+            self.create_repo(name, "git")
+            c = self.corpus(name, f"client{i}")
+            c.initial(self.args.files)
+            corpora.append((name, c))
+        self.measure(
+            scenario, f"push-initial-x{n}",
+            together([
+                self.git_argv("-C", str(c.repo), "push", "--quiet", self.git_url(name),
+                              "refs/heads/main:refs/heads/main")
+                for name, c in corpora
+            ]),
+            params={"clients": n, "files": self.args.files},
+        )
+        for name, c in corpora:
+            c.edits_history(self.args.concurrent_push_commits)
+        self.measure(
+            scenario, f"push-x{n}",
+            together([
+                self.git_argv("-C", str(c.repo), "push", "--quiet", self.git_url(name),
+                              "refs/heads/main:refs/heads/main")
+                for name, c in corpora
+            ]),
+            params={"clients": n, "commits": self.args.concurrent_push_commits},
+        )
 
     def gitimport(self, scenario: str, corpus: Corpus, repo: str, params: dict) -> dict:
         """Import a git repository directly into the blobstore and metadata."""
@@ -1087,6 +1160,7 @@ class Bench:
         "git-push-split": (scenario_git_push_split, ("git",)),
         "git-push-shapes": (scenario_git_push_shapes, ("git",)),
         "git-large": (scenario_git_large, ("git",)),
+        "git-concurrent": (scenario_git_concurrent, ("git",)),
         "sl": (scenario_sl, ("slapi",)),
         "sl-large": (scenario_sl_large, ("slapi",)),
         "idle": (scenario_idle, ("git", "slapi")),
@@ -1192,6 +1266,9 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--large-commits", type=int, default=50000)
     g.add_argument("--large-files", type=int, default=100000)
     g.add_argument("--fetch-commits", type=int, default=100)
+    g.add_argument("--clients", type=int, default=16, help="clients at once in git-concurrent")
+    g.add_argument("--concurrent-commits", type=int, default=300)
+    g.add_argument("--concurrent-push-commits", type=int, default=10)
     g.add_argument("--import-concurrency", type=int, default=20)
     g.add_argument("--sl-files", type=int, default=1000)
     g.add_argument("--sl-stack-sizes", type=int_list, default=[1, 10, 100])

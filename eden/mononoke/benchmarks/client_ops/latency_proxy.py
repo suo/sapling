@@ -18,7 +18,8 @@ order; responses are not delayed, so the delay is the added round-trip
 time. Connection set-up is not delayed.
 
 With --control, `GET /stats` on that loopback port returns the counters as
-JSON and `GET /reset` zeroes them. With --log, every request is appended to
+JSON, `GET /reset` zeroes them, and `GET /reset-peak` restarts the peak of
+open connections from the current number. With --log, every request is appended to
 a file with its arrival time.
 """
 
@@ -37,6 +38,7 @@ class Stats:
     def __init__(self):
         self.reset()
         self.open_connections = 0
+        self.peak_open_connections = 0
 
     def reset(self):
         self.connections = 0
@@ -50,6 +52,7 @@ class Stats:
         return {
             "connections": self.connections,
             "open_connections": self.open_connections,
+            "peak_open_connections": self.peak_open_connections,
             "requests": self.requests,
             "bytes_up": self.bytes_up,
             "bytes_down": self.bytes_down,
@@ -154,6 +157,7 @@ async def client_leg(link, reader, writer):
 async def handle(client_reader, client_writer, upstream, delay_range):
     STATS.connections += 1
     STATS.open_connections += 1
+    STATS.peak_open_connections = max(STATS.peak_open_connections, STATS.open_connections)
     try:
         up_reader, up_writer = await asyncio.open_connection(*upstream)
     except OSError:
@@ -181,7 +185,9 @@ async def control(reader, writer):
         while (await reader.readline()).strip():
             pass
         path = line.split()[1].decode() if len(line.split()) > 1 else ""
-        if path.startswith("/reset"):
+        if path.startswith("/reset-peak"):
+            STATS.peak_open_connections = STATS.open_connections
+        elif path.startswith("/reset"):
             STATS.reset()
         body = json.dumps(STATS.as_dict()).encode()
         writer.write(

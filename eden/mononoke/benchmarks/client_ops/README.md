@@ -45,6 +45,7 @@ deployment.
 | `sl` | `sl push --to main` of stacks of `--sl-stack-sizes` commits, `sl clone` cold and warm, `sl pull`, `sl goto`. |
 | `git-large` | A repository of `--large-commits` commits and `--large-files` files, imported with `gitimport`; clones (full, shallow, blobless) right after a server restart and again warm; a push of `--fetch-commits` commits; `git fetch` into a full and a shallow clone. |
 | `sl-large` | The same repository through `sl clone`, `sl push`, `sl pull`. |
+| `git-concurrent` | `--clients` clients at once: full clones and shallow clones of one repository, twice each, then a first push and a push of `--concurrent-push-commits` commits to a repository per client. |
 | `idle` | Nothing for a minute: what the servers do unasked. |
 
 ## Output
@@ -69,7 +70,7 @@ row has:
   cache.
 - `proxies`: with `--proxy-control NAME=URL`, the requests each
   `latency_proxy.py` saw during the operation, which are the round trips
-  that reached the backend.
+  that reached the backend, and the most connections open at once.
 
 A clone that does not end at the expected commit is recorded as failed.
 
