@@ -63,8 +63,19 @@ pub struct DerivedDataManagerInner {
     /// If this client is set, then derivation will be done remotely on derived data service
     derivation_service_client: Option<Arc<dyn DerivationClient>>,
     derivation_context: DerivationContext,
+    /// Shared by the managers made from this one that derive the same data
+    /// into the same storage, and by no others.
     #[cfg(not(fbcode_build))]
     local_derivation_requests: Arc<local_requests::LocalDerivationRequests>,
+}
+
+#[cfg(not(fbcode_build))]
+impl DerivedDataManagerInner {
+    /// For a manager that reads, writes or derives differently from the one
+    /// it was made from: its requests must not be answered by the other's.
+    fn separate_local_derivation_requests(&mut self) {
+        self.local_derivation_requests = Default::default();
+    }
 }
 
 pub struct DerivationAssignment {
@@ -143,6 +154,8 @@ impl DerivedDataManager {
     pub fn with_pipeline_mode(&self, mode: crate::PipelineMode) -> Self {
         let mut inner = self.inner.as_ref().clone();
         inner.derivation_context.pipeline_mode = mode;
+        #[cfg(not(fbcode_build))]
+        inner.separate_local_derivation_requests();
         Self {
             inner: Arc::new(inner),
         }
@@ -152,6 +165,8 @@ impl DerivedDataManager {
     pub fn with_stage_inputs(&self, inputs: Arc<StageInputs>) -> Self {
         let mut inner = self.inner.as_ref().clone();
         inner.derivation_context.stage_inputs = inputs;
+        #[cfg(not(fbcode_build))]
+        inner.separate_local_derivation_requests();
         Self {
             inner: Arc::new(inner),
         }
@@ -160,6 +175,8 @@ impl DerivedDataManager {
     pub fn with_prepared_inputs(&self, inputs: Arc<crate::PreparedStageInputs>) -> Self {
         let mut inner = self.inner.as_ref().clone();
         inner.derivation_context.prepared_inputs = Some(inputs);
+        #[cfg(not(fbcode_build))]
+        inner.separate_local_derivation_requests();
         Self {
             inner: Arc::new(inner),
         }
@@ -186,6 +203,8 @@ impl DerivedDataManager {
                     .inner
                     .derivation_context
                     .with_replaced_blobstore(repo_blobstore.boxed()),
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
                 ..self.inner.as_ref().clone()
             }),
         }
@@ -202,6 +221,8 @@ impl DerivedDataManager {
                     .inner
                     .derivation_context
                     .with_replaced_restricted_paths(restricted_paths),
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
                 ..self.inner.as_ref().clone()
             }),
         }
@@ -212,6 +233,8 @@ impl DerivedDataManager {
         Self {
             inner: Arc::new(DerivedDataManagerInner {
                 commit_graph,
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
                 ..self.inner.as_ref().clone()
             }),
         }
@@ -228,6 +251,8 @@ impl DerivedDataManager {
                     .inner
                     .derivation_context
                     .with_replaced_bonsai_hg_mapping(bonsai_hg_mapping),
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
                 ..self.inner.as_ref().clone()
             }),
         }
@@ -244,6 +269,8 @@ impl DerivedDataManager {
                     .inner
                     .derivation_context
                     .with_replaced_bonsai_git_mapping(bonsai_git_mapping),
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
                 ..self.inner.as_ref().clone()
             }),
         }
@@ -257,6 +284,8 @@ impl DerivedDataManager {
                     .inner
                     .derivation_context
                     .with_replaced_filenodes(filenodes),
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
                 ..self.inner.as_ref().clone()
             }),
         }
@@ -273,6 +302,8 @@ impl DerivedDataManager {
                     .inner
                     .derivation_context
                     .with_replaced_config(config_name, config),
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
                 ..self.inner.as_ref().clone()
             }),
         }
@@ -290,6 +321,8 @@ impl DerivedDataManager {
                     .inner
                     .derivation_context
                     .with_replaced_pipeline_config(pipeline_config),
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
                 ..self.inner.as_ref().clone()
             }),
         }
