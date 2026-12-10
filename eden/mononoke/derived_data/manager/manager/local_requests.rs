@@ -15,8 +15,8 @@
 //! wait for it, and are then derived together as one batch. A batch is a
 //! shared future that every request waiting for it polls: it makes progress
 //! as long as any of them is polled, and dropping a request does not stop
-//! work that others wait for. A batch that nobody waits for any more is
-//! dropped.
+//! work that others wait for. Only those requests hold it: a batch that
+//! nobody waits for any more is dropped, with what it had borrowed.
 //!
 //! Waiting is an optimisation, never needed for correctness, and bounded:
 //!
@@ -37,7 +37,6 @@ use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -46,6 +45,7 @@ use context::CoreContext;
 use futures::future::BoxFuture;
 use futures::future::FutureExt;
 use futures::future::Shared;
+use futures::future::WeakShared;
 use futures::stream;
 use futures::stream::StreamExt;
 use futures::stream::TryStreamExt;
@@ -94,30 +94,36 @@ struct Lane {
 #[derive(Default)]
 struct LaneState {
     waiting: VecDeque<Request>,
-    /// The batch that new requests wait for before theirs.
-    current: Option<Batch>,
+    /// The batch that new requests wait for before theirs. The lane does
+    /// not keep it alive: the manager would then hold a future that holds
+    /// the manager.
+    current: Option<(Arc<BatchInfo>, WeakShared<BatchFuture>)>,
     last_id: u64,
 }
 
 struct Request {
     id: u64,
-    /// Dead once the request is over or dropped.
-    alive: Weak<()>,
     ctx: CoreContext,
     heads: Vec<ChangesetId>,
     batch_size: u64,
     outcome: oneshot::Sender<Outcome>,
 }
 
-#[derive(Clone)]
+type BatchFuture = BoxFuture<'static, ()>;
+
+/// A batch, as a request that waits for it holds it.
 struct Batch {
+    info: Arc<BatchInfo>,
+    done: Shared<BatchFuture>,
+}
+
+struct BatchInfo {
     id: u64,
     /// The requests it derives for, and their heads. Both sorted.
-    requests: Arc<Vec<(u64, Weak<()>)>>,
-    heads: Arc<Vec<ChangesetId>>,
+    requests: Vec<u64>,
+    heads: Vec<ChangesetId>,
     started: Instant,
-    progress: Arc<Progress>,
-    done: Shared<BoxFuture<'static, ()>>,
+    progress: Progress,
 }
 
 /// When a batch last derived something.
@@ -127,7 +133,9 @@ struct Progress {
 }
 
 enum Outcome {
-    /// The heads are derived. The count of a batch goes to its first request.
+    /// The heads are derived. A request counts those of its heads that
+    /// were not derived yet; the first request of a batch also counts what
+    /// was derived below the heads.
     Derived(u64),
     /// The batch failed. A request that was alone in it gets the error.
     Failed(Option<DerivationError>),
@@ -176,27 +184,35 @@ impl LaneState {
         requests
     }
 
+    /// The batch to wait for, if requests still wait for it.
+    fn current(&mut self) -> Option<Batch> {
+        let (info, done) = self.current.as_ref()?;
+        match done.upgrade() {
+            Some(done) => Some(Batch {
+                info: info.clone(),
+                done,
+            }),
+            None => {
+                self.current = None;
+                None
+            }
+        }
+    }
+
     fn forget(&mut self, batch_id: u64) {
-        if self.current.as_ref().is_some_and(|batch| batch.id == batch_id) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(info, _)| info.id == batch_id)
+        {
             self.current = None;
         }
     }
 }
 
-impl Batch {
+impl BatchInfo {
     fn derives_for(&self, request: u64) -> bool {
-        self.requests
-            .binary_search_by_key(&request, |(id, _)| *id)
-            .is_ok()
-    }
-
-    /// Every request it derives for is gone, and nobody else waits for it.
-    fn is_abandoned(&self) -> bool {
-        self.done.strong_count() == Some(1)
-            && self
-                .requests
-                .iter()
-                .all(|(_, alive)| alive.strong_count() == 0)
+        self.requests.binary_search(&request).is_ok()
     }
 }
 
@@ -279,79 +295,90 @@ impl DerivedDataManager {
         Derivable: BonsaiDerivable,
     {
         let lane_state = &requests.lanes[lane].state;
-        let (outcome, mut result) = oneshot::channel();
-        let alive = Arc::new(());
-        let id = {
-            let mut state = lane_state.lock().expect("poisoned lock");
-            let id = state.next_id();
-            state.waiting.push_back(Request {
-                id,
-                alive: Arc::downgrade(&alive),
-                ctx: ctx.clone(),
-                heads: heads.to_vec(),
-                batch_size,
-                outcome,
-            });
-            id
-        };
-        loop {
-            let (batch, started_here) = {
+        let mut queued_again = false;
+        'queued: loop {
+            let (outcome, mut result) = oneshot::channel();
+            let id = {
                 let mut state = lane_state.lock().expect("poisoned lock");
-                if state.current.as_ref().is_some_and(Batch::is_abandoned) {
-                    state.current = None;
+                let id = state.next_id();
+                state.waiting.push_back(Request {
+                    id,
+                    ctx: ctx.clone(),
+                    heads: heads.to_vec(),
+                    batch_size,
+                    outcome,
+                });
+                id
+            };
+            loop {
+                match result.try_recv() {
+                    Ok(outcome) => return Waited::Done(outcome),
+                    Err(oneshot::error::TryRecvError::Empty) => {}
+                    // The batch that had taken the request over was dropped
+                    // by the requests that polled it, before this one did.
+                    Err(oneshot::error::TryRecvError::Closed) if !queued_again => {
+                        queued_again = true;
+                        continue 'queued;
+                    }
+                    Err(oneshot::error::TryRecvError::Closed) => return Waited::Dropped,
                 }
-                match state.current.clone() {
-                    Some(batch) => (batch, false),
-                    None => {
-                        let taken = state.take_requests();
-                        if taken.is_empty() {
-                            // Taken by a batch that was given up on.
-                            return Waited::Dropped;
+
+                let (batch, started_here) = {
+                    let mut state = lane_state.lock().expect("poisoned lock");
+                    match state.current() {
+                        Some(batch) => (batch, false),
+                        None => {
+                            let taken = state.take_requests();
+                            if taken.is_empty() {
+                                // Taken by a batch that was given up on.
+                                return Waited::Dropped;
+                            }
+                            let batch =
+                                self.new_batch::<Derivable>(requests, lane, &mut state, taken);
+                            state.current = batch
+                                .done
+                                .downgrade()
+                                .map(|done| (batch.info.clone(), done));
+                            if !batch.info.derives_for(id) {
+                                // Others are left to drive it.
+                                return Waited::Dropped;
+                            }
+                            (batch, true)
                         }
-                        let batch = self.new_batch::<Derivable>(requests, lane, &mut state, taken);
-                        state.current = Some(batch.clone());
-                        if !batch.derives_for(id) {
-                            return Waited::Dropped;
-                        }
-                        (batch, true)
+                    }
+                };
+                let info = &batch.info;
+
+                // A batch that has run for a while is not worth joining
+                // unless it derives something this request needs.
+                let mut needed = None;
+                if !started_here && info.started.elapsed() >= REQUEST_PATIENCE {
+                    if info.progress.idle_for() >= STALL_PATIENCE {
+                        lane_state.lock().expect("poisoned lock").forget(info.id);
+                        continue;
+                    }
+                    if !self.derives_towards(ctx, info, id, heads).await {
+                        return Waited::GaveUp;
+                    }
+                    needed = Some(true);
+                }
+
+                while tokio::time::timeout(REQUEST_PATIENCE, batch.done.clone())
+                    .await
+                    .is_err()
+                {
+                    if info.progress.idle_for() >= STALL_PATIENCE {
+                        // Requests that come now do not wait for it either.
+                        lane_state.lock().expect("poisoned lock").forget(info.id);
+                        return Waited::GaveUp;
+                    }
+                    if needed.is_none() {
+                        needed = Some(self.derives_towards(ctx, info, id, heads).await);
+                    }
+                    if needed == Some(false) {
+                        return Waited::GaveUp;
                     }
                 }
-            };
-
-            // A batch that has run for a while is not worth joining unless
-            // it derives something this request needs.
-            let mut needed = None;
-            if !started_here && batch.started.elapsed() >= REQUEST_PATIENCE {
-                if batch.progress.idle_for() >= STALL_PATIENCE {
-                    lane_state.lock().expect("poisoned lock").forget(batch.id);
-                    continue;
-                }
-                if !self.derives_towards(ctx, &batch, id, heads).await {
-                    return Waited::GaveUp;
-                }
-                needed = Some(true);
-            }
-
-            while tokio::time::timeout(REQUEST_PATIENCE, batch.done.clone())
-                .await
-                .is_err()
-            {
-                if batch.progress.idle_for() >= STALL_PATIENCE {
-                    // Requests that come now do not wait for it either.
-                    lane_state.lock().expect("poisoned lock").forget(batch.id);
-                    return Waited::GaveUp;
-                }
-                if needed.is_none() {
-                    needed = Some(self.derives_towards(ctx, &batch, id, heads).await);
-                }
-                if needed == Some(false) {
-                    return Waited::GaveUp;
-                }
-            }
-            match result.try_recv() {
-                Ok(outcome) => return Waited::Done(outcome),
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                Err(oneshot::error::TryRecvError::Closed) => return Waited::Dropped,
             }
         }
     }
@@ -363,7 +390,7 @@ impl DerivedDataManager {
     async fn derives_towards(
         &self,
         ctx: &CoreContext,
-        batch: &Batch,
+        batch: &BatchInfo,
         request: u64,
         heads: &[ChangesetId],
     ) -> bool {
@@ -408,40 +435,27 @@ impl DerivedDataManager {
     where
         Derivable: BonsaiDerivable,
     {
-        let id = state.next_id();
-        let mut ids: Vec<(u64, Weak<()>)> = taken
-            .iter()
-            .map(|request| (request.id, request.alive.clone()))
-            .collect();
-        ids.sort_unstable_by_key(|(id, _)| *id);
+        let mut ids: Vec<u64> = taken.iter().map(|request| request.id).collect();
+        ids.sort_unstable();
         let mut heads: Vec<ChangesetId> = taken
             .iter()
             .flat_map(|request| request.heads.iter().copied())
             .collect();
         heads.sort_unstable();
         heads.dedup();
-        let heads = Arc::new(heads);
-        let progress = Arc::new(Progress::new());
-        let done = self
-            .clone()
-            .derive_batch::<Derivable>(
-                requests.clone(),
-                lane,
-                id,
-                taken,
-                heads.clone(),
-                progress.clone(),
-            )
-            .boxed()
-            .shared();
-        Batch {
-            id,
-            requests: Arc::new(ids),
+        let info = Arc::new(BatchInfo {
+            id: state.next_id(),
+            requests: ids,
             heads,
             started: Instant::now(),
-            progress,
-            done,
-        }
+            progress: Progress::new(),
+        });
+        let done = self
+            .clone()
+            .derive_batch::<Derivable>(requests.clone(), lane, info.clone(), taken)
+            .boxed()
+            .shared();
+        Batch { info, done }
     }
 
     /// Derive the heads of some requests together and tell each the outcome.
@@ -449,10 +463,8 @@ impl DerivedDataManager {
         self,
         requests: Arc<TypeRequests>,
         lane: usize,
-        id: u64,
+        info: Arc<BatchInfo>,
         batch: Vec<Request>,
-        heads: Arc<Vec<ChangesetId>>,
-        progress: Arc<Progress>,
     ) where
         Derivable: BonsaiDerivable,
     {
@@ -469,28 +481,48 @@ impl DerivedDataManager {
             .unwrap_or(first.batch_size);
         let derivation_ctx = self.derivation_context(None);
 
-        // The heads are looked up here: they may have been derived while
-        // their requests waited.
-        let on_derived = |_| progress.made();
-        let derive = self.derive_underived_of::<Derivable>(
-            ctx,
-            heads.to_vec(),
-            batch_size,
-            derivation_ctx,
-            &on_derived,
-        );
+        let on_derived = |_| info.progress.made();
+        let derive = async {
+            // The heads are looked up here: they may have been derived
+            // while their requests waited.
+            let underived: HashSet<ChangesetId> =
+                underived_of::<Derivable>(&ctx, &derivation_ctx, info.heads.clone())
+                    .await?
+                    .into_iter()
+                    .collect();
+            let mut count = 0;
+            if !underived.is_empty() {
+                count = self
+                    .derive_underived_heads::<Derivable>(
+                        ctx.clone(),
+                        underived.iter().copied().collect(),
+                        batch_size,
+                        derivation_ctx.clone(),
+                        &underived,
+                        &on_derived,
+                    )
+                    .await?;
+            }
+            Ok::<_, DerivationError>((count, underived))
+        };
         // A panic must not leave the shared future unusable for the others:
         // they derive for themselves, and the one it belongs to meets it again.
         let result = AssertUnwindSafe(derive).catch_unwind().await;
 
         // A request that stopped waiting does not take its result.
         match result {
-            Ok(Ok(count)) => {
-                let mut count = Some(count);
-                for request in batch {
-                    let _ = request
-                        .outcome
-                        .send(Outcome::Derived(count.take().unwrap_or(0)));
+            Ok(Ok((count, underived))) => {
+                let own: Vec<u64> = batch
+                    .iter()
+                    .map(|request| {
+                        let own = request.heads.iter().filter(|head| underived.contains(head));
+                        own.count() as u64
+                    })
+                    .collect();
+                let mut below = count.saturating_sub(own.iter().sum());
+                for (request, own) in batch.into_iter().zip(own) {
+                    let count = own + std::mem::take(&mut below);
+                    let _ = request.outcome.send(Outcome::Derived(count));
                 }
             }
             Ok(Err(error)) if batch.len() == 1 => {
@@ -528,7 +560,7 @@ impl DerivedDataManager {
             .state
             .lock()
             .expect("poisoned lock")
-            .forget(id);
+            .forget(info.id);
     }
 
     /// Look all heads up at once before deriving. The walk down from the

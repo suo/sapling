@@ -584,6 +584,8 @@ mod coalescing {
         stuck_get: Mutex<Option<String>>,
         /// Only the first such get is stuck.
         stuck_once: AtomicBool,
+        /// Held by every get that is stuck.
+        stuck_gets: Arc<()>,
         /// Every put takes this long.
         put_delay: Mutex<Option<Duration>>,
         panics: AtomicBool,
@@ -619,6 +621,7 @@ mod coalescing {
                 stuck
             };
             if stuck {
+                let _stuck = self.stuck_gets.clone();
                 futures::future::pending::<()>().await;
             }
             let found = self.data.lock().unwrap().get(key).cloned();
@@ -857,6 +860,78 @@ mod coalescing {
         // The request that was stuck gives up as well and finds the rest to do.
         assert_eq!(stuck.await?, 1);
         assert!(start.elapsed() < Duration::from_secs(301));
+        Ok(())
+    }
+
+    /// A derivation whose requests are all gone is dropped with them, and
+    /// with it what it holds: the manager must not keep its own derivations
+    /// alive.
+    #[mononoke::fbinit_test]
+    async fn dropped_requests_drop_their_derivation(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let (repo, blob) = yielding_repo(fb).await?;
+        let a = stack(&ctx, &repo, vec![], 3, "a").await?;
+        *blob.stuck_get.lock().unwrap() = Some(format!("changeset.blake2.{}", a[1]));
+        let manager = repo.repo_derived_data().manager();
+
+        let mut first =
+            Box::pin(manager.derive_heads::<ChangesetInfo>(ctx.clone(), vec![a[2]], None, None));
+        // Until the derivation is at the read that never returns.
+        for _ in 0..100 {
+            assert!(futures::poll!(&mut first).is_pending());
+            tokio::task::yield_now().await;
+            if Arc::strong_count(&blob.stuck_gets) == 2 {
+                break;
+            }
+        }
+        assert_eq!(Arc::strong_count(&blob.stuck_gets), 2);
+        let mut second =
+            Box::pin(manager.derive_heads::<ChangesetInfo>(ctx.clone(), vec![a[1]], None, None));
+        assert!(futures::poll!(&mut second).is_pending());
+        // One request gone: the other still waits for the derivation.
+        drop(first);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(Arc::strong_count(&blob.stuck_gets), 2);
+        drop(second);
+        tokio::task::yield_now().await;
+        assert_eq!(Arc::strong_count(&blob.stuck_gets), 1);
+        Ok(())
+    }
+
+    /// Requests derived together are each told what was derived for them.
+    #[mononoke::fbinit_test]
+    async fn requests_derived_together_count_their_own_changesets(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let (repo, _blob) = yielding_repo(fb).await?;
+        let roots = [
+            stack(&ctx, &repo, vec![], 1, "x").await?[0],
+            stack(&ctx, &repo, vec![], 1, "y").await?[0],
+            stack(&ctx, &repo, vec![], 1, "z").await?[0],
+        ];
+        let s = stack(&ctx, &repo, vec![], 6, "s").await?;
+        let other = stack(&ctx, &repo, vec![], 1, "other").await?;
+        let manager = repo.repo_derived_data().manager();
+        let derive = |head: ChangesetId| {
+            manager.derive_heads::<ChangesetInfo>(ctx.clone(), vec![head], None, None)
+        };
+
+        // The requests queue behind one that is deriving, and are then
+        // derived as one batch.
+        let mut holder = Box::pin(derive(other[0]));
+        assert!(futures::poll!(&mut holder).is_pending());
+        let mut requests: Vec<_> = roots
+            .iter()
+            .chain([&s[1], &s[5]])
+            .map(|head| Box::pin(derive(*head)))
+            .collect();
+        for request in &mut requests {
+            assert!(futures::poll!(request).is_pending());
+        }
+        assert_eq!(holder.await?, 1);
+        let counts = futures::future::try_join_all(requests).await?;
+        // Unrelated changesets: one each, as when derived alone. In a stack
+        // the first request also counts the changesets between the heads.
+        assert_eq!(counts, vec![1 + 4, 1, 1, 1, 1]);
         Ok(())
     }
 
