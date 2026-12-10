@@ -35,6 +35,7 @@ pub use self::mysql::backoff_after_contention;
 pub use self::mysql::check_schema;
 pub use self::mysql::create_oss_mysql_connections;
 pub use self::mysql::database_name;
+pub use self::mysql::note_query_error;
 pub use self::mysql::statement;
 pub use self::mysql::with_read_committed;
 #[cfg(mononoke_test_mysql)]

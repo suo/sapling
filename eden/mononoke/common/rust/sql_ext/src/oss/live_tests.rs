@@ -613,6 +613,52 @@ async fn read_only_server_is_retryable(fb: FacebookInit) -> Result<()> {
     Ok(())
 }
 
+/// The same for a write inside a transaction, which is how bookmarks move.
+#[mononoke::fbinit_test]
+async fn read_only_server_inside_a_transaction(fb: FacebookInit) -> Result<()> {
+    let Some(server) = Server::from_env() else {
+        return Ok(());
+    };
+    let Some(mut admin) = server.admin().await? else {
+        return Ok(());
+    };
+    let _exclusive = SERVER_STATE.write().await;
+    let database = server.database("failover_txn")?;
+    let connections = server.connect_with(&database, &[("MONONOKE_MYSQL_POOL_MAX", "5")])?;
+    let conn = &connections.write_connection;
+    InsertRows::query(conn, telemetry(fb), &[(&1, &"one".to_string(), &true, &None)]).await?;
+    let held = futures::future::try_join_all((0..3).map(|_| raw_conn(conn))).await?;
+    let mut before = Vec::new();
+    for mut held in held {
+        let id: Option<u64> = held.query_first("SELECT CONNECTION_ID()").await?;
+        before.push(id.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let txn = conn.start_transaction(telemetry(fb)).await?;
+    admin.query_drop("SET GLOBAL read_only = ON").await?;
+    let res = UpdateName::query_with_transaction(txn, &1, &"late".to_string()).await;
+    let mut left = 3;
+    for _ in 0..50 {
+        left = still_connected(&mut admin, &before).await?;
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    admin.query_drop("SET GLOBAL read_only = OFF").await?;
+    let err = res.err().unwrap();
+    assert_eq!(classify(&err), Some(MysqlErrorKind::ReadOnlyServer), "{err:#}");
+    assert_eq!(left, 0, "connections to the read-only server were kept");
+
+    // The next transaction is on a connection made after that.
+    let txn = conn.start_transaction(telemetry(fb)).await?;
+    let (txn, _) = UpdateName::query_with_transaction(txn, &1, &"uno".to_string()).await?;
+    txn.commit().await?;
+    assert_eq!(SelectRows::query(conn, telemetry(fb)).await?[0].1, "uno");
+    Ok(())
+}
+
 /// The session does not take over what an operator set for the server.
 #[mononoke::fbinit_test]
 async fn sessions_do_not_follow_server_defaults(fb: FacebookInit) -> Result<()> {

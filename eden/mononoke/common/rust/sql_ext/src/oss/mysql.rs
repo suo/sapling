@@ -488,6 +488,18 @@ pub async fn statement<T>(shard_name: &str, fut: impl Future<Output = Result<T>>
     result
 }
 
+/// Let the pool of the database with this shard name react to an error
+/// that one of its statements returned: after a read-only server's answer
+/// it drops its connections to that server. This is how a statement inside
+/// a transaction, which does not go through `statement`, gets there.
+pub fn note_query_error(shard_name: &str, err: &anyhow::Error) {
+    if classify(err) == Some(MysqlErrorKind::ReadOnlyServer)
+        && let Some(handle) = handle_for_shard(shard_name)
+    {
+        handle.evict_read_only_connections();
+    }
+}
+
 /// Pause before another attempt at a transaction that lost a race with a
 /// concurrent one, so that the contenders do not all meet again. Does
 /// nothing for a database that is not a stock MySQL server.

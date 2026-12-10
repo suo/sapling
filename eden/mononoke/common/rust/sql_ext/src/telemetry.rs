@@ -145,6 +145,9 @@ pub fn log_query_error(
     attempt: usize,
     will_retry: bool,
 ) {
+    // The pool of a stock MySQL database reacts to some errors itself.
+    #[cfg(not(fbcode_build))]
+    crate::oss::note_query_error(shard_name, err);
     // Also log error to the new MononokeXdbTelemetry logger
     #[cfg(fbcode_build)]
     if let Err(log_err) = facebook::log_error_to_mononoke_xdb_telemetry_logger(
