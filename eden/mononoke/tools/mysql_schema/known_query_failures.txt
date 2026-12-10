@@ -1,7 +1,3 @@
 # Queries whose MySQL text stock MySQL 8.4 rejects, as `<file>:<query> <errno>`.
-# check_queries.py fails on any reject not listed here.
-
-# `INSERT ... RETURNING` is not MySQL syntax.
-features/async_requests/requests_table/src/store.rs:AddRequestWithRepoAndRootIfAbsent 1064
-# `IN (VALUES (...))`: MySQL spells a table value constructor `VALUES ROW(...)`.
-repo_attributes/mutable_renames/src/lib.rs:DeleteRenames 1064
+# check_queries.py fails on any reject not listed here. Keep this empty: give
+# the open-source build a statement stock MySQL accepts instead.

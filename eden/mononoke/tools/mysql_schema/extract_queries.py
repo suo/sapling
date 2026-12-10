@@ -21,6 +21,8 @@ import subprocess
 import sys
 
 MACRO_RE = re.compile(r"\b(mononoke_queries|queries)\s*!\s*([\{\(\[])")
+# `#[cfg(fbcode_build)]` right before an item, comments in between allowed.
+FBCODE_ONLY_RE = re.compile(r"#\[cfg\(fbcode_build\)\]\s*(?://[^\n]*\s*)*\Z")
 CLOSERS = {"{": "}", "(": ")", "[": "]"}
 
 
@@ -161,6 +163,9 @@ def macro_bodies(src, include_tests):
         line_start = src.rfind("\n", 0, m.start()) + 1
         prefix = src[line_start : m.start()]
         if "macro_rules" in prefix or "$" in prefix or prefix.lstrip().startswith("//"):
+            continue
+        # Not part of the open-source build.
+        if FBCODE_ONLY_RE.search(src[:line_start]):
             continue
         opener = m.group(2)
         toks = []
