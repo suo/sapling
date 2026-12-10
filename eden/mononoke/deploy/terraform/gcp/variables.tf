@@ -241,6 +241,12 @@ variable "database_storage_gb" {
   default     = 100
 }
 
+variable "database_zone" {
+  description = "The zone the database's primary runs in. Null puts it in cluster_zone, beside a zonal cluster, or leaves the choice to Cloud SQL when the cluster is regional."
+  type        = string
+  default     = null
+}
+
 variable "database_high_availability" {
   description = "Keep a standby in another zone. It doubles the cost of the instance."
   type        = bool

@@ -16,9 +16,13 @@ locals {
   database_secret_dir = "/etc/mononoke/secrets/database"
   # One zone, or the region.
   cluster_location = coalesce(var.cluster_zone, var.region)
-  application_lb   = var.load_balancer == "application"
-  internal_lb      = var.load_balancer == "internal"
-  dns_access       = var.control_plane_access == "dns"
+  # A regional cluster's nodes are in three zones unless zones says otherwise.
+  node_zone_count = var.cluster_zone != null ? 1 : length(var.zones) > 0 ? length(var.zones) : 3
+  # Per zone, at creation.
+  node_pool_initial_count = ceil(var.node_count_min / local.node_zone_count)
+  application_lb          = var.load_balancer == "application"
+  internal_lb             = var.load_balancer == "internal"
+  dns_access              = var.control_plane_access == "dns"
   # Where clients of internal load balancers may come from.
   internal_client_cidrs = distinct(concat([var.network_cidr, var.pods_cidr], var.internal_client_cidrs))
   # Which private addresses reach the Kubernetes API's private address.
@@ -342,6 +346,10 @@ resource "google_container_node_pool" "this" {
   location = local.cluster_location
   cluster  = google_container_cluster.this.name
 
+  # The autoscaler keeps the pool from shrinking below its minimum but does
+  # not grow it there, so the pool starts with that many.
+  initial_node_count = local.node_pool_initial_count
+
   # Counted over the whole cluster, as on AWS, not per zone.
   autoscaling {
     total_min_node_count = var.node_count_min
@@ -375,6 +383,11 @@ resource "google_container_node_pool" "this" {
       enable_secure_boot          = true
       enable_integrity_monitoring = true
     }
+  }
+
+  # Only the pool's size at creation; changing it would replace the pool.
+  lifecycle {
+    ignore_changes = [initial_node_count]
   }
 }
 

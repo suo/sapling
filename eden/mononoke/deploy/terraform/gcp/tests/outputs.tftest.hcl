@@ -229,6 +229,11 @@ run "application_load_balancer" {
   }
 
   assert {
+    condition     = google_container_node_pool.this.initial_node_count == 1 && length(google_sql_database_instance.this.settings[0].location_preference) == 0
+    error_message = "A regional cluster starts with its minimum spread over three zones, and the database's zone is left to Cloud SQL."
+  }
+
+  assert {
     condition     = output.helm_values.networkPolicy.ingressFrom == [{ ipBlock = { cidr = "130.211.0.0/22" } }, { ipBlock = { cidr = "35.191.0.0/16" } }] && output.helm_values.networkPolicy.egress.database == [{ ipBlock = { cidr = "10.20.0.3/32" } }]
     error_message = "Only the load balancer reaches the serving ports, and the servers reach the database."
   }
@@ -582,4 +587,38 @@ run "small" {
     condition     = google_sql_database_instance.this.settings[0].availability_type == "ZONAL" && google_sql_database_instance.this.settings[0].deletion_protection_enabled
     error_message = "A small database is still a protected one."
   }
+
+  assert {
+    condition     = local.node_pool_initial_count == 2
+    error_message = "A zonal pool starts with the minimum number of nodes. (The pool of an earlier run keeps its size.)"
+  }
+
+  assert {
+    condition     = google_sql_database_instance.this.settings[0].location_preference[0].zone == "us-central1-a"
+    error_message = "The database runs in the zonal cluster's zone unless told otherwise."
+  }
+}
+
+run "database_zone_elsewhere" {
+  command = plan
+
+  variables {
+    cluster_zone  = "us-central1-a"
+    database_zone = "us-central1-b"
+  }
+
+  assert {
+    condition     = google_sql_database_instance.this.settings[0].location_preference[0].zone == "us-central1-b"
+    error_message = "database_zone overrides the cluster's zone."
+  }
+}
+
+run "database_zone_outside_the_region" {
+  command = plan
+
+  variables {
+    database_zone = "europe-west1-b"
+  }
+
+  expect_failures = [google_sql_database_instance.this]
 }
