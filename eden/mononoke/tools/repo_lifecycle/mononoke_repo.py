@@ -65,7 +65,8 @@ class Failure(Exception):
 
 class Interrupted(Failure):
     def __init__(self, signum: int):
-        super().__init__(f"interrupted by {signal.Signals(signum).name}")
+        name = signal.Signals(signum).name
+        super().__init__(f"interrupted by {name}; the tools it ran were stopped")
         self.signum = signum
 
 
@@ -553,21 +554,22 @@ def git(
 
 def fsck(
     runner: Runner, repo_dir: Path, ignore: Sequence[str] = ()
-) -> Tuple[int, List[str]]:
+) -> Tuple[int, List[Tuple[str, str]]]:
     """Run `git fsck --strict`, not counting these kinds of complaint.
-    Returns its exit code and the kinds of complaint it had."""
+    Returns its exit code and its complaints: (kind, object id)."""
     config = [arg for kind in ignore for arg in ("-c", f"fsck.{kind}=ignore")]
     argv = [*config, "fsck", "--strict", "--no-dangling"]
     code, out = git(
         runner, repo_dir, *argv, capture=True, check=False, merge_stderr=True
     )
-    found = re.findall(r"^(?:error|warning) in \w+ [0-9a-f]+: (\w+):", out, re.M)
-    return code, sorted(set(found))
+    found = re.findall(r"^(?:error|warning) in \w+ ([0-9a-f]+): (\w+):", out, re.M)
+    return code, [(kind, oid) for oid, kind in found]
 
 
 def fsck_or_fail(runner: Runner, repo_dir: Path, ignore: Sequence[str]) -> None:
-    code, kinds = fsck(runner, repo_dir, ignore)
+    code, complaints = fsck(runner, repo_dir, ignore)
     if code != 0:
+        kinds = sorted({kind for kind, _ in complaints})
         log = runner.log_dir / f"{runner.stage}.log"
         raise Failure(
             f"{runner.stage}: git fsck --strict fails on {repo_dir}"
@@ -953,31 +955,39 @@ def same_host(endpoint: str, source: str) -> bool:
     return host == there.hostname
 
 
+def lfs_endpoint(
+    runner: Runner, mirror: Path, access: GitAccess, allowed: Optional[str]
+) -> str:
+    """The LFS server to fetch the source's LFS objects from. The source's
+    own files (`.lfsconfig`) can name any server; requests, and whatever
+    credentials git adds to them, only go to the source's host or to the
+    one the caller allows."""
+    if allowed:
+        return allowed
+    _, out = git(runner, mirror, "lfs", "env", capture=True, env=access.env())
+    match = re.search(r"^Endpoint=(\S+)", out, re.MULTILINE)
+    if not match:
+        raise Failure(f"{runner.stage}: `git lfs env` names no endpoint for the source")
+    endpoint = match.group(1)
+    if not same_host(endpoint, access.url):
+        raise Failure(
+            f"{runner.stage}: the source sends LFS requests to {endpoint}, which is not "
+            f"where the source is ({access.url}). If its LFS objects are to be fetched "
+            f"from there, pass --lfs-endpoint {endpoint}"
+        )
+    return endpoint
+
+
 def fetch_lfs_objects(
     runner: Runner,
     mirror: Path,
     access: GitAccess,
-    endpoint: Optional[str],
+    endpoint: str,
     allow_dangling: bool,
 ) -> Tuple[Path, str]:
-    """Download every LFS object of the source into the mirror. The source's
-    own files (`.lfsconfig`) can name any server; requests, and whatever
-    credentials git adds to them, only go to the source's host or to the
-    `endpoint` the caller names. Returns the objects' directory and a summary."""
-    env = access.env()
-    if not endpoint:
-        _, out = git(runner, mirror, "lfs", "env", capture=True, env=env)
-        match = re.search(r"^Endpoint=(\S+)", out, re.MULTILINE)
-        if not match:
-            raise Failure("lfs-fetch: `git lfs env` names no endpoint for the source")
-        endpoint = match.group(1)
-        if not same_host(endpoint, access.url):
-            raise Failure(
-                f"lfs-fetch: the source sends LFS requests to {endpoint}, which is not where "
-                f"the source is ({access.url}). If its LFS objects are to be fetched from "
-                f"there, pass --lfs-endpoint {endpoint}"
-            )
-    env = add_git_config(env, [("lfs.url", endpoint)])
+    """Download every LFS object of the source into the mirror, from this
+    LFS server. Returns the objects' directory and a summary."""
+    env = add_git_config(access.env(), [("lfs.url", endpoint)])
     # git-lfs fails if the source lacks an object a pointer names.
     argv = ["lfs", "fetch", "--all", "origin"]
     code, _ = git(runner, mirror, *argv, check=not allow_dangling, env=env)
@@ -1067,7 +1077,18 @@ def check_source_objects(runner: Runner, mirror: Path) -> List[str]:
     """Fail if the source has objects that cannot be imported. Returns the
     kinds of complaint `git fsck --strict` has about it otherwise, which a
     faithful copy has too."""
-    code, kinds = fsck(runner, mirror)
+    code, complaints = fsck(runner, mirror)
+    if code == 0 and not complaints:
+        return []
+    # fsck reads every object of the mirror, also those that no ref of this
+    # run reaches and that are therefore not imported.
+    scratch = runner.work_dir / "compare"
+    scratch.mkdir(parents=True, exist_ok=True)
+    write_object_list(runner, mirror, scratch / "source.objects")
+    flagged = {oid for _, oid in complaints}
+    with open(scratch / "source.objects") as objects:
+        reachable = {line.strip() for line in objects if line.strip() in flagged}
+    kinds = sorted({kind for kind, oid in complaints if oid in reachable})
     for kind in kinds:
         if kind in UNIMPORTABLE:
             log = runner.log_dir / f"{runner.stage}.log"
@@ -1075,8 +1096,8 @@ def check_source_objects(runner: Runner, mirror: Path) -> List[str]:
                 f"check: the source has {UNIMPORTABLE[kind]}, which cannot be imported "
                 f"({kind}); leave the refs that reach it out with --refspec\n{tail(log, 5)}"
             )
-    if code != 0 or kinds:
-        fsck_or_fail(runner, mirror, kinds)
+    # Anything else that fsck fails on, such as a missing object.
+    fsck_or_fail(runner, mirror, sorted({kind for kind, _ in complaints}))
     return kinds
 
 
@@ -1239,6 +1260,10 @@ def import_git(
         if refusals:
             raise Failure("check: " + "\n".join(refusals) + "\nNothing was changed")
         fsck_kinds = check_source_objects(runner, mirror)
+        fetches_lfs = config.interprets_lfs_pointers and not args.lfs_url
+        endpoint = ""
+        if fetches_lfs:
+            endpoint = lfs_endpoint(runner, mirror, source, args.lfs_endpoint)
         if config.refuses_case_conflicts and not args.no_case_check:
             conflict = find_case_conflict(runner, mirror)
             if conflict:
@@ -1277,13 +1302,13 @@ def import_git(
         lfs_server = None
         if args.lfs_url:
             lfs_args = ["--lfs-server", args.lfs_url]
-        elif config.interprets_lfs_pointers:
+        elif fetches_lfs:
             runner.begin("lfs-fetch")
             objects, summary = fetch_lfs_objects(
                 runner,
                 mirror,
                 source,
-                args.lfs_endpoint,
+                endpoint,
                 args.allow_dangling_lfs_pointers,
             )
             runner.end(summary)
@@ -1697,7 +1722,7 @@ def main(argv: Sequence[str]) -> int:
     try:
         run_command(runner, args, accesses)
     except Interrupted as stop:
-        error = f"{runner.stage or 'start'}: {stop}; the tools it ran were stopped"
+        error = f"{runner.stage or 'start'}: {stop}"
         code = 128 + stop.signum
     except Failure as failure:
         error = str(failure)

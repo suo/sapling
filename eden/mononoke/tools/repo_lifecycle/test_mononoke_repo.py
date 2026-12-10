@@ -628,7 +628,7 @@ class InterruptTest(TempDirTest):
         first.send_signal(signal.SIGTERM)
         output, _ = first.communicate(timeout=60)
         self.assertEqual(first.returncode, 128 + signal.SIGTERM)
-        self.assertIn("FAILED fetch: interrupted by SIGTERM", output)
+        self.assertIn("FAILED fetch: interrupted by SIGTERM; the tools it ran", output)
         with self.assertRaises(ProcessLookupError):
             os.kill(tool_pid, 0)
         report = json.loads((work / "report.json").read_text())
@@ -675,6 +675,9 @@ class CheckTest(TempDirTest):
         with self.assertRaises(Failure) as raised:
             mononoke_repo.check_source_objects(self.runner, repo)
         self.assertIn("a tree entry named `.git`", str(raised.exception))
+        # Once no ref reaches it, it is not part of what is imported.
+        self.git(repo, "update-ref", "-d", "refs/heads/dotgit")
+        self.assertEqual(mononoke_repo.check_source_objects(self.runner, repo), [])
 
     def test_expected_refs_are_read_as_git_prints_them(self) -> None:
         text = "1111\tHEAD\n2222\trefs/heads/main\n3333 refs/tags/v1\n4444\trefs/tags/v1^{}\n# x\n"
@@ -775,8 +778,12 @@ class LfsEndpointTest(TempDirTest):
             self.runner, access, mirror, mononoke_repo.DEFAULT_REFSPECS
         )
         with self.assertRaises(Failure) as raised:
-            mononoke_repo.fetch_lfs_objects(self.runner, mirror, access, None, False)
+            mononoke_repo.lfs_endpoint(self.runner, mirror, access, None)
         self.assertIn(f"sends LFS requests to {elsewhere}", str(raised.exception))
+        self.assertEqual(
+            mononoke_repo.lfs_endpoint(self.runner, mirror, access, elsewhere),
+            elsewhere,
+        )
         self.assertIn("--lfs-endpoint", str(raised.exception))
         with self.assertRaises(socket.timeout):
             listener.accept()
