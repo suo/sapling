@@ -1,0 +1,42 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# Stock git built from the upstream source tarball with its default
+# features (recent releases build their Rust parts with cargo), plus a
+# git-lfs release.
+ARG BASE
+FROM ${BASE} AS build
+ARG GIT_VERSION
+ARG GIT_SHA256
+ARG GIT_LFS_VERSION
+ARG GIT_LFS_SHA256
+ARG JOBS=8
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates cargo curl xz-utils \
+      libcurl4-openssl-dev libexpat1-dev libssl-dev zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL -o /tmp/git.tar.xz \
+      "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" \
+ && echo "${GIT_SHA256}  /tmp/git.tar.xz" | sha256sum -c - \
+ && mkdir /src && tar -xJf /tmp/git.tar.xz -C /src --strip-components=1
+RUN make -C /src -j"${JOBS}" prefix=/usr/local \
+      NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_INSTALL_HARDLINKS=1 \
+      DESTDIR=/out all install
+RUN curl -fsSL -o /tmp/lfs.tar.gz \
+      "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/git-lfs-linux-amd64-v${GIT_LFS_VERSION}.tar.gz" \
+ && echo "${GIT_LFS_SHA256}  /tmp/lfs.tar.gz" | sha256sum -c - \
+ && mkdir /lfs && tar -xzf /tmp/lfs.tar.gz -C /lfs --strip-components=1 \
+ && install -m 0755 /lfs/git-lfs /out/usr/local/bin/git-lfs
+
+FROM ${BASE}
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl libcurl4 libexpat1 openssl procps zlib1g \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/ /
+# The harness sets HOME per scenario; nothing here may carry configuration.
+ENV GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 LC_ALL=C.UTF-8
+CMD ["sleep", "infinity"]

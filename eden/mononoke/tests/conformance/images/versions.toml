@@ -1,0 +1,38 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# Pinned inputs of the client images. Every download is checked against the
+# digest recorded here; bump a version and its digest together.
+
+[base]
+image = "docker.io/library/debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f"
+
+# Source tarballs from https://mirrors.edge.kernel.org/pub/software/scm/git/
+# (digests from the signed sha256sums.asc next to them).
+[git.old]
+# The git shipped by Ubuntu 22.04 LTS: the oldest client we commit to.
+version = "2.34.1"
+sha256 = "3a0755dd1cfab71a24dd96df3498c29cd0acd13b04f3d08bf933e81286db802c"
+
+[git.latest]
+version = "2.56.1"
+sha256 = "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"
+
+# git-lfs-linux-amd64 release tarball from github.com/git-lfs/git-lfs.
+[git_lfs]
+version = "3.8.1"
+sha256 = "e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75"
+
+# sapling-<version>-linux-x64.tar.xz from github.com/meta/sapling releases:
+# the only Linux x86-64 package published there.
+[sapling]
+version = "0.2.20261103-145137+6282ac56"
+sha256 = "682f965b3abeae0a5ca0e1d64f35558679bad2fc79d5f6df34c7e82a52f9788c"
+
+# Inputs of the reference server image (reference/), used only to validate
+# the harness itself.
+[reference]
+go_image = "docker.io/library/golang:1.23-bookworm@sha256:167053a2bb901972bf2c1611f8f52c44d5fe7e762e5cab213708d82c421614db"
+lfs_test_server_commit = "d27ad23fddc1949ecd9a4ba6a3d074bc6a567084"
