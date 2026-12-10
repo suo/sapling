@@ -81,6 +81,16 @@ mod tests {
 
     use super::*;
 
+    /// A stat used before the backend is registered would abort the
+    /// process, so programs that link this crate register it before `main`.
+    #[cfg(target_os = "linux")]
+    #[mononoke::test]
+    fn stats_are_registered_before_main() {
+        assert!(stats_prometheus::registered_at_load());
+        // Building an app after that is safe whatever used a stat first.
+        stats_prometheus::register();
+    }
+
     #[mononoke::test]
     fn ready_only_between_startup_and_shutdown() {
         let ready = ReadyFlagService::new();

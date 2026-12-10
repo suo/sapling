@@ -30,6 +30,8 @@ mod render;
 
 use std::sync::LazyLock;
 use std::sync::Once;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 pub use crate::backend::PrometheusStatsFactory;
 pub use crate::registry::DEFAULT_MAX_SERIES;
@@ -46,13 +48,44 @@ pub fn global_registry() -> &'static Registry {
 
 /// Make the `stats` crate record into the global registry.
 ///
-/// Call this before the first stat of the process is used: the `stats` crate
-/// settles on its default backend at that point and refuses another. Calls
-/// after the first do nothing.
+/// The `stats` crate settles on its default backend when the first stat is
+/// used and refuses another after that. On Linux and macOS a program that
+/// links this crate is therefore registered when it is loaded, before
+/// `main`, and this call does nothing. Elsewhere, call this before the first
+/// stat of the process is used. Calls after the first do nothing.
 pub fn register() {
     REGISTER.call_once(|| {
         stats::register_stats_manager_factory(PrometheusStatsFactory::new(GLOBAL.clone()));
     });
+}
+
+static REGISTERED_AT_LOAD: AtomicBool = AtomicBool::new(false);
+
+/// Whether stats were registered before `main` began.
+pub fn registered_at_load() -> bool {
+    REGISTERED_AT_LOAD.load(Ordering::Relaxed)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+mod at_load {
+    use std::sync::atomic::Ordering;
+
+    extern "C" fn register() {
+        super::register();
+        super::REGISTERED_AT_LOAD.store(true, Ordering::Relaxed);
+    }
+
+    /// An entry in the list of functions the loader runs before `main`.
+    #[used]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "android"),
+        unsafe(link_section = ".init_array")
+    )]
+    #[cfg_attr(
+        target_vendor = "apple",
+        unsafe(link_section = "__DATA,__mod_init_func")
+    )]
+    static REGISTER: extern "C" fn() = register;
 }
 
 /// The global registry, build information and process metrics in the
