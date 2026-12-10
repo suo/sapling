@@ -43,6 +43,7 @@ mononoke_types = { version = "0.1.0", path = "../mononoke_types" }
 objectstoreblob = { version = "0.1.0", path = "objectstoreblob" }
 sqlblob = { version = "0.1.0", path = "sqlblob" }
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
 
 [lints]
 workspace = true

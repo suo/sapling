@@ -2044,6 +2044,7 @@ dependencies = [
  "strum",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "trait-set",
  "zstd",
 ]

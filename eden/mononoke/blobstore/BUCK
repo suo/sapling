@@ -129,6 +129,7 @@ rust_unittest(
         "fbsource//third-party/rust:futures",
         "fbsource//third-party/rust:strum",
         "fbsource//third-party/rust:tempfile",
+        "fbsource//third-party/rust:tokio",
         ":blobstore",
         ":cacheblob",
         ":fileblob",

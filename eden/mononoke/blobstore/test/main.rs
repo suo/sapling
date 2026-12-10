@@ -10,12 +10,14 @@
 #![cfg_attr(not(fbcode_build), allow(unused_crate_dependencies))]
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Error;
+use anyhow::bail;
 use blobstore::BlobExpiry;
 use blobstore::Blobstore;
 use blobstore::BlobstoreKeyParam;
@@ -45,9 +47,9 @@ const MIB: usize = 1024 * 1024;
 /// What a backend promises beyond the basic contract.
 #[derive(Clone, Copy, Debug)]
 struct Traits {
-    /// False for an optional backend that is not configured: its tests pass
-    /// without running.
-    enabled: bool,
+    /// For an optional backend that is not configured: why its tests cannot
+    /// run. See [`skipped`].
+    skip: Option<&'static str>,
     /// `copy` gives the new key the old key's ctime.
     copy_keeps_ctime: bool,
     /// Of concurrent `IfAbsent` puts of one key, exactly one writes.
@@ -58,9 +60,24 @@ struct Traits {
     max_blob_size: Option<usize>,
 }
 
+/// Set this in the environment to make a test that cannot run fail instead
+/// of being skipped, as a CI job that is meant to run them all should.
+const REQUIRE_STORES_VAR: &str = "OBJECTSTOREBLOB_TEST_REQUIRE_STORES";
+
+/// The outcome of a test that cannot run for `reason`. It is reported on
+/// stderr directly, which the test harness does not capture, so that a run
+/// shows what it did not cover.
+fn skipped(test: &str, reason: &str) -> Result<(), Error> {
+    if std::env::var_os(REQUIRE_STORES_VAR).is_some_and(|value| !value.is_empty()) {
+        bail!("{test} cannot run: {reason}, and {REQUIRE_STORES_VAR} is set");
+    }
+    let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {reason}");
+    Ok(())
+}
+
 impl Traits {
     const BASIC: Traits = Traits {
-        enabled: true,
+        skip: None,
         copy_keeps_ctime: true,
         atomic_if_absent: false,
         any_key: false,
@@ -249,12 +266,15 @@ async fn if_absent_race<B: Blobstore + 'static>(
 
     for round in 0..ROUNDS {
         let key = format!("raced_key_{round}");
+        let start = Arc::new(tokio::sync::Barrier::new(WRITERS));
         let writers = (0..WRITERS).map(|writer| {
             let ctx = ctx.clone();
             let blobstore = blobstore.clone();
             let key = key.clone();
+            let start = start.clone();
             mononoke::spawn_task(async move {
                 let value = BlobstoreBytes::from_bytes(format!("writer-{writer}"));
+                start.wait().await;
                 let status = blobstore
                     .put_explicit(&ctx, key, value, PutBehaviour::IfAbsent)
                     .await?;
@@ -540,8 +560,8 @@ macro_rules! blobstore_test_impl {
             #[mononoke::fbinit_test]
             async fn test_overwrite(fb: FacebookInit) -> Result<(), Error> {
                 let traits: Traits = $traits;
-                if !traits.enabled {
-                    return Ok(());
+                if let Some(reason) = traits.skip {
+                    return skipped(concat!(stringify!($mod_name), "::test_overwrite"), reason);
                 }
                 let state = $state;
                 let has_ctime = $has_ctime;
@@ -555,8 +575,11 @@ macro_rules! blobstore_test_impl {
             #[mononoke::fbinit_test]
             async fn test_roundtrip_and_link(fb: FacebookInit) -> Result<(), Error> {
                 let traits: Traits = $traits;
-                if !traits.enabled {
-                    return Ok(());
+                if let Some(reason) = traits.skip {
+                    return skipped(
+                        concat!(stringify!($mod_name), "::test_roundtrip_and_link"),
+                        reason,
+                    );
                 }
                 let state = $state;
                 let has_ctime = $has_ctime;
@@ -573,32 +596,35 @@ macro_rules! blobstore_test_impl {
             #[mononoke::fbinit_test]
             async fn test_missing(fb: FacebookInit) -> Result<(), Error> {
                 let traits: Traits = $traits;
-                if !traits.enabled {
-                    return Ok(());
+                if let Some(reason) = traits.skip {
+                    return skipped(concat!(stringify!($mod_name), "::test_missing"), reason);
                 }
                 let state = $state;
                 let factory = $new_cb;
-                missing(fb, factory(state, PutBehaviour::Overwrite)?).await
+                missing(fb, factory(state.clone(), PutBehaviour::Overwrite)?).await
             }
 
             #[mononoke::fbinit_test]
             async fn test_boxable(_fb: FacebookInit) -> Result<(), Error> {
                 let traits: Traits = $traits;
-                if !traits.enabled {
-                    return Ok(());
+                if let Some(reason) = traits.skip {
+                    return skipped(concat!(stringify!($mod_name), "::test_boxable"), reason);
                 }
                 let state = $state;
                 let factory = $new_cb;
                 // This is really just checking that the constructed type is Sized
-                let _ = Box::new(factory(state, PutBehaviour::Overwrite)?);
+                let _ = Box::new(factory(state.clone(), PutBehaviour::Overwrite)?);
                 Ok(())
             }
 
             #[mononoke::fbinit_test]
             async fn test_unlink_twice(fb: FacebookInit) -> Result<(), Error> {
                 let traits: Traits = $traits;
-                if !traits.enabled {
-                    return Ok(());
+                if let Some(reason) = traits.skip {
+                    return skipped(
+                        concat!(stringify!($mod_name), "::test_unlink_twice"),
+                        reason,
+                    );
                 }
                 let state = $state;
                 let factory = $new_cb;
@@ -606,21 +632,34 @@ macro_rules! blobstore_test_impl {
             }
 
             #[mononoke::fbinit_test]
-            async fn test_if_absent_race(fb: FacebookInit) -> Result<(), Error> {
+            fn test_if_absent_race(fb: FacebookInit) -> Result<(), Error> {
                 let traits: Traits = $traits;
-                if !traits.enabled || !traits.atomic_if_absent {
+                if let Some(reason) = traits.skip {
+                    return skipped(
+                        concat!(stringify!($mod_name), "::test_if_absent_race"),
+                        reason,
+                    );
+                }
+                if !traits.atomic_if_absent {
                     return Ok(());
                 }
-                let state = $state;
-                let factory = $new_cb;
-                if_absent_race(fb, factory(state.clone(), PutBehaviour::IfAbsent)?).await
+                // Several threads, so that writers really run at once.
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(8)
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async move {
+                    let state = $state;
+                    let factory = $new_cb;
+                    if_absent_race(fb, factory(state.clone(), PutBehaviour::IfAbsent)?).await
+                })
             }
 
             #[mononoke::fbinit_test]
             async fn test_key_shapes(fb: FacebookInit) -> Result<(), Error> {
                 let traits: Traits = $traits;
-                if !traits.enabled {
-                    return Ok(());
+                if let Some(reason) = traits.skip {
+                    return skipped(concat!(stringify!($mod_name), "::test_key_shapes"), reason);
                 }
                 let state = $state;
                 let factory = $new_cb;
@@ -635,7 +674,10 @@ macro_rules! blobstore_test_impl {
             #[mononoke::fbinit_test]
             async fn test_blob_sizes(fb: FacebookInit) -> Result<(), Error> {
                 let traits: Traits = $traits;
-                let Some(max_blob_size) = traits.max_blob_size.filter(|_| traits.enabled) else {
+                if let Some(reason) = traits.skip {
+                    return skipped(concat!(stringify!($mod_name), "::test_blob_sizes"), reason);
+                }
+                let Some(max_blob_size) = traits.max_blob_size else {
                     return Ok(());
                 };
                 let state = $state;
@@ -656,7 +698,7 @@ macro_rules! blobstore_enumerate_test_impl {
     ($mod_name: ident => {
         state: $state: expr,
         new: $new_cb: expr,
-        enabled: $enabled: expr,
+        skip: $skip: expr,
         min_pages: $min_pages: expr,
     }) => {
         mod $mod_name {
@@ -664,8 +706,12 @@ macro_rules! blobstore_enumerate_test_impl {
 
             #[mononoke::fbinit_test]
             async fn test_enumerate_ranges(fb: FacebookInit) -> Result<(), Error> {
-                if !$enabled {
-                    return Ok(());
+                let skip: Option<&'static str> = $skip;
+                if let Some(reason) = skip {
+                    return skipped(
+                        concat!(stringify!($mod_name), "::test_enumerate_ranges"),
+                        reason,
+                    );
                 }
                 let state = $state;
                 let factory = $new_cb;
@@ -683,8 +729,9 @@ macro_rules! blobstore_enumerate_test_impl {
 /// An object store location for one test, and how to open it.
 ///
 /// The `memory://` and `file://` forms always run. The `s3://` and `gs://`
-/// forms run when the environment names a store to use, and pass without
-/// running otherwise:
+/// forms run when the environment names a store to use. Otherwise each of
+/// their tests prints a `SKIPPED` line and passes, or fails if
+/// `OBJECTSTOREBLOB_TEST_REQUIRE_STORES` is set:
 ///
 /// * `OBJECTSTOREBLOB_TEST_S3_URL` or `OBJECTSTOREBLOB_TEST_GS_URL`: the URL
 ///   of a bucket, with an optional prefix, that the tests may write to. Each
@@ -766,8 +813,15 @@ impl ObjectStoreTest {
         })
     }
 
-    fn enabled(scheme: &str) -> bool {
-        Self::from_env(scheme).is_some()
+    /// Why the tests against the `scheme` store cannot run, if they cannot.
+    fn missing(scheme: &str) -> Option<&'static str> {
+        if Self::from_env(scheme).is_some() {
+            return None;
+        }
+        Some(match scheme {
+            "S3" => "OBJECTSTOREBLOB_TEST_S3_URL is not set",
+            _ => "OBJECTSTOREBLOB_TEST_GS_URL is not set",
+        })
     }
 
     fn open(
@@ -779,7 +833,7 @@ impl ObjectStoreTest {
 }
 
 const OBJECT_STORE_TRAITS: Traits = Traits {
-    enabled: true,
+    skip: None,
     copy_keeps_ctime: false,
     atomic_if_absent: true,
     any_key: true,
@@ -805,7 +859,7 @@ blobstore_enumerate_test_impl! {
     memblob_enumerate_test => {
         state: (),
         new: move |_, put_behaviour| Ok::<_,Error>(Memblob::new(put_behaviour)),
-        enabled: true,
+        skip: None,
         min_pages: 1,
     }
 }
@@ -878,7 +932,7 @@ blobstore_enumerate_test_impl! {
     objectstoreblob_memory_enumerate_test => {
         state: ObjectStoreTest::memory(),
         new: move |test: ObjectStoreTest, put_behaviour| test.open(put_behaviour),
-        enabled: true,
+        skip: None,
         min_pages: 3,
     }
 }
@@ -897,7 +951,7 @@ blobstore_enumerate_test_impl! {
     objectstoreblob_file_enumerate_test => {
         state: ObjectStoreTest::file(),
         new: move |test: ObjectStoreTest, put_behaviour| test.open(put_behaviour),
-        enabled: true,
+        skip: None,
         // A directory is listed in one go.
         min_pages: 1,
     }
@@ -910,7 +964,7 @@ blobstore_test_impl! {
         persistent: true,
         has_ctime: true,
         traits: Traits {
-            enabled: ObjectStoreTest::enabled("S3"),
+            skip: ObjectStoreTest::missing("S3"),
             ..OBJECT_STORE_TRAITS
         },
     }
@@ -920,7 +974,7 @@ blobstore_enumerate_test_impl! {
     objectstoreblob_s3_enumerate_test => {
         state: ObjectStoreTest::from_env("S3").unwrap(),
         new: move |test: ObjectStoreTest, put_behaviour| test.open(put_behaviour),
-        enabled: ObjectStoreTest::enabled("S3"),
+        skip: ObjectStoreTest::missing("S3"),
         min_pages: 3,
     }
 }
@@ -932,7 +986,7 @@ blobstore_test_impl! {
         persistent: true,
         has_ctime: true,
         traits: Traits {
-            enabled: ObjectStoreTest::enabled("GS"),
+            skip: ObjectStoreTest::missing("GS"),
             ..OBJECT_STORE_TRAITS
         },
     }
@@ -942,7 +996,7 @@ blobstore_enumerate_test_impl! {
     objectstoreblob_gs_enumerate_test => {
         state: ObjectStoreTest::from_env("GS").unwrap(),
         new: move |test: ObjectStoreTest, put_behaviour| test.open(put_behaviour),
-        enabled: ObjectStoreTest::enabled("GS"),
+        skip: ObjectStoreTest::missing("GS"),
         min_pages: 3,
     }
 }
