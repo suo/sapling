@@ -3,7 +3,5 @@
 # hits that error, and the check has no way to cause it. The names follow
 # from the stat definitions named on the right.
 mononoke_edenapi_request_method_failure_5xx_total   servers/slapi/slapi_service/src/middleware/ods.rs
-mononoke_git_request_method_failure_5xx_total       servers/git/git_server/src/middleware/response/ods3.rs
-mononoke_lfs_request_failure_4xx_total              servers/lfs/lfs_server/src/middleware/ods.rs
 mononoke_lfs_request_failure_5xx_total              servers/lfs/lfs_server/src/middleware/ods.rs
 mononoke_scs_server_method_overload_errors_total    servers/scs/scs_methods/src/oss.rs

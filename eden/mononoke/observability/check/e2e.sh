@@ -13,10 +13,16 @@
 #     does;
 #   - /metrics parses as Prometheus text format, before and after the load;
 #   - request, blobstore and SQL counters moved;
-#   - failed requests are counted, with the blobstore made to fail;
+#   - requests naming repositories that do not exist create no series;
+#   - failed requests, blobstore errors and SQL errors are counted, with the
+#     SQLite files behind the blobstore and the metadata locked, and with
+#     every blobstore read made to fail;
 #   - every metric the dashboards and alert rules use is exported;
+#   - the alert rules pass promtool's check and their tests;
 #   - /readyz turns 503 when a server is told to stop, before it exits;
-#   - process logs can be JSON lines and request samples can go to stdout.
+#   - process logs can be JSON lines and request samples can go to stdout,
+#     whatever a client puts in its request, and credentials in a query
+#     string are not logged.
 #
 # Usage: e2e.sh --bin-dir DIR [--work-dir DIR]
 #
@@ -26,11 +32,13 @@
 #               and the scrapes (default: a new temporary directory)
 #
 # Environment:
-#   SL        Sapling client (default: sl)
-#   GIT       git client (default: git)
-#   PROMTOOL  command that runs promtool, for example
-#             "podman run --rm -i --entrypoint promtool docker.io/prom/prometheus:v3.5.0".
-#             When unset, only this directory's own parser checks the format.
+#   SL              Sapling client (default: sl)
+#   GIT             git client (default: git)
+#   PROMTOOL_IMAGE  a Prometheus container image, for example
+#                   docker.io/prom/prometheus:v3.5.0, to run promtool from
+#                   (see rules.sh). Without it and without promtool on PATH,
+#                   only this directory's own parser checks the format and
+#                   the alert rules are not checked.
 #
 # Needs curl and python3. Everything listens on loopback.
 
@@ -40,6 +48,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OBSERVABILITY="$(dirname "$HERE")"
 MONONOKE="$(dirname "$OBSERVABILITY")"
 PROMCHECK="$HERE/promcheck.py"
+# A command that runs promtool with its standard input attached, or nothing.
+PROMTOOL=
+if [[ -n "${PROMTOOL_IMAGE:-}" ]]; then
+  PROMTOOL="${CONTAINER_RUNTIME:-podman} run --rm -i --network none --entrypoint promtool $PROMTOOL_IMAGE"
+elif command -v promtool >/dev/null; then
+  PROMTOOL=promtool
+fi
 SL="${SL:-sl}"
 GIT="${GIT:-git}"
 SERVICES=(slapi scs git lfs)
@@ -75,9 +90,10 @@ export GIT_AUTHOR_NAME="E2E" GIT_AUTHOR_EMAIL="e2e@example.com"
 export GIT_COMMITTER_NAME="E2E" GIT_COMMITTER_EMAIL="e2e@example.com"
 
 declare -A LAUNCHED=()
+LOCK_PID=
 cleanup() {
   local pid
-  for pid in "${LAUNCHED[@]}"; do
+  for pid in "${LAUNCHED[@]}" $LOCK_PID; do
     kill "$pid" 2>/dev/null || true
   done
   "$MONOLODE" stop >/dev/null 2>&1 || true
@@ -116,7 +132,7 @@ scrape() {
 validate() {
   local dir="$WORK/scrape/$1"
   python3 "$PROMCHECK" validate "$dir"/*.prom
-  if [[ -n "${PROMTOOL:-}" ]]; then
+  if [[ -n "$PROMTOOL" ]]; then
     local file out
     for file in "$dir"/*.prom; do
       # promtool exits 3 for lint findings (naming conventions); only a
@@ -221,9 +237,62 @@ if "$MONOLODE" scsc log --repo nosuchrepo -B main > "$WORK/scsc-error.log" 2>&1;
 fi
 echo "scs unknown repo: $(tail -1 "$WORK/scsc-error.log")"
 
+step "Requests for repositories that do not exist"
+# The name of a repository becomes a label only once the repository is found.
+lfs_addr="$(cat "$MONOLODE_DIR/run/lfs.addr")"
+lfs_batch() {
+  http_code "http://$lfs_addr/$1/objects/batch" -X POST -H "$client_info" \
+    -H 'Content-Type: application/vnd.git-lfs+json' -d '{"operation": "download", "objects": []}'
+}
+series() { curl -sS --fail "http://$(metrics_addr "$1")/metrics" | sed -n 's/^mononoke_stats_backend_series //p'; }
+lfs_series="$(series lfs)"
+git_series="$(series git)"
+for n in $(seq 1 200); do
+  lfs_batch "junk_$n" > /dev/null
+  http_code "https://localhost:$(port git)/repos/git/ro/junk_$n.git/info/refs?service=git-upload-pack" \
+    "${tls_curl[@]}" > /dev/null
+done
+echo "lfs batch for the real repository: $(lfs_batch repo)"
+for service in "${SERVICES[@]}"; do
+  if curl -sS --fail "http://$(metrics_addr "$service")/metrics" | grep -q junk_; then
+    fail "$service exports a series for a repository that does not exist"
+  fi
+done
+# The real repository's own series are the only new ones on the LFS server.
+(( $(series lfs) - lfs_series <= 40 )) || fail "lfs: series grew from $lfs_series to $(series lfs)"
+(( $(series git) - git_series <= 5 )) || fail "git: series grew from $git_series to $(series git)"
+echo "400 requests for 200 unknown repositories: lfs $lfs_series -> $(series lfs) series, git $git_series -> $(series git)"
+
 step "Scrape after the load"
 scrape after
 validate after
+grep -q '^mononoke_lfs_request_method_requests_total{repo="repo"' "$WORK/scrape/after/lfs.prom" \
+  || fail "lfs exports no per-repository series for the real repository"
+
+step "Process and runtime metrics"
+for service in "${SERVICES[@]}"; do
+  pid="$(head -1 "$MONOLODE_DIR/run/$service.pid")"
+  python3 - "$service" "http://$(metrics_addr "$service")/metrics" "/proc/$pid/status" <<'EOF'
+import sys
+import urllib.request
+
+service, url, status = sys.argv[1:]
+metrics = {}
+for line in urllib.request.urlopen(url, timeout=30).read().decode().splitlines():
+    if line and not line.startswith("#"):
+        name, value = line.rsplit(" ", 1)
+        metrics[name] = float(value)
+with open(status) as f:
+    rss = next(int(line.split()[1]) * 1024 for line in f if line.startswith("VmRSS:"))
+exported = metrics["process_resident_memory_bytes"]
+if abs(exported - rss) > 0.1 * rss:
+    sys.exit(f"{service}: process_resident_memory_bytes is {exported:.0f}, VmRSS is {rss}")
+age = metrics["mononoke_stats_backend_seconds_since_aggregation"]
+if age > 10:
+    sys.exit(f"{service}: stats were last aggregated {age}s ago")
+print(f"{service}: resident memory {exported:.0f} bytes (VmRSS {rss}); stats aggregated {age}s ago")
+EOF
+done
 
 step "Counters that moved"
 moved() {
@@ -265,7 +334,72 @@ moved scs \
   'process_cpu_seconds_total'
 moved lfs \
   'mononoke_lfs_request_requests_total' \
+  'mononoke_lfs_request_failure_4xx_total' \
   'process_cpu_seconds_total'
+
+step "Server-side failures: the storage is locked"
+# Hold an exclusive lock on the SQLite files in the directories given.
+lock() {
+  mkfifo "$WORK/lock.fifo"
+  python3 "$HERE/lock_sqlite.py" "$@" < "$WORK/lock.fifo" > "$WORK/lock.out" &
+  LOCK_PID=$!
+  exec 9> "$WORK/lock.fifo"
+  for _ in $(seq 1 600); do
+    grep -q '^locked' "$WORK/lock.out" && return
+    kill -0 "$LOCK_PID" 2>/dev/null || fail "could not lock $*"
+    sleep 0.1
+  done
+  fail "could not lock $* within a minute"
+}
+unlock() {
+  exec 9>&-
+  wait "$LOCK_PID" || true
+  LOCK_PID=
+  rm -f "$WORK/lock.fifo" "$WORK/lock.out"
+}
+# must_fail NAME COMMAND...: the command has to fail; its last line is shown.
+must_fail() {
+  local name="$1"
+  shift
+  if "$@" > "$WORK/$name.log" 2>&1; then
+    fail "$name succeeded although the storage is locked"
+  fi
+  echo "$name: $(tail -1 "$WORK/$name.log" | cut -c1-200)"
+}
+changed() {
+  local service="$1" from="$2" to="$3"
+  shift 3
+  echo "$service:"
+  python3 "$PROMCHECK" moved "$WORK/scrape/$from/$service.prom" "$WORK/scrape/$to/$service.prom" "$@" \
+    | sed 's/^/  /'
+}
+
+lock "$MONOLODE_DIR/data/sqlblob/blobs"
+must_fail blobs-locked-slclone "$MONOLODE" clone repo "$WORK/blobs-locked-slclone"
+unlock
+scrape blobs-locked
+validate blobs-locked
+changed slapi after blobs-locked \
+  'mononoke_blobstore_get_err_total' \
+  'mononoke_edenapi_request_method_failure_(5xx|mid_response)_total'
+
+lock "$MONOLODE_DIR/data/sqlite"
+must_fail db-locked-slclone "$MONOLODE" clone repo "$WORK/db-locked-slclone"
+must_fail db-locked-gitclone "$MONOLODE" clone gitrepo "$WORK/db-locked-gitclone"
+must_fail db-locked-scsc "$MONOLODE" scsc log --repo repo -B main
+unlock
+scrape db-locked
+validate db-locked
+changed slapi blobs-locked db-locked \
+  'mononoke_sql_telemetry_error_total' \
+  'mononoke_sql_telemetry_query_error_total' \
+  'mononoke_edenapi_request_method_failure_(5xx|mid_response)_total'
+changed git blobs-locked db-locked \
+  'mononoke_sql_telemetry_error_total' \
+  'mononoke_git_request_method_failure_5xx_total'
+changed scs blobs-locked db-locked \
+  'mononoke_sql_telemetry_error_total' \
+  'mononoke_scs_server_total_request_internal_failure_total'
 
 step "Server-side failures: every blobstore read fails"
 mkdir -p "$WORK/relaunch"
@@ -281,11 +415,19 @@ capture() {
 }
 
 # launch SERVICE [EXTRA ARGUMENTS]: stdout and stderr go to separate files.
+# An extra --scuba-log-file replaces the one monolode gave.
 launch() {
-  local service="$1" args envs
+  local service="$1" all args=() envs i
   shift
-  mapfile -d '' args < "$WORK/relaunch/$service.cmdline"
+  mapfile -d '' all < "$WORK/relaunch/$service.cmdline"
   mapfile -d '' envs < "$WORK/relaunch/$service.environ"
+  for ((i = 0; i < ${#all[@]}; i++)); do
+    if [[ "${all[i]}" == --scuba-log-file && " $* " == *" --scuba-log-file "* ]]; then
+      i=$((i + 1))
+    else
+      args+=("${all[i]}")
+    fi
+  done
   rm -f "$MONOLODE_DIR/run/$service.addr" "$MONOLODE_DIR/run/$service.metrics_addr"
   env -i "${envs[@]}" "${args[@]}" "$@" \
     > "$WORK/relaunch/$service.stdout" 2> "$WORK/relaunch/$service.stderr" &
@@ -353,9 +495,17 @@ failed scs 'mononoke_scs_server_method_internal_errors_total' \
   'mononoke_scs_server_total_request_internal_failure_total'
 
 step "Metric names used by the dashboard and the alert rules"
-python3 "$PROMCHECK" names --scrape "$WORK"/scrape/after/*.prom "$WORK"/scrape/failing/*.prom \
+python3 "$PROMCHECK" names \
+  --scrape "$WORK"/scrape/after/*.prom "$WORK"/scrape/failing/*.prom "$WORK"/scrape/db-locked/*.prom \
   --expected-on-error "$HERE/expected_on_error.txt" \
   --used "$OBSERVABILITY"/grafana/*.json "$OBSERVABILITY"/prometheus/*.yml
+
+step "Alert rules"
+if [[ -n "$PROMTOOL" ]]; then
+  bash "$HERE/rules.sh"
+else
+  echo "skipped: no promtool (set PROMTOOL_IMAGE)"
+fi
 
 step "Readiness during shutdown; JSON logs; request samples on stdout"
 
@@ -406,29 +556,58 @@ print(count)
 ' "$1"
 }
 
+# A credential in a query string must not reach the logs or the samples.
+SECRET=e2e-secret-value
+no_secret() {
+  local service="$1"
+  if grep -l "$SECRET" "$WORK/relaunch/$service.stdout" "$WORK/relaunch/$service.stderr"; then
+    fail "$service logged a credential from a query string"
+  fi
+}
+
 # SLAPI: JSON process logs on stderr, request samples on stdout.
+# monolode runs it at debug level, where every request line is logged.
 launch slapi --shutdown-grace-period 4 --log-format json --scuba-log-file /dev/stdout
 wait_ready slapi
-expect_code 200 "https://localhost:$(port slapi)/edenapi/repo/capabilities" "${tls_curl[@]}" -H "$client_info"
+expect_code 200 "https://localhost:$(port slapi)/edenapi/repo/capabilities?token=$SECRET" "${tls_curl[@]}" -H "$client_info"
 check_drain slapi
 echo "slapi: stderr is $(json_lines "$WORK/relaunch/slapi.stderr") JSON log lines, stdout is $(json_lines "$WORK/relaunch/slapi.stdout") JSON request samples"
+grep -q 'token=REDACTED' "$WORK/relaunch/slapi.stdout" || fail "slapi: the request with a token is not among the samples"
+grep -q 'token=REDACTED' "$WORK/relaunch/slapi.stderr" || fail "slapi: the request with a token is not in the process log"
+no_secret slapi
 
 launch scs --shutdown-grace-period 4
 wait_ready scs
 check_drain scs
 
-launch lfs --shutdown-grace-period 4
+launch lfs --shutdown-grace-period 4 --scuba-log-file /dev/stdout
 wait_ready lfs
+echo "lfs batch with a token: $(http_code "http://$(cat "$MONOLODE_DIR/run/lfs.addr")/repo/objects/batch?token=$SECRET" \
+  -X POST -H "$client_info" -H 'Content-Type: application/vnd.git-lfs+json' -d '{"operation": "download", "objects": []}')"
 check_drain lfs
+grep -q 'token=REDACTED' "$WORK/relaunch/lfs.stdout" || fail "lfs: the request with a token is not among the samples"
+grep -q 'token=REDACTED' "$WORK/relaunch/lfs.stderr" || fail "lfs: the request with a token is not in the request log"
+no_secret lfs
 
-# The git server exits as soon as no request is in flight, so hold one open.
-launch git
+# Git: the same two streams, with a repository name made to break out of a
+# line. The git server exits as soon as no request is in flight, so hold one
+# open.
+launch git --log-format json --scuba-log-file /dev/stdout
 wait_ready git
+forged='evil%22%0A%7B%22level%22%3A%22ERROR%22%7D'
+echo "git request for a forged repository name: $(http_code \
+  "https://localhost:$(port git)/repos/git/ro/$forged.git/info/refs?service=git-upload-pack&token=$SECRET" \
+  "${tls_curl[@]}")"
 curl -s -o /dev/null --max-time 30 "${tls_curl[@]}" -H 'x-fb-healthcheck-wait-time-seconds: 4' \
   "https://localhost:$(port git)/health_check" &
+HELD=$!
 sleep 1
 check_drain git
-wait
+wait "$HELD" || true
+echo "git: stderr is $(json_lines "$WORK/relaunch/git.stderr") JSON log lines, stdout is $(json_lines "$WORK/relaunch/git.stdout") JSON request samples"
+grep -q 'token=REDACTED' "$WORK/relaunch/git.stdout" || fail "git: the request with a token is not among the samples"
+grep -q 'Encountered error' "$WORK/relaunch/git.stderr" || fail "git: the failed request is not in the process log"
+no_secret git
 
 step "All checks passed"
 echo "Scrapes and logs are in $WORK"
