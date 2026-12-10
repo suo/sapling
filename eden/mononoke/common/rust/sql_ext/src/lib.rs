@@ -84,6 +84,8 @@ pub mod _macro_internal {
     pub use crate::Transaction;
     pub use crate::hasher::XxHash3_128;
     #[cfg(not(fbcode_build))]
+    pub use crate::oss::ColumnLimits;
+    #[cfg(not(fbcode_build))]
     pub use crate::oss::as_write;
     #[cfg(not(fbcode_build))]
     pub use crate::oss::empty_lists_mean_no_rows;

@@ -73,6 +73,48 @@ macro_rules! _answer_for_empty_list_on_stock_mysql {
     };
 }
 
+/// In an `INSERT IGNORE`, stock MySQL stores a value that is too long for
+/// its column cut short. Fail instead (see `oss::widths`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! _check_widths_on_stock_mysql {
+    (rows, $is_stock_mysql:expr, $sql:expr, $values:expr, ($( $vname:ident )*)) => {
+        #[cfg(not(fbcode_build))]
+        {
+            if $is_stock_mysql {
+                static LIMITS: std::sync::OnceLock<$crate::_macro_internal::ColumnLimits> =
+                    std::sync::OnceLock::new();
+                let limits = LIMITS
+                    .get_or_init(|| $crate::_macro_internal::ColumnLimits::of_rows($sql));
+                if limits.any() {
+                    for ($( $vname, )*) in $values.iter() {
+                        let mut position = 0;
+                        $(
+                            limits.check(position, $vname)?;
+                            position += 1;
+                        )*
+                        let _ = position;
+                    }
+                }
+            }
+        }
+    };
+    (parameters, $is_stock_mysql:expr, $sql:expr, ($( $pname:ident )*)) => {
+        #[cfg(not(fbcode_build))]
+        {
+            if $is_stock_mysql {
+                static LIMITS: std::sync::OnceLock<$crate::_macro_internal::ColumnLimits> =
+                    std::sync::OnceLock::new();
+                let limits = LIMITS
+                    .get_or_init(|| $crate::_macro_internal::ColumnLimits::of_parameters($sql));
+                if limits.any() {
+                    $( limits.check_parameter(stringify!($pname), $pname)?; )*
+                }
+            }
+        }
+    };
+}
+
 #[macro_export]
 macro_rules! mononoke_queries {
     () => {};
@@ -1198,6 +1240,13 @@ macro_rules! mononoke_queries {
                     values: &[($( & $vtype, )*)],
                     $( $pname: &$ptype ),*
                 ) -> Result<WriteResult> {
+                    $crate::_check_widths_on_stock_mysql!(
+                        rows,
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        values,
+                        ($( $vname )*)
+                    );
                     let query_name = stringify!($name);
                     let cri = sql_query_tel.client_request_info();
                     // Convert ClientRequestInfo to string if present
@@ -1258,6 +1307,13 @@ macro_rules! mononoke_queries {
                     values: &[($( & $vtype, )*)],
                     $( $pname: & $ptype ),*
                 ) -> Result<(Transaction, WriteResult)> {
+                    $crate::_check_widths_on_stock_mysql!(
+                        rows,
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        values,
+                        ($( $vname )*)
+                    );
                     let query_name = stringify!($name);
 
                     let Transaction {
@@ -1383,6 +1439,12 @@ macro_rules! mononoke_queries {
                         ($( $lname )*),
                         Ok(WriteResult::new(None, 0, None))
                     );
+                    $crate::_check_widths_on_stock_mysql!(
+                        parameters,
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $pname )*)
+                    );
                     let query_name = stringify!($name);
                     let cri = sql_query_tel.client_request_info();
                     // Convert ClientRequestInfo to string if present
@@ -1440,6 +1502,12 @@ macro_rules! mononoke_queries {
                         $mysql_q,
                         ($( $lname )*),
                         Ok((transaction, WriteResult::new(None, 0, None)))
+                    );
+                    $crate::_check_widths_on_stock_mysql!(
+                        parameters,
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $pname )*)
                     );
                     let query_name = stringify!($name);
 

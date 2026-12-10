@@ -64,6 +64,21 @@ mononoke_queries! {
         "UPDATE t SET name = {name} WHERE id = {id}"
     }
 
+    // On a table of the real schema: the column widths come from it.
+    write InsertPhasesIfAbsent(values: (repo_id: i32, cs_id: Vec<u8>, phase: String)) {
+        insert_or_ignore,
+        "{insert_or_ignore} INTO phases (repo_id, cs_id, phase) VALUES {values}"
+    }
+
+    write InsertPhaseIfAbsent(repo_id: i32, cs_id: Vec<u8>, phase: &str) {
+        insert_or_ignore,
+        "{insert_or_ignore} INTO phases (repo_id, cs_id, phase) VALUES ({repo_id}, {cs_id}, {phase})"
+    }
+
+    read SelectPhases() -> (i32, Vec<u8>, String) {
+        "SELECT repo_id, cs_id, phase FROM phases ORDER BY repo_id"
+    }
+
     read SelectRows() -> (u64, String, bool, Option<Vec<u8>>) {
         "SELECT id, name, flag, hash FROM t ORDER BY id"
     }
@@ -597,6 +612,66 @@ async fn sessions_do_not_follow_server_defaults(fb: FacebookInit) -> Result<()> 
     assert_eq!(rows, vec![(1, name, true, None)]);
     let err = long.unwrap_err();
     assert!(format!("{err:#}").contains("1406"), "{err:#}");
+    Ok(())
+}
+
+/// `INSERT IGNORE` would store a value that is too long cut short and
+/// report success.
+#[mononoke::fbinit_test]
+async fn insert_ignore_does_not_truncate(fb: FacebookInit) -> Result<()> {
+    let Some(server) = Server::from_env() else {
+        return Ok(());
+    };
+    let _shared = SERVER_STATE.read().await;
+    let key = server.key(&database_name("widths"), false);
+    let phases = "CREATE TABLE phases (repo_id INT NOT NULL, cs_id VARBINARY(32) NOT NULL, \
+        phase VARCHAR(32) NOT NULL, PRIMARY KEY (repo_id, cs_id))";
+    create_database(&key, vec![phases.to_string()])?;
+    let connections = server.connect(&key.database, false).await?;
+    let conn = &connections.write_connection;
+    let id = vec![7_u8; 32];
+    let fits = "p".repeat(32);
+    let long = "p".repeat(33);
+
+    let res = InsertPhasesIfAbsent::query(conn, telemetry(fb), &[(&1, &id, &fits)]).await?;
+    assert_eq!(res.affected_rows(), 1);
+    // Ignoring a duplicate is what the statement is for.
+    let res = InsertPhasesIfAbsent::query(conn, telemetry(fb), &[(&1, &id, &fits)]).await?;
+    assert_eq!(res.affected_rows(), 0);
+
+    let rows = [(&2, &id, &fits), (&3, &id, &long)];
+    let err = InsertPhasesIfAbsent::query(conn, telemetry(fb), &rows).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("33 characters does not fit column `phase` of `phases`"),
+        "{err:#}"
+    );
+    let err = InsertPhasesIfAbsent::query(conn, telemetry(fb), &[(&4, &vec![7_u8; 33], &fits)])
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("33 bytes does not fit column `cs_id`"), "{err:#}");
+    assert!(InsertPhaseIfAbsent::query(conn, telemetry(fb), &5, &id, &long.as_str()).await.is_err());
+    InsertPhaseIfAbsent::query(conn, telemetry(fb), &5, &id, &fits.as_str()).await?;
+
+    let txn = conn.start_transaction(telemetry(fb)).await?;
+    let err = InsertPhasesIfAbsent::query_with_transaction(txn, &[(&6, &id, &long)])
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("does not fit"), "{err:#}");
+    let txn = conn.start_transaction(telemetry(fb)).await?;
+    assert!(
+        InsertPhaseIfAbsent::query_with_transaction(txn, &7, &id, &long.as_str())
+            .await
+            .is_err()
+    );
+
+    // Nothing of the refused statements was stored, whole or cut.
+    let repos: Vec<i32> = SelectPhases::query(conn, telemetry(fb))
+        .await?
+        .into_iter()
+        .map(|row| row.0)
+        .collect();
+    assert_eq!(repos, vec![1, 5]);
     Ok(())
 }
 

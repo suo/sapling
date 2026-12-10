@@ -15,6 +15,7 @@ mod secrets;
 #[cfg(any(test, mononoke_test_mysql))]
 #[cfg_attr(not(mononoke_test_mysql), allow(dead_code))]
 mod test_db;
+mod widths;
 
 use std::time::Duration;
 
@@ -38,6 +39,7 @@ pub use self::mysql::statement;
 pub use self::mysql::with_read_committed;
 #[cfg(mononoke_test_mysql)]
 pub use self::test_db::test_mysql_connections;
+pub use self::widths::ColumnLimits;
 use crate::facebook::*;
 use crate::replication::ReplicaLag;
 use crate::replication::ReplicaLagMonitor;
