@@ -229,7 +229,13 @@ impl DerivedDataManager {
 
                 #[cfg(fbcode_build)]
                 let count = self
-                    .derive_underived_heads::<Derivable>(ctx, heads, batch_size, derivation_ctx)
+                    .derive_underived_heads::<Derivable>(
+                        ctx,
+                        heads,
+                        batch_size,
+                        derivation_ctx,
+                        &HashSet::new(),
+                    )
                     .await?;
                 #[cfg(not(fbcode_build))]
                 let count = self
@@ -256,13 +262,15 @@ impl DerivedDataManager {
     }
 
     /// Derive the underived ancestors of `heads`, oldest first, in batches.
-    /// Returns how many changesets were derived.
+    /// Returns how many changesets were derived. Changesets the caller has
+    /// found not to be derived are not looked up again.
     pub(super) async fn derive_underived_heads<Derivable>(
         &self,
         ctx: CoreContext,
         heads: Vec<ChangesetId>,
         batch_size: u64,
         derivation_ctx: DerivationContext,
+        known_underived: &HashSet<ChangesetId>,
     ) -> Result<u64, DerivationError>
     where
         Derivable: BonsaiDerivable,
@@ -279,6 +287,9 @@ impl DerivedDataManager {
                 .ancestors_frontier_with(&ctx, current_heads.clone(), |csid| {
                     borrowed!(ctx, derivation_ctx);
                     async move {
+                        if known_underived.contains(&csid) {
+                            return Ok(false);
+                        }
                         Ok(derivation_ctx
                             .fetch_derived::<Derivable>(ctx, csid)
                             .await?

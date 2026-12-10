@@ -13,6 +13,7 @@
 //! that runs derives for every request waiting behind it as well.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -86,7 +87,7 @@ impl DerivedDataManager {
             // What counts as derived differs per rederivation request.
             let _running = requests.running.lock().await;
             return self
-                .derive_underived_heads::<Derivable>(ctx, heads, batch_size, derivation_ctx)
+                .derive_underived_of::<Derivable>(ctx, heads, batch_size, derivation_ctx)
                 .await;
         }
 
@@ -120,7 +121,7 @@ impl DerivedDataManager {
             through,
         };
         let result = self
-            .derive_underived_heads::<Derivable>(
+            .derive_underived_of::<Derivable>(
                 ctx.clone(),
                 all_heads,
                 batch_size,
@@ -134,10 +135,43 @@ impl DerivedDataManager {
             }
             // The failure may belong to another request's head.
             Err(_) if others_included => {
-                self.derive_underived_heads::<Derivable>(ctx, heads, batch_size, derivation_ctx)
+                self.derive_underived_of::<Derivable>(ctx, heads, batch_size, derivation_ctx)
                     .await
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Look all heads up at once before deriving. The walk down from the
+    /// heads looks changesets up one after the other, and with a whole stack
+    /// as heads it would visit every changeset of it.
+    async fn derive_underived_of<Derivable>(
+        &self,
+        ctx: CoreContext,
+        heads: Vec<ChangesetId>,
+        batch_size: u64,
+        derivation_ctx: DerivationContext,
+    ) -> Result<u64, DerivationError>
+    where
+        Derivable: BonsaiDerivable,
+    {
+        let derived = derivation_ctx
+            .fetch_derived_batch::<Derivable>(&ctx, heads.clone())
+            .await?;
+        let underived: HashSet<ChangesetId> = heads
+            .into_iter()
+            .filter(|head| !derived.contains_key(head))
+            .collect();
+        if underived.is_empty() {
+            return Ok(0);
+        }
+        self.derive_underived_heads::<Derivable>(
+            ctx,
+            underived.iter().copied().collect(),
+            batch_size,
+            derivation_ctx,
+            &underived,
+        )
+        .await
     }
 }
