@@ -194,8 +194,9 @@ def push_stale_ref(ctx: Context):
 @scenario("git.push.protocol-v0")
 def push_protocol_v0(ctx: Context):
     """Push from a client configured for the original wire protocol."""
+    # Cloned with the default protocol: fetching over v0 is another scenario.
+    path, branch = working_clone(ctx)
     git = ctx.git.with_config("[protocol]\n\tversion = 0\n")
-    path, branch = working_clone(ctx, git)
     ref = f"refs/heads/{branch}"
     push(git, path, f"{branch}:{ref}")
     expect_on_server(ctx, url_of(ctx), ref, path, git.rev_parse(path, "HEAD"))

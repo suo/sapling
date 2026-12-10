@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .. import pktline
@@ -42,38 +43,86 @@ IDENTITY_HEADERS = {
 LFS_JSON = "application/vnd.git-lfs+json"
 
 
-def git_probes(url: str) -> list[tuple[str, str, str, list[str], bytes | None]]:
-    """(label, method, url, headers, body) of every smart-HTTP entry point."""
+CONTENT_TYPE = "Content-Type: application/x-git-{}-request"
+LS_REFS = (
+    pktline.pkt(b"command=ls-refs\n")
+    + b"0001"
+    + pktline.pkt(b"ref-prefix refs/heads/\n")
+    + pktline.FLUSH
+)
+
+
+def empty_pack() -> bytes:
+    """A pack with no objects: what creating a ref at an existing commit sends."""
+    header = b"PACK" + struct.pack(">II", 2, 0)
+    return header + hashlib.sha1(header).digest()
+
+
+def git_probes(ctx: Context, ref: str) -> list[tuple]:
+    """(label, method, url, headers, body): a real request to each smart-HTTP
+    entry point. The last one tries to create `ref` in the scratch repository."""
+    seed, scratch = ctx.fixture("seed"), ctx.fixture("scratch")
+    create = pktline.receive_pack_request(pktline.ZERO_OID, scratch.base, ref)
     return [
         (
             "ref advertisement for fetch",
             "GET",
-            url + "/info/refs?service=git-upload-pack",
+            seed.repo.url + "/info/refs?service=git-upload-pack",
             [],
             None,
         ),
         (
             "ref advertisement for push",
             "GET",
-            url + "/info/refs?service=git-receive-pack",
+            scratch.repo.url + "/info/refs?service=git-receive-pack",
             [],
             None,
         ),
         (
-            "upload-pack",
+            "upload-pack listing refs",
             "POST",
-            url + "/git-upload-pack",
-            ["Content-Type: application/x-git-upload-pack-request"],
-            pktline.FLUSH,
+            seed.repo.url + "/git-upload-pack",
+            [CONTENT_TYPE.format("upload-pack"), "Git-Protocol: version=2"],
+            LS_REFS,
         ),
         (
-            "receive-pack",
+            "receive-pack creating a branch",
             "POST",
-            url + "/git-receive-pack",
-            ["Content-Type: application/x-git-receive-pack-request"],
-            pktline.FLUSH,
+            scratch.repo.url + "/git-receive-pack",
+            [CONTENT_TYPE.format("receive-pack")],
+            create + empty_pack(),
         ),
     ]
+
+
+def proven_probes(ctx: Context) -> tuple[list[tuple], str]:
+    """The raw requests to refuse, and the ref the last one must not create.
+
+    Each is first sent with a valid login and has to work, so a refusal
+    later is about the credentials and not about the request.
+    """
+    scratch = ctx.fixture("scratch")
+    control = f"refs/heads/{ctx.unique('probe-control')}"
+    answers = {}
+    for label, method, url, headers, body in git_probes(ctx, control):
+        res = probe(ctx.git, method, url, headers, body)
+        ctx.check(
+            res.status == 200, f"control: {label} with a valid login: {res.describe()}"
+        )
+        answers[label] = res.body
+    branch = f"refs/heads/{ctx.target.default_branch}".encode()
+    ctx.check(
+        branch in answers["upload-pack listing refs"],
+        "control: listing refs with a valid login does not show the default branch",
+    )
+    status = pktline.report_status(answers["receive-pack creating a branch"])
+    ctx.check(
+        status.get(control) == "ok"
+        and server_ref(ctx, scratch.repo.url, control) == scratch.base,
+        f"control: creating a branch with a valid login did not work: {status}",
+    )
+    ref = f"refs/heads/{ctx.unique('probe')}"
+    return git_probes(ctx, ref), ref
 
 
 def lfs_batch(
@@ -124,8 +173,14 @@ def rejected_credentials(ctx: Context, who: str) -> None:
     """Every entry point answers 401 with a challenge; clients get nothing."""
     seed, scratch = ctx.fixture("seed"), ctx.fixture("scratch")
     git = ctx.git.as_user(who)
-    for label, method, url, headers, body in git_probes(seed.repo.url):
+    probes, probe_ref = proven_probes(ctx)
+    for label, method, url, headers, body in probes:
         expect_challenge(ctx, probe(git, method, url, headers, body), label)
+    ctx.equal(
+        server_ref(ctx, scratch.repo.url, probe_ref),
+        None,
+        f"the branch a raw request as {who} tried to create",
+    )
     if ctx.target.lfs_enabled and seed.repo.lfs_url:
         res = lfs_batch(
             git, seed.repo.lfs_url, "download", [{"oid": "0" * 64, "size": 1}]
@@ -178,8 +233,14 @@ def authz_no_access(ctx: Context):
     """A valid user without access to a repository can neither read nor write it."""
     seed, scratch = ctx.fixture("seed"), ctx.fixture("scratch")
     git = ctx.git.as_user("noaccess")
-    for label, method, url, headers, body in git_probes(seed.repo.url):
+    probes, probe_ref = proven_probes(ctx)
+    for label, method, url, headers, body in probes:
         expect_denied(ctx, probe(git, method, url, headers, body), label)
+    ctx.equal(
+        server_ref(ctx, scratch.repo.url, probe_ref),
+        None,
+        "the branch a raw request without access tried to create",
+    )
     if ctx.target.lfs_enabled and seed.repo.lfs_url:
         res = lfs_batch(
             git, seed.repo.lfs_url, "download", [{"oid": "0" * 64, "size": 1}]

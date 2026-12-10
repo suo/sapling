@@ -98,14 +98,17 @@ def push_server_disrupted(ctx: Context):
         if not proxy.wait_uploaded(3 * MIB, timeout=120):
             pusher.join()
             raise HarnessError("the push never got going; nothing was tested")
-        hook = ctx.run.hook(ctx.target.disrupt[0])
+        # At 1 MiB/s the rest of the upload takes many seconds: the push is
+        # in flight when the hook starts. A server that drains requests
+        # before it stops may still complete it.
         in_flight = pusher.is_alive()
+        hook = ctx.run.hook(ctx.target.disrupt[0])
         pusher.join()
     if not hook.ok:
         raise HarnessError(
             f"the disrupt hook failed ({hook.rc}): {hook.err.strip()[-300:]}"
         )
-    if not in_flight and outcome["res"].ok:
+    if not in_flight:
         raise HarnessError(
             "the push finished before the disruption; nothing was tested"
         )
