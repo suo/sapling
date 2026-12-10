@@ -111,7 +111,8 @@ fn set_up_git_repo(deployment: &LocalDeployment, repo_id: i32, name: &str) -> Re
 /// both through the repo's stores, wherever the metadata lives.
 #[cfg(not(fbcode_build))]
 fn set_up_git_repo(deployment: &LocalDeployment, _repo_id: i32, name: &str) -> Result<()> {
-    // A row an earlier repo of this name left behind is replaced.
+    // A row an earlier repo of this name left behind is replaced, unless it
+    // closed that repo to pushes: the admin tool then says what to do.
     let args = ["bootstrap-repo", "-R", name, "--replace-stale-rows"].map(str::to_owned);
     let output = passthrough::tool_command(deployment, Binary::Admin, &args)
         .with_context(|| format!("a git repo needs the admin tool to set up {name}"))?

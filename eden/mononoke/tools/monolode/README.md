@@ -109,8 +109,11 @@ monolode knobs list|get|set ...
 truth (the git server refuses pushes otherwise) and points `HEAD` at
 `heads/main`, so a plain `git clone` checks it out. Open-source builds
 do both with `admin bootstrap-repo`, the command that prepares a repo
-of any deployment. When servers are running, `create-repo` waits until
-they serve the new repo.
+of any deployment. A source-of-truth row that a removed repo of the
+same name left behind is replaced, unless it is `locked`: `create-repo`
+then fails and names the `admin git-source-of-truth` command that
+decides. When servers are running, `create-repo` waits until they serve
+the new repo.
 
 Without `-R` these address the Deployment. `config get -R REPO` shows
 the repo's effective config: its RepoSpec layered over the preset it
