@@ -109,6 +109,7 @@ class LedgerTest(unittest.TestCase):
         self.assertTrue(verdict(outcomes, [], strict=False)[0])
         self.assertFalse(verdict(outcomes, [], strict=True)[0])
         self.assertFalse(verdict([], [], strict=False)[0])
+        self.assertFalse(verdict(self.outcomes(SKIP, SKIP), [], strict=False)[0])
 
     def test_exact_client_wins_over_wildcard(self):
         ledger = Ledger([entry(client="*"), entry(client="c0", match="exact")])

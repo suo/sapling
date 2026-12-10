@@ -390,7 +390,7 @@ def verdict(
                 f"{len(skipped)} scenario(s) skipped under --strict: "
                 + ", ".join(skipped)
             )
-    if not outcomes:
+    if all(o.status == SKIP for o in outcomes):
         reasons.append("no scenario ran")
     return (not reasons, reasons)
 
