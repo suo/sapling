@@ -23,7 +23,7 @@ from shlex import quote as shellquote
 
 from .copytree import rmtree_more, simple_copytree
 from .dyndeps import create_dyn_dep_munger
-from .envfuncs import add_path_entry, Env, path_search
+from .envfuncs import add_flag, add_path_entry, Env, path_search
 from .fetcher import copy_if_different, is_public_commit
 from .runcmd import make_memory_limit_preexec_fn, run_cmd
 from .shared_lib import apply_shared_lib_dep_env
@@ -512,7 +512,7 @@ class AutoconfBuilder(BuilderBase):
                 .strip()
             )
             if out:
-                env.set(k, out)
+                add_flag(env, k, out, append=True)
 
         if not pathlib.Path(configure_path).exists():
             print("%s doesn't exist, so reconfiguring" % configure_path)
