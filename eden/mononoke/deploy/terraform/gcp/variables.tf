@@ -74,6 +74,24 @@ variable "control_plane_authorized_cidrs" {
   }
 }
 
+variable "enable_nat" {
+  description = "Give nodes and pods a way out to the internet, through Cloud NAT. Off, no router and no NAT gateway are created, and nodes and pods reach Google's APIs only, through Private Google Access: image pulls from Artifact Registry, Workload Identity, Cloud Storage, logging and monitoring keep working, and the database is on a private address. What stops is whatever is fetched from the internet: images from other registries, an import from a public Git host, and the keys of an OIDC issuer outside Google."
+  type        = bool
+  default     = true
+}
+
+variable "cluster_logging_components" {
+  description = "What the cluster sends to Cloud Logging. WORKLOADS is the servers' stdout and stderr."
+  type        = list(string)
+  default     = ["SYSTEM_COMPONENTS", "WORKLOADS"]
+}
+
+variable "cluster_monitoring_components" {
+  description = "What the cluster sends to Cloud Monitoring, beside the metrics that managed Prometheus collects."
+  type        = list(string)
+  default     = ["SYSTEM_COMPONENTS"]
+}
+
 variable "cluster_secrets_encryption" {
   description = "Encrypt Kubernetes Secrets (database passwords, token hashes, TLS keys) with a key in the cloud's key service, on top of disk encryption."
   type        = bool

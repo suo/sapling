@@ -194,6 +194,16 @@ run "application_load_balancer" {
   }
 
   assert {
+    condition     = length(google_compute_router.this) == 1 && length(google_compute_router_nat.this) == 1 && google_compute_subnetwork.nodes.private_ip_google_access
+    error_message = "By default nodes reach the internet through NAT, and Google's APIs without it."
+  }
+
+  assert {
+    condition     = google_container_cluster.this.logging_config[0].enable_components == tolist(["SYSTEM_COMPONENTS", "WORKLOADS"]) && google_container_cluster.this.monitoring_config[0].enable_components == tolist(["SYSTEM_COMPONENTS"])
+    error_message = "By default the cluster logs its system components and the workloads, and monitors the former."
+  }
+
+  assert {
     condition     = contains(local.apis, "cloudresourcemanager.googleapis.com") && contains(local.apis, "iamcredentials.googleapis.com")
     error_message = "The module must enable the APIs its resources and Workload Identity use."
   }
@@ -300,6 +310,38 @@ run "network_load_balancers" {
   assert {
     condition     = jsonencode(output.helm_values) == jsonencode(jsondecode(file("${path.module}/../../chart/mononoke/values/example-terraform-gke-network.json")))
     error_message = "The chart's example values must be what this module outputs: regenerate chart/mononoke/values/example-terraform-gke-network.json."
+  }
+}
+
+run "without_nat" {
+  command = apply
+
+  variables {
+    enable_nat = false
+  }
+
+  assert {
+    condition     = length(google_compute_router.this) == 0 && length(google_compute_router_nat.this) == 0
+    error_message = "No router and no NAT gateway."
+  }
+
+  assert {
+    condition     = google_compute_subnetwork.nodes.private_ip_google_access
+    error_message = "Without NAT the nodes still need Google's APIs."
+  }
+}
+
+run "cluster_telemetry" {
+  command = apply
+
+  variables {
+    cluster_logging_components    = ["SYSTEM_COMPONENTS"]
+    cluster_monitoring_components = ["SYSTEM_COMPONENTS", "POD", "DEPLOYMENT"]
+  }
+
+  assert {
+    condition     = google_container_cluster.this.logging_config[0].enable_components == tolist(["SYSTEM_COMPONENTS"]) && google_container_cluster.this.monitoring_config[0].enable_components == tolist(["SYSTEM_COMPONENTS", "POD", "DEPLOYMENT"]) && google_container_cluster.this.monitoring_config[0].managed_prometheus[0].enabled
+    error_message = "What the cluster logs and monitors follows its variables; managed Prometheus stays on."
   }
 }
 

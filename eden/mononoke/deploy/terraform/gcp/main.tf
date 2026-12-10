@@ -53,7 +53,10 @@ resource "time_sleep" "apis" {
 }
 
 # Network: one subnet for nodes with ranges for pods and services, outbound
-# access through NAT, and a peering range for the database's private address.
+# access through NAT unless enable_nat is off, and a peering range for the
+# database's private address. Nodes have no external address: they reach
+# Google's APIs through Private Google Access, which needs the network's
+# default route, and everything else through NAT.
 
 resource "google_compute_network" "this" {
   project                 = var.project
@@ -83,6 +86,8 @@ resource "google_compute_subnetwork" "nodes" {
 }
 
 resource "google_compute_router" "this" {
+  count = var.enable_nat ? 1 : 0
+
   project = var.project
   name    = var.name
   region  = var.region
@@ -90,10 +95,12 @@ resource "google_compute_router" "this" {
 }
 
 resource "google_compute_router_nat" "this" {
+  count = var.enable_nat ? 1 : 0
+
   project                            = var.project
   name                               = var.name
   region                             = var.region
-  router                             = google_compute_router.this.name
+  router                             = google_compute_router.this[0].name
   nat_ip_allocate_option             = "AUTO_ONLY"
   source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
 }
@@ -247,11 +254,11 @@ resource "google_container_cluster" "this" {
   # Container stdout and stderr go to Cloud Logging; system and workload
   # metrics to Cloud Monitoring, with managed Prometheus collection.
   logging_config {
-    enable_components = ["SYSTEM_COMPONENTS", "WORKLOADS"]
+    enable_components = var.cluster_logging_components
   }
 
   monitoring_config {
-    enable_components = ["SYSTEM_COMPONENTS"]
+    enable_components = var.cluster_monitoring_components
 
     managed_prometheus {
       enabled = true
