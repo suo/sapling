@@ -182,6 +182,40 @@ class Reference:
         target.chmod(0o600)
         return target
 
+    def sapling_target(self, sl_image: str) -> Path:
+        """A target for the `sl` scenarios that needs no server.
+
+        Sapling's built-in "eager" repository implements the server side
+        of SLAPI in the client process. It checks the scenarios' logic,
+        not Mononoke, HTTP or login.
+        """
+        shared = self.state / "shared"
+        shared.mkdir(parents=True, exist_ok=True)
+        engine = shlex.quote(self.engine.binary)
+        in_image = (
+            f"{engine} run --rm --network none --security-opt label=disable "
+            f"-v {shared}:/shared {sl_image}"
+        )
+        target = self.state / "sapling-target.toml"
+        target.write_text(
+            f"""\
+# Written by `run reference up`.
+name = "sapling-reference"
+description = "Sapling's built-in eager repository, in process: no server, no network, no login"
+
+[sapling]
+repo_url = "eager:/shared/{{repo}}"
+
+[clients]
+mounts = ["shared:/shared"]
+
+[repos]
+create = "{in_image} sl init --config format.use-eager-repo=True /shared/{{repo}}"
+delete = "{in_image} rm -rf /shared/{{repo}}"
+"""
+        )
+        return target
+
     def wait_ready(self, name: str, timeout: float = 60) -> None:
         deadline = time.monotonic() + timeout
         probe = [
@@ -307,4 +341,6 @@ def cmd_reference(args) -> int:
     image = reference_image(engine, args.versions, network=args.build_network)
     target = ref.up(image, args.fault)
     print(f"reference server is up; target file: {target}")
+    sl = next(s for s in image_specs(args.versions) if s.kind == "sl")
+    print(f"target file for the sl scenarios (no server): {ref.sapling_target(sl.tag)}")
     return 0

@@ -68,13 +68,20 @@ class Sl:
     """`sl` in one client container, acting as one identity."""
 
     def __init__(
-        self, ctx: "Context", container, alias: str, ws: Workspace, identity: Identity
+        self,
+        ctx: "Context",
+        container,
+        alias: str,
+        ws: Workspace,
+        identity: Identity,
+        overrides: dict[str, dict[str, str]] | None = None,
     ):
         self.ctx = ctx
         self.container = container
         self.alias = alias
         self.ws = ws
         self.identity = identity
+        self.overrides = overrides or {}
         self.scheme = SCHEMES[ctx.target.sapling_auth_scheme]
         self._home: str | None = None
 
@@ -93,7 +100,23 @@ class Sl:
 
     def as_user(self, who: str) -> "Sl":
         return Sl(
-            self.ctx, self.container, self.alias, self.ws, self.ctx.run.identity(who)
+            self.ctx,
+            self.container,
+            self.alias,
+            self.ws,
+            self.ctx.run.identity(who),
+            self.overrides,
+        )
+
+    def with_config(self, overrides: dict[str, dict[str, str]]) -> "Sl":
+        """The same client and identity with some settings changed."""
+        return Sl(
+            self.ctx,
+            self.container,
+            self.alias,
+            self.ws,
+            self.identity,
+            merge(self.overrides, overrides),
         )
 
     def config(self) -> dict[str, dict[str, str]]:
@@ -102,13 +125,14 @@ class Sl:
         sections = merge(
             BASE_CONFIG,
             {
-                "edenapi": {"url": target.slapi_url},
+                "edenapi": {"url": target.slapi_url} if target.slapi_url else {},
                 "remotefilelog": {"cachepath": f"{home}/cache"},
                 "remotenames": {"selectivepulldefault": target.sl_bookmark},
             },
             {"web": {"cacerts": CA_PATH}} if target.ca_file else {},
             self.scheme.sapling_config(self.identity),
             target.sl_config,
+            self.overrides,
         )
         return sections
 

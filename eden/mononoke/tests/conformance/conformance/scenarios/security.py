@@ -344,6 +344,15 @@ def identity_header(ctx: Context):
     )
 
 
+@scenario("security.open-urls", requires=("open-urls",))
+def open_urls(ctx: Context):
+    """URLs meant to work without credentials (health checks) do."""
+    anonymous = ctx.git.as_user("anonymous")
+    for url in ctx.target.open_urls:
+        res = anonymous.curl(url, max_time=30)
+        ctx.check(res.status == 200, f"{url} without credentials: {res.describe()}")
+
+
 def over_plain_http(ctx: Context, url: str, what: str) -> None:
     """A cleartext request must neither be served nor invite credentials."""
     anonymous = ctx.git.as_user("anonymous")

@@ -18,4 +18,4 @@ reading a reference run.
 | Plain HTTP | A listener that answers 403; the TLS port answers 400 to plain HTTP. | Refusal, or a redirect to https; never content, never a 401. | None. |
 | Corpus | Stores any object git can create: names that are not UTF-8, tags of trees and blobs, signed commits, odd time zones. | The same object IDs back. A shape Mononoke cannot store shows up as a failing `roundtrip.<shape>` and needs a ledger entry or a fix. | None on the reference. |
 | Protocol v1 | Answers v1 when asked. | v1 or v0 (the protocol lets a server answer v0). | A v0 answer is reported as a note. |
-| Sapling | None: `sl` cannot talk to it. | All `sl.*` scenarios. | `sl.*` is skipped on the reference and has never run against a server. |
+| Sapling | `sl` cannot talk to a git server. The `sl` scenarios have their own reference: Sapling's in-process "eager" repository (`sapling-target.toml`), with no network and no login. | All `sl.*` scenarios over SLAPI, with token login. | `sl.*` is skipped on the git reference. On the in-process one the login and wire-protocol scenarios are skipped; they have never run. |

@@ -48,6 +48,8 @@ class Target:
     sl_repo_url: str = ""
     sl_bookmark: str = "main"
     sl_config: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
+    # client containers
+    client_mounts: list[tuple[Path, str]] = dataclasses.field(default_factory=list)
     # tls / auth
     ca_file: Path | None = None
     auth_scheme: str = "none"
@@ -70,6 +72,7 @@ class Target:
     concurrent_clients: int = 8
     pushes_per_client: int = 4
     identity_headers: dict[str, str] = dataclasses.field(default_factory=dict)
+    open_urls: list[str] = dataclasses.field(default_factory=list)
     large_pack_mb: int = 64
     command_timeout_s: int = 900
 
@@ -82,7 +85,7 @@ class Target:
         if kind == "git":
             return "" if self.git_urls else "no [git] urls"
         if kind == "sapling":
-            return "" if self.slapi_url else "no [sapling] slapi_url"
+            return "" if self.sl_repo_url else "no [sapling] slapi_url or repo_url"
         if kind == "lfs":
             return "" if self.lfs_enabled else "[lfs] is not enabled"
         if kind == "endpoints":
@@ -91,9 +94,12 @@ class Target:
         if kind == "user":
             return "" if arg in self.users else f"no [users.{arg}]"
         if kind == "token-auth":
-            if self.auth_scheme in ("basic", "bearer"):
+            scheme = self.sapling_auth_scheme if arg == "sapling" else self.auth_scheme
+            if scheme in ("basic", "bearer"):
                 return ""
-            return f"auth.scheme is {self.auth_scheme!r}, not token based"
+            return f"the {arg or 'git'} auth scheme is {scheme!r}, not token based"
+        if kind == "open-urls":
+            return "" if self.open_urls else "no [security] open_urls"
         if kind == "hook":
             present = {
                 "disrupt": bool(self.disrupt),
@@ -183,6 +189,16 @@ def load_target(path: Path) -> Target:
     if target.slapi_url and not target.sl_repo_url:
         target.sl_repo_url = f"mononoke://{urlsplit(target.slapi_url).netloc}/{{repo}}"
 
+    clients = top.table("clients")
+    for mount in clients.pop("mounts", [], list):
+        host, sep, inside = str(mount).partition(":")
+        if not (sep and inside.startswith("/")):
+            raise HarnessError(
+                f"[clients] mounts: expected HOSTDIR:/path, got {mount!r}"
+            )
+        target.client_mounts.append(((base / host).resolve(), inside))
+    clients.done()
+
     tls = top.table("tls")
     ca_file = tls.pop("ca_file", "")
     target.ca_file = (base / ca_file) if ca_file else None
@@ -236,6 +252,7 @@ def load_target(path: Path) -> Target:
 
     sec = top.table("security")
     target.identity_headers = sec.pop("identity_headers", {}, dict)
+    target.open_urls = sec.pop("open_urls", [], list)
     sec.done()
 
     limits = top.table("limits")
@@ -249,8 +266,8 @@ def load_target(path: Path) -> Target:
 
 
 def _validate(target: Target) -> None:
-    if not target.git_urls and not target.slapi_url:
-        raise HarnessError("target has neither [git] urls nor [sapling] slapi_url")
+    if not target.git_urls and not target.sl_repo_url:
+        raise HarnessError("target has neither [git] urls nor a [sapling] endpoint")
     for url in target.git_urls + target.git_plain_http_urls:
         if "{repo}" not in url:
             raise HarnessError(f"git url {url!r} has no {{repo}} placeholder")

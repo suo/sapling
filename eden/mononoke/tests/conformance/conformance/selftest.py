@@ -248,6 +248,48 @@ def local_checks(
     return rows
 
 
+# The `sl` scenarios that need no login. Sapling's in-process repository
+# implements them all, so each has to pass there.
+SL_SCENARIOS = (
+    "sl.clone",
+    "sl.pull",
+    "sl.push.simple",
+    "sl.push.rebase",
+    "sl.push.conflict",
+    "sl.bookmark.create-delete",
+    "sl.lazy.log-cat-goto",
+)
+
+
+def run_sl_reference(ref: Reference, envs, engine: Engine, out: Path, name_prefix: str):
+    from .cli import execute
+    from .config import load_target
+
+    sl_envs = [e for e in envs if e.kind == "sl"]
+    target_path = ref.sapling_target(sl_envs[0].image)
+    outcomes, _, _, _ = execute(
+        load_target(target_path),
+        Ledger([]),
+        sl_envs,
+        engine,
+        out,
+        only=list(SL_SCENARIOS),
+        name_prefix=name_prefix,
+        progress=lambda line: None,
+    )
+    rows = []
+    for name in SL_SCENARIOS:
+        got = [o for o in outcomes if o.scenario == name]
+        ok = bool(got) and all(o.status == PASS for o in got)
+        detail = "; ".join(
+            f"{o.client}: {o.status}"
+            + (f" ({o.message.splitlines()[0][:160]})" if o.message else "")
+            for o in got
+        )
+        rows.append((name, ok, detail or "did not run"))
+    return rows
+
+
 def run_case(
     case: Case, target_path: Path, envs, engine: Engine, out: Path, name_prefix: str
 ):
@@ -310,12 +352,29 @@ def cmd_selftest(args) -> int:
             print(f"{'ok    ' if passed else 'NOT OK'} {label} {detail}", flush=True)
         lines.append("")
 
+    ref = Reference(engine, args.state, args.name_prefix, args.base_port)
+    if not args.fault:
+        lines += [
+            "## Sapling scenarios against Sapling's in-process repository",
+            "",
+            "| scenario | result | detail |",
+            "|---|---|---|",
+        ]
+        for name, passed, detail in run_sl_reference(
+            ref, envs, engine, out / "sl-reference", args.name_prefix
+        ):
+            ok &= passed
+            lines.append(f"| `{name}` | {'ok' if passed else 'NOT OK'} | {detail} |")
+            print(
+                f"{'ok    ' if passed else 'NOT OK'} {name} must pass: {detail}",
+                flush=True,
+            )
+        lines.append("")
     if not cases:
         (out / "selftest.md").write_text("\n".join(lines))
-        print(f"\nself-test {'passed' if ok else 'FAILED'} (client-side checks only)")
+        print(f"\nself-test {'passed' if ok else 'FAILED'} (no server started)")
         return 0 if ok else 1
     image = reference_image(engine, args.versions, network=args.build_network)
-    ref = Reference(engine, args.state, args.name_prefix, args.base_port)
     lines += [
         "## Reference server broken on purpose",
         "",

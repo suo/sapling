@@ -76,7 +76,7 @@ unknown keys are rejected.
 | `[repos]` | `create` / `delete` hook commands with `{repo}` and `{kind}`, or lists `git` / `sapling` of repositories created beforehand |
 | `[hooks]` | `disrupt` (kill or restart a server instance; one command or one per git URL), `rolling_restart`, `server_version` |
 | `[resilience]` | `max_clone_failure_fraction` (default 0), `recovery_timeout_s`, `concurrent_clients`, `pushes_per_client` |
-| `[security]` | `identity_headers`: extra identity-forwarding headers to try to spoof |
+| `[security]` | `identity_headers`: extra identity-forwarding headers to try to spoof; `open_urls`: URLs that must answer 200 without credentials (health checks) |
 | `[limits]` | `large_pack_mb`, `command_timeout_s` |
 
 Repositories: git repositories handed to the harness must be empty, with
@@ -103,7 +103,7 @@ from logs and reports.
 | `roundtrip.*` | the synthetic corpus pushed and compared (see below); `roundtrip.public.*` with `--public-corpus` |
 | `security.*` | missing, wrong and expired tokens get 401 with a challenge on every entry point; a user without access can neither read nor write; a read-only user can clone but not push or store LFS objects; client-supplied identity headers are ignored; cleartext HTTP is refused |
 | `resilience.*` | a push cut off midway and retried; a server instance killed during a push; many clients pushing to one branch through two endpoints; clones during a rolling restart |
-| `sl.*` | clone, pull, push, server-side rebase, rejected conflicting push, bookmark create and delete, on-demand `log` / `cat` / `goto`, token and authorization checks |
+| `sl.*` | clone, pull, push, server-side rebase, rejected conflicting push, bookmark create and delete, on-demand `log` / `cat` / `goto`, token and authorization checks, refusal of the legacy wire protocol under token login |
 
 Every clone is checked with `git fsck --strict`. Scenarios that need
 something the target does not provide (a hook, a second endpoint, a user)
@@ -196,7 +196,9 @@ requires the matching scenarios to fail while unrelated ones still pass:
 It also checks the client-side verifiers: that the fsck check rejects
 corrupt, incomplete and strict-only-invalid repositories, that the corpus
 has its pinned object IDs with both git versions, and that the released
-`sl` accepts the client configuration the harness writes.
+`sl` accepts the client configuration the harness writes. And it runs the `sl`
+scenarios that need no login against Sapling's in-process repository,
+where they must pass.
 
 `python3 -m unittest discover -s tests` runs the unit tests of the
 harness's own logic (ledger, verdict, oracle, corpus, reports, fault
@@ -204,17 +206,36 @@ proxy); they need no containers.
 
 ## What has not been verified
 
-The `sl.*` scenarios have never run against a server: no Mononoke
-deployment existed when they were written. They are derived from the
-client configuration `monolode` generates and from the released client's
-behaviour, and may need corrections on first contact. Treat a first run of
-them as a test of the scenarios as much as of the server.
+The `sl.*` scenarios have never run against a Mononoke server: none
+existed when they were written. Their logic has been run against
+Sapling's built-in "eager" repository, which implements the server side
+of SLAPI inside the client process (`run reference up` writes a target
+for it, and the self-test requires those scenarios to pass there). That
+covers clone, pull, push, server-side rebase, the rejected conflicting
+push, bookmarks and on-demand fetching, with no network and no login. It
+says nothing about Mononoke, HTTP, tokens or authorization, and the
+`sl.auth.*` and `sl.wire-protocol-refused` scenarios have never run at
+all. Treat a first run against Mononoke as a test of the scenarios as much
+as of the server.
 
-One thing was established with the released `sl` alone: given a
-`mononoke://` path it aborts before making any request unless an `[auth]`
-group matches the path. With token login there is no client certificate,
-so the harness writes an `[auth]` group that names none; the token itself
-travels in `edenapi.headers`.
+Two things were established with the released `sl` alone, and the client
+configuration the harness writes (`conformance/slclient.py`) accounts for
+both:
+
+- Given a `mononoke://` path it aborts before making any request unless an
+  `[auth]` group matches the path. With token login there is no client
+  certificate, so the harness writes an `[auth]` group that names none.
+- It does not derive the SLAPI URL from the repository path: `edenapi.url`
+  has to be set.
+
+The token travels in `edenapi.headers`, and the client is kept off the
+legacy wire protocol (`experimental.mononokepeer-lazy-connect`,
+`push.edenapi`, `experimental.slapi-bookmark-push`,
+`experimental.edenapi-push-merges`, `remotenames.forceto`).
+
+Known limitation, not a scenario: Sapling's own LFS client cannot send a
+token, so LFS through `sl` is out of scope under token login. LFS is
+covered through `git-lfs` only.
 
 ## Adding a scenario
 

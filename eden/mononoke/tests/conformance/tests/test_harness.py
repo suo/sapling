@@ -320,6 +320,27 @@ class ConfigTest(unittest.TestCase):
         self.assertNotEqual(target.has("sapling"), "")
         self.assertNotEqual(target.has("endpoints:2"), "")
         self.assertNotEqual(target.has("hook:disrupt"), "")
+        self.assertNotEqual(target.has("token-auth"), "")
+        self.assertNotEqual(target.has("token-auth:sapling"), "")
+        self.assertNotEqual(target.has("open-urls"), "")
+
+    def test_git_and_sapling_can_use_different_schemes(self):
+        target = self.load(
+            '[git]\nurls = ["https://h/{repo}"]\n[auth]\nscheme = "mtls"\n'
+            'sapling_scheme = "bearer"\n[users.writer]\ntoken = "abcdefgh"\n'
+        )
+        self.assertNotEqual(target.has("token-auth"), "")
+        self.assertEqual(target.has("token-auth:sapling"), "")
+
+    def test_every_scenario_requirement_is_a_known_capability(self):
+        from conformance import scenarios  # noqa: F401
+        from conformance.registry import SCENARIOS
+
+        target = self.load('[git]\nurls = ["https://h/{repo}.git"]\n')
+        self.assertGreater(len(SCENARIOS), 50)
+        for sc in SCENARIOS.values():
+            for capability in sc.requires:
+                target.has(capability)  # raises on an unknown capability
 
     def test_typos_are_errors(self):
         with self.assertRaisesRegex(HarnessError, "unknown keys"):

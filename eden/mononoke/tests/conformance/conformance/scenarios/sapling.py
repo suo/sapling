@@ -290,13 +290,15 @@ def lazy_fetching(ctx: Context):
     ctx.equal(
         sl.read(path, history), old_text, "history.txt after sl goto to an old commit"
     )
+    # Revision 2 follows the commit that added only-in-1 and precedes the
+    # one that adds only-in-2.
     ctx.equal(
-        sl.read(path, f"{seed.directory}/only-in-2.txt"),
-        "2\n",
-        "a file added by that commit",
+        sl.read(path, f"{seed.directory}/only-in-1.txt"),
+        "1\n",
+        "a file added before that commit",
     )
     ctx.equal(
-        sl.read(path, f"{seed.directory}/only-in-3.txt"),
+        sl.read(path, f"{seed.directory}/only-in-2.txt"),
         None,
         "a file added by a later commit",
     )
@@ -321,19 +323,19 @@ def sl_rejected(ctx: Context, who: str) -> None:
     )
 
 
-@scenario("sl.auth.token-missing", kind="sl", requires=("token-auth"))
+@scenario("sl.auth.token-missing", kind="sl", requires=("token-auth:sapling",))
 def sl_token_missing(ctx: Context):
     """SLAPI without a token: 401 with a challenge, and no clone."""
     sl_rejected(ctx, "anonymous")
 
 
-@scenario("sl.auth.token-wrong", kind="sl", requires=("token-auth"))
+@scenario("sl.auth.token-wrong", kind="sl", requires=("token-auth:sapling",))
 def sl_token_wrong(ctx: Context):
     """SLAPI with a wrong token: 401 with a challenge, and no clone."""
     sl_rejected(ctx, "wrong")
 
 
-@scenario("sl.auth.no-access", kind="sl", requires=("user:noaccess"))
+@scenario("sl.auth.no-access", kind="sl", requires=("user:noaccess",))
 def sl_no_access(ctx: Context):
     """A user without access to the repository cannot clone it."""
     seed = ctx.fixture("sl-seed")
@@ -348,7 +350,7 @@ def sl_no_access(ctx: Context):
     )
 
 
-@scenario("sl.auth.read-only", kind="sl", requires=("user:reader"))
+@scenario("sl.auth.read-only", kind="sl", requires=("user:reader",))
 def sl_read_only(ctx: Context):
     """A read-only user can clone and pull but cannot push or move bookmarks."""
     reader = ctx.sl.as_user("reader")
@@ -364,4 +366,30 @@ def sl_read_only(ctx: Context):
         server_head(ctx),
         before,
         "the default bookmark after the read-only user's pushes",
+    )
+
+
+@scenario("sl.wire-protocol-refused", kind="sl", requires=("token-auth:sapling",))
+def wire_protocol_refused(ctx: Context):
+    """With token login the legacy wire protocol is refused; SLAPI is the only way in."""
+    seed = ctx.fixture("sl-seed")
+    upgrade = ["Connection: Upgrade", "Upgrade: websocket"]
+    url = ctx.target.origin(ctx.target.slapi_url) + f"/{seed.repo.name}"
+    res = ctx.sl.curl(url, headers=upgrade, http="1.1", max_time=30)
+    ctx.check(
+        res.status == 403, f"wire protocol upgrade with a valid token: {res.describe()}"
+    )
+    res = ctx.sl.as_user("anonymous").curl(
+        url, headers=upgrade, http="1.1", max_time=30
+    )
+    ctx.check(
+        res.status in (401, 403),
+        f"wire protocol upgrade without a token: {res.describe()}",
+    )
+
+    # A client left on its defaults connects over the wire protocol at once.
+    eager = ctx.sl.with_config({"experimental": {"mononokepeer-lazy-connect": "false"}})
+    ctx.check(
+        eager.clone(seed.repo, "eager", check=False) is None,
+        "sl clone over the wire protocol succeeded",
     )

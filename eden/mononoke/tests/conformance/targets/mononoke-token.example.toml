@@ -22,7 +22,9 @@ plain_http_urls = ["http://git-a.example.com/repos/git/ro/{repo}.git"]
 
 [lfs]
 enabled = true
-# Leave `url` out to use git-lfs discovery (<repo url>/info/lfs).
+# git-lfs has to be pointed at the LFS server; leave `url` out only where
+# discovery through <repo url>/info/lfs works.
+url = "https://lfs.example.com/{repo}"
 
 [sapling]
 slapi_url = "https://slapi.example.com/edenapi/"
@@ -79,3 +81,5 @@ recovery_timeout_s = 300
 [security]
 # Headers the deployment's own proxy uses to forward identities, if any.
 # identity_headers = { "X-Example-User" = "{username}" }
+# Health checks have to work without credentials.
+open_urls = ["https://git-a.example.com/health_check"]
