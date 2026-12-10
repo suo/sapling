@@ -32,6 +32,7 @@ use crate::location::ObjectStoreOptions;
 use crate::store::ObjectStoreBlob;
 use crate::stub::Fault;
 use crate::stub::Reply;
+use crate::stub::Request;
 use crate::stub::Stub;
 use crate::stub::StubBucket;
 
@@ -64,16 +65,23 @@ enum Trouble {
 enum Often {
     Always,
     /// Each request the first time it is made; sent again, it is answered
-    /// as it should be.
+    /// as it should be. Operations that run at the same time must not send
+    /// the same request: they would race for the answer that goes wrong.
     Once,
+}
+
+/// What makes two requests the same: method, target, and whether the write
+/// is conditional.
+fn kind(request: &Request) -> (String, String, bool) {
+    let conditional = request.header("if-none-match").is_some();
+    (request.method.clone(), request.target.clone(), conditional)
 }
 
 fn troubled(bucket: &StubBucket, trouble: Trouble, often: Often) -> Stub {
     let bucket = bucket.clone();
     let seen = Mutex::new(HashSet::new());
     Stub::start(move |request| {
-        let request_id = (request.method.clone(), request.target.clone());
-        let first_time = seen.lock().expect("lock poisoned").insert(request_id);
+        let first_time = seen.lock().expect("lock poisoned").insert(kind(request));
         if often == Often::Once && !first_time {
             return bucket.respond(request);
         }
@@ -118,7 +126,8 @@ fn store(stub: &Stub, max_retries: u32, write_check_passed: bool) -> Result<Obje
 }
 
 /// Run every kind of operation against a store in `trouble`, and hold each
-/// outcome against what the bucket really contains.
+/// outcome against what the bucket really contains. Every operation has a
+/// key of its own.
 async fn nothing_untrue(
     ctx: &CoreContext,
     trouble: Trouble,
@@ -128,7 +137,7 @@ async fn nothing_untrue(
     let case = format!("{trouble:?}, {often:?}, {max_retries} retries");
     let bucket = StubBucket::new("bucket");
     let stored = |key: &str| bucket.object(&format!("prefix/{key}"));
-    for key in ["held", "kept", "replaced", "logged", "removed"] {
+    for key in ["held", "source", "kept", "replaced", "logged", "removed"] {
         bucket.insert(&format!("prefix/{key}"), &bytes(key));
     }
     let stub = troubled(&bucket, trouble, often);
@@ -160,11 +169,27 @@ async fn nothing_untrue(
         put("replaced", PutBehaviour::Overwrite),
         put("written", PutBehaviour::Overwrite),
         put("logged", PutBehaviour::OverwriteAndLog),
-        store.copy(ctx, "held", "copied".to_string()),
+        store.copy(ctx, "source", "copied".to_string()),
         store.unlink(ctx, "removed"),
         store.unlink(ctx, "gone"),
     );
     let listed = store.enumerate(ctx, &BlobstoreKeyParam::from(..)).await;
+
+    // No request was sent by two operations. Without retries each is sent
+    // once, apart from the check that the bucket is there, which every
+    // lookup that finds nothing may make.
+    if max_retries == 0 {
+        let mut sent = HashSet::new();
+        for request in stub.requests() {
+            let bucket_check = request.query("max-keys").as_deref() == Some("1");
+            assert!(
+                bucket_check || sent.insert(kind(&request)),
+                "{case}: {} {} was sent twice",
+                request.method,
+                request.target
+            );
+        }
+    }
 
     // A blob that is there is never absent, and never has other bytes.
     let got_held = got_held.map(|data| data.map(|data| data.into_raw_bytes()));
@@ -217,9 +242,9 @@ async fn nothing_untrue(
     }
     // A copy that is reported done is the whole blob.
     match copied {
-        Ok(()) => assert!(stored("copied") == Some(bytes("held")), "{case}: copied"),
+        Ok(()) => assert!(stored("copied") == Some(bytes("source")), "{case}: copied"),
         Err(_) => assert!(
-            stored("copied").is_none() || stored("copied") == Some(bytes("held")),
+            stored("copied").is_none() || stored("copied") == Some(bytes("source")),
             "{case}"
         ),
     }
