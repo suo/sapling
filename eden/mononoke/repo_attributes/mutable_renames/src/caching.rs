@@ -133,6 +133,23 @@ impl CacheHandlers {
     }
 }
 
+/// How long an answer is cached. Adding or deleting a rename does not
+/// invalidate it.
+#[cfg(fbcode_build)]
+const CACHE_TTL: Duration = Duration::from_hours(4);
+/// Short where the cache is each process's own and cannot be told of a
+/// change: a deleted or replaced rename is then gone from every server
+/// within this time, and "no rename" is not cached at all.
+#[cfg(not(fbcode_build))]
+const CACHE_TTL: Duration = Duration::from_mins(1);
+
+fn cache_disposition(found: bool) -> CacheDisposition {
+    if cfg!(not(fbcode_build)) && !found {
+        return CacheDisposition::Ignore;
+    }
+    CacheDisposition::Cache(CacheTtl::Ttl(CACHE_TTL))
+}
+
 #[derive(Clone, Copy, Debug)]
 #[derive(bincode::Encode, bincode::Decode)]
 pub struct HasMutableRename(pub bool);
@@ -180,14 +197,12 @@ impl<'a> EntityStore<HasMutableRename> for CachedHasMutableRename<'a> {
         self.memcache
     }
 
-    fn cache_determinator(&self, _v: &HasMutableRename) -> CacheDisposition {
-        // A cache TTL of 4 hours means that worst case is 8 hours from making
-        // a change to caches all showing it.
-        //
-        // Worst case is we fill memcache just before the change, giving us 4 hours
-        // in memcache, then all tasks fill from memcache just before it expires,
-        // giving us a further 4 hours (8 total) where all tasks have the stale data.
-        CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_hours(4)))
+    fn cache_determinator(&self, v: &HasMutableRename) -> CacheDisposition {
+        // In an internal build a TTL of 4 hours means that worst case is 8
+        // hours from making a change to caches all showing it: memcache is
+        // filled just before the change, and all tasks fill from memcache
+        // just before it expires.
+        cache_disposition(v.0)
     }
 
     caching_ext::impl_singleton_stats!("mutable_renames.presence");
@@ -401,8 +416,8 @@ impl<'a> EntityStore<CachedMutableRenameEntry> for CachedGetMutableRename<'a> {
         self.memcache
     }
 
-    fn cache_determinator(&self, _v: &CachedMutableRenameEntry) -> CacheDisposition {
-        CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_hours(4)))
+    fn cache_determinator(&self, v: &CachedMutableRenameEntry) -> CacheDisposition {
+        cache_disposition(v.0.is_some())
     }
 
     caching_ext::impl_singleton_stats!("mutable_renames.get_rename");
@@ -526,8 +541,8 @@ impl<'a> EntityStore<ChangesetIdSet> for CachedGetCsIdsWithRename<'a> {
         self.memcache
     }
 
-    fn cache_determinator(&self, _v: &ChangesetIdSet) -> CacheDisposition {
-        CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_hours(4)))
+    fn cache_determinator(&self, v: &ChangesetIdSet) -> CacheDisposition {
+        cache_disposition(!v.set.is_empty())
     }
 
     caching_ext::impl_singleton_stats!("mutable_renames.get_cs_ids_with_rename");

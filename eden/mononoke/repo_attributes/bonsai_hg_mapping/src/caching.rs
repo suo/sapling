@@ -353,3 +353,25 @@ impl KeyedEntityStore<HgChangesetId, BonsaiHgMappingCacheEntry> for CacheRequest
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use mercurial_types_mocks::nodehash::ONES_CSID as ONES_HG_CSID;
+    use mononoke_macros::mononoke;
+    use mononoke_types_mocks::changesetid::ONES_CSID;
+
+    use super::*;
+
+    #[mononoke::test]
+    fn cache_keys_are_per_repository() {
+        for key in [
+            BonsaiOrHgChangesetId::Bonsai(ONES_CSID),
+            BonsaiOrHgChangesetId::Hg(ONES_HG_CSID),
+        ] {
+            assert_ne!(
+                get_cache_key(RepositoryId::new(0), &key),
+                get_cache_key(RepositoryId::new(1), &key),
+            );
+        }
+    }
+}

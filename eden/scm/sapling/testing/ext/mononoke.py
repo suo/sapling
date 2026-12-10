@@ -1905,7 +1905,8 @@ def setup_environment_variables(stderr: BinaryIO, fs: ShellFS, env: Env) -> int:
         )
 
         env.setenv("MONONOKE_INTEGRATION_TEST_DISABLE_SR", "true")
-    else:
+    elif not env.getenv("MONONOKE_TEST_LOCAL_CACHE"):
+        # Open source builds cache in process memory, and only when asked to.
         env.setenv("DISABLE_LOCAL_CACHE", "1")
 
     # Setting up proxy and client identity types and data
