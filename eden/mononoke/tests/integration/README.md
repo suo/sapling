@@ -140,6 +140,17 @@ And run the tests:
 python3 ./build/fbcode_builder/getdeps.py test --allow-system-packages --no-facebook-internal --src-dir=. mononoke_integration
 ```
 
+# Running tests on another blobstore
+
+A test picks its blobstore with the first argument of `setup_common_config`
+(`blob_sqlite`, `blob_files` or `object_store`). Tests that name none use
+`blob_sqlite`; set `DEFAULT_REPOTYPE` in the environment of the run to give
+them another one, for example `DEFAULT_REPOTYPE=object_store`. Tests that
+inspect the files of another blobstore are expected to fail in such a run,
+and so are tests that switch blob TTLs on: an object store has no blob expiry.
+The function that reads these settings is part of the Sapling client the
+tests run with, so the client has to be built from a checkout that has them.
+
 # How it works
 
 To avoid full rebuilds whenever you make a change, the test runner takes a few

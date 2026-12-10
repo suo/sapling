@@ -74,6 +74,33 @@ pub(crate) struct Args {
     /// the test client identities use every workspace
     #[arg(long)]
     pub(crate) no_commit_cloud_allow_list: bool,
+    /// Keep blobs in an object store instead of local files:
+    /// gs://bucket/prefix, s3://bucket/prefix or file:///directory
+    #[arg(long)]
+    pub(crate) blobstore_url: Option<String>,
+    /// Endpoint of the object store, for an emulator or a compatible service
+    #[arg(long, requires = "blobstore_url")]
+    pub(crate) blobstore_endpoint: Option<String>,
+    /// Region of the object store's bucket (s3:// only)
+    #[arg(long, requires = "blobstore_url")]
+    pub(crate) blobstore_region: Option<String>,
+    /// Send unsigned requests to the object store
+    #[arg(long, requires = "blobstore_url")]
+    pub(crate) blobstore_anonymous: bool,
+}
+
+impl Args {
+    fn blob_storage(&self) -> config::BlobStorage {
+        match &self.blobstore_url {
+            Some(url) => config::BlobStorage::ObjectStore {
+                url: url.clone(),
+                endpoint: self.blobstore_endpoint.clone(),
+                region: self.blobstore_region.clone(),
+                anonymous: self.blobstore_anonymous,
+            },
+            None => config::BlobStorage::Files,
+        }
+    }
 }
 
 /// Fill inputs the caller left unset from the environment, as a test
@@ -375,9 +402,9 @@ fn create_layout(dir: &Path) -> Result<()> {
 
 /// The Deployment (no repos yet) under the `--config` root, plus the
 /// ancillary configerator files the servers read by path.
-fn write_config(dir: &Path, deployment: &str) -> Result<()> {
+fn write_config(dir: &Path, deployment: &str, storage: &config::BlobStorage) -> Result<()> {
     let cfgr = dir.join("configerator");
-    let deployment_config = config::empty_deployment(dir, deployment);
+    let deployment_config = config::empty_deployment_with_storage(dir, deployment, storage);
     config::validate(&deployment_config, &[])?;
     config::write_json_atomic(
         &config::deployment_path(&dir.join("config"), deployment),
@@ -485,7 +512,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     });
 
     create_layout(&dir)?;
-    write_config(&dir, &deployment)?;
+    write_config(&dir, &deployment, &args.blob_storage())?;
     let certs_src = args
         .certs_dir
         .or_else(|| find_checkout_file("eden/mononoke/tests/integration/certs/facebook"))

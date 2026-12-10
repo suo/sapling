@@ -16,6 +16,7 @@ use anyhow::bail;
 use blobstore::Blobstore;
 use blobstore::BlobstoreEnumerableWithExpiry;
 use blobstore::BlobstoreEnumerableWithUnlink;
+use blobstore::CountedBlobstore;
 use blobstore::DEFAULT_PUT_BEHAVIOUR;
 use blobstore::DisabledBlob;
 use blobstore::PutBehaviour;
@@ -49,6 +50,8 @@ use multiplexedblob::SrubWriteOnly;
 use multiplexedblob_wal::Scuba as WalScuba;
 use multiplexedblob_wal::WalMultiplexedBlobstore;
 use multiplexedblob_wal::scrub::WalScrubBlobstore;
+use objectstoreblob::ObjectStoreBlob;
+use objectstoreblob::ObjectStoreOptions;
 use packblob::PackBlob;
 use packblob::PackOptions;
 use readonlyblob::ReadOnlyBlobstore;
@@ -387,6 +390,42 @@ async fn make_files_blobstore(
     }
 }
 
+/// Open an object store and check that it is there. With `writable` the
+/// check also writes a scratch object; otherwise that waits for the first
+/// write, so that a read-only process writes nothing.
+async fn make_objectstore_blobstore(
+    blobconfig: BlobConfig,
+    blobstore_options: &BlobstoreOptions,
+    writable: bool,
+) -> Result<CountedBlobstore<ObjectStoreBlob>, Error> {
+    if let BlobConfig::ObjectStore {
+        url,
+        endpoint,
+        region,
+        anonymous,
+        num_concurrent_operations,
+        request_timeout,
+        max_retries,
+    } = blobconfig
+    {
+        let options = ObjectStoreOptions {
+            endpoint,
+            region,
+            anonymous,
+            num_concurrent_operations,
+            request_timeout,
+            max_retries,
+            list_page_size: None,
+            queue_timeout: None,
+        };
+        ObjectStoreBlob::open(&url, options, blobstore_options.put_behaviour, writable)
+            .await
+            .context("Error while opening state for blob store")
+    } else {
+        bail!("Not an object store blobstore")
+    }
+}
+
 async fn make_physical_blobstore_unlink_ops<'a>(
     fb: FacebookInit,
     blobconfig: BlobConfig,
@@ -415,6 +454,12 @@ async fn make_physical_blobstore_unlink_ops<'a>(
         Files { .. } => make_files_blobstore(blobconfig, blobstore_options)
             .await
             .map(|store| Arc::new(store) as Arc<dyn Blobstore>),
+        ObjectStore { .. } => {
+            make_objectstore_blobstore(blobconfig, blobstore_options, !readonly_storage.0)
+                .watched()
+                .await
+                .map(|store| Arc::new(store) as Arc<dyn Blobstore>)
+        }
         AwsS3 {
             bucket,
             region,
@@ -475,7 +520,24 @@ pub async fn raw_blobstore_enumerable_with_unlink<'a>(
         Files { .. } => make_files_blobstore(blobconfig, blobstore_options)
             .await
             .map(|store| Arc::new(store) as Arc<dyn BlobstoreEnumerableWithUnlink>),
+        // Whether this process may write is not known here.
+        ObjectStore { .. } => make_objectstore_blobstore(blobconfig, blobstore_options, false)
+            .watched()
+            .await
+            .map(|store| Arc::new(store) as Arc<dyn BlobstoreEnumerableWithUnlink>),
         _ => bail!("Not a physical blobstore that supports unlink + keysource"),
+    }
+}
+
+/// Whether the blobstore can expire blobs by itself, that is whether
+/// `make_blobstore_enumerable_with_expiry` can build it. One that cannot is
+/// built with `make_blobstore_enumerable_with_unlink`.
+pub fn blobstore_offers_expiry(blobconfig: &BlobConfig) -> bool {
+    use BlobConfig::*;
+    match blobconfig {
+        Pack { blobconfig, .. } => blobstore_offers_expiry(blobconfig),
+        Manifold { .. } | ManifoldWithTtl { .. } | Files { .. } => true,
+        _ => false,
     }
 }
 
@@ -521,6 +583,9 @@ pub async fn raw_blobstore_enumerable_with_expiry<'a>(
         Files { .. } => make_files_blobstore(blobconfig, blobstore_options)
             .await
             .map(|store| Arc::new(store) as Arc<dyn BlobstoreEnumerableWithExpiry>),
+        ObjectStore { .. } => bail!(
+            "An object store blobstore has no blob expiry: build it with unlink and enumeration only"
+        ),
         _ => bail!("Not a physical blobstore that supports unlink + keysource"),
     }
 }
@@ -551,7 +616,8 @@ pub fn make_blobstore<'a>(
             | Mysql { .. }
             | Manifold { .. }
             | ManifoldWithTtl { .. }
-            | Files { .. } => make_physical_blobstore_unlink_ops(
+            | Files { .. }
+            | ObjectStore { .. } => make_physical_blobstore_unlink_ops(
                 fb,
                 blobconfig,
                 readonly_storage,
@@ -853,12 +919,15 @@ async fn setup_inner_blobstores<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::path::Path;
 
     use blobstore::BlobstoreBytes;
+    use blobstore::BlobstoreKeyParam;
     use context::CoreContext;
     use fbinit::FacebookInit;
     use metaconfig_types::LocalDatabaseConfig;
+    use metaconfig_types::PackFormat;
     use mononoke_macros::mononoke;
 
     use super::*;
@@ -883,35 +952,199 @@ mod tests {
         }
     }
 
-    async fn make(
-        fb: FacebookInit,
-        dir: &Path,
-        readonly: bool,
-    ) -> Result<Arc<dyn Blobstore>, Error> {
-        let (_source, config_store) = sqlblob::get_test_config_store();
-        let options = BlobstoreOptions::new(
+    fn blobstore_options(
+        throttle_options: ThrottleOptions,
+        put_behaviour: PutBehaviour,
+    ) -> BlobstoreOptions {
+        BlobstoreOptions::new(
             ChaosOptions::new(None, None),
             DelayOptions::default(),
-            ThrottleOptions::default(),
+            throttle_options,
             #[cfg(fbcode_build)]
             ManifoldOptions::default(),
             PackOptions::default(),
             CachelibBlobstoreOptions::default(),
-            Some(PutBehaviour::Overwrite),
+            Some(put_behaviour),
             MysqlOptions::default(),
-        );
+        )
+    }
+
+    async fn make_with(
+        fb: FacebookInit,
+        config: BlobConfig,
+        readonly: bool,
+        options: &BlobstoreOptions,
+    ) -> Result<Arc<dyn Blobstore>, Error> {
+        let (_source, config_store) = sqlblob::get_test_config_store();
         make_blobstore(
             fb,
-            multiplex_config(dir),
+            config,
             &MysqlOptions::default(),
             ReadOnlyStorage(readonly),
-            &options,
+            options,
             &config_store,
             &multiplexedblob::scrub::default_scrub_handler(),
             None,
             None,
         )
         .await
+    }
+
+    async fn make(
+        fb: FacebookInit,
+        dir: &Path,
+        readonly: bool,
+    ) -> Result<Arc<dyn Blobstore>, Error> {
+        let options = blobstore_options(ThrottleOptions::default(), PutBehaviour::Overwrite);
+        make_with(fb, multiplex_config(dir), readonly, &options).await
+    }
+
+    fn object_store_config(url: String) -> BlobConfig {
+        BlobConfig::ObjectStore {
+            url,
+            endpoint: None,
+            region: None,
+            anonymous: false,
+            num_concurrent_operations: Some(4),
+            request_timeout: None,
+            max_retries: None,
+        }
+    }
+
+    /// An object store reached the way a production one is: zstd pack,
+    /// logging and a one-component multiplex, with throttling switched on.
+    #[mononoke::fbinit_test]
+    async fn object_store_under_wrappers(fb: FacebookInit) -> Result<(), Error> {
+        let ctx = CoreContext::test_mock(fb);
+        let dir = tempfile::TempDir::new()?;
+        let leaf = object_store_config(format!("file://{}", dir.path().join("objects").display()));
+        let packed = BlobConfig::Pack {
+            blobconfig: Box::new(leaf.clone()),
+            pack_config: Some(PackConfig {
+                put_format: PackFormat::ZstdIndividual(3),
+            }),
+        };
+        let config = BlobConfig::MultiplexedWal {
+            multiplex_id: MultiplexId::new(1),
+            blobstores: vec![(
+                BlobstoreId::new(0),
+                MultiplexedStoreType::Normal,
+                BlobConfig::Logging {
+                    blobconfig: Box::new(packed.clone()),
+                    scuba_table: None,
+                    scuba_sample_rate: NonZeroU64::new(1).unwrap(),
+                },
+            )],
+            write_quorum: 1,
+            queue_db: ShardedDatabaseConfig::Local(LocalDatabaseConfig {
+                path: dir.path().join("queue"),
+            }),
+            inner_blobstores_scuba_table: None,
+            multiplex_scuba_table: None,
+            scuba_sample_rate: NonZeroU64::new(1).unwrap(),
+        };
+        let throttle = ThrottleOptions {
+            read_qps: NonZeroU32::new(10_000),
+            write_qps: NonZeroU32::new(10_000),
+            ..Default::default()
+        };
+        let options = blobstore_options(throttle, PutBehaviour::IfAbsent);
+
+        let store = make_with(fb, config.clone(), false, &options).await?;
+        let value = BlobstoreBytes::from_bytes(vec![b'a'; 100_000]);
+        store.put(&ctx, "key".to_string(), value.clone()).await?;
+        assert_eq!(
+            store.get(&ctx, "key").await?.map(|data| data.into_bytes()),
+            Some(value.clone())
+        );
+        assert!(store.is_present(&ctx, "key").await?.fail_if_unsure()?);
+        assert!(store.get(&ctx, "missing").await?.is_none());
+
+        // The leaf holds the packed form under the pack key.
+        let raw = make_with(fb, leaf.clone(), false, &options).await?;
+        assert!(raw.get(&ctx, "key").await?.is_none());
+        let stored = raw.get(&ctx, "key.pack").await?.expect("packed blob");
+        assert!(stored.len() < value.len(), "the stored form is compressed");
+
+        // A second instance over the same directory sees the blob, and
+        // read-only storage refuses writes.
+        let readonly = make_with(fb, config, true, &options).await?;
+        assert_eq!(
+            readonly
+                .get(&ctx, "key")
+                .await?
+                .map(|data| data.into_bytes()),
+            Some(value)
+        );
+        assert!(
+            readonly
+                .put(&ctx, "key2".to_string(), BlobstoreBytes::from_bytes("v"))
+                .await
+                .is_err()
+        );
+
+        // An object store has no blob expiry and is not offered as if it had.
+        assert!(!blobstore_offers_expiry(&leaf));
+        assert!(!blobstore_offers_expiry(&packed));
+        assert!(blobstore_offers_expiry(&BlobConfig::Files {
+            path: dir.path().join("files"),
+        }));
+        let with_expiry = make_blobstore_enumerable_with_expiry(fb, packed.clone(), &options).await;
+        let refusal = format!("{:#}", with_expiry.expect_err("no expiry on offer"));
+        assert!(refusal.contains("has no blob expiry"), "{refusal}");
+
+        // Enumeration and unlink through the pack wrapper, as ephemeral
+        // storage uses them.
+        let with_unlink = make_blobstore_enumerable_with_unlink(fb, packed, &options).await?;
+        with_unlink
+            .put(
+                &ctx,
+                "eph1.key".to_string(),
+                BlobstoreBytes::from_bytes("v"),
+            )
+            .await?;
+        let everything = BlobstoreKeyParam::from(..);
+        let listed = with_unlink.enumerate(&ctx, &everything).await?;
+        assert_eq!(
+            listed.keys,
+            ["key".to_string(), "eph1.key".to_string()]
+                .into_iter()
+                .collect()
+        );
+        assert!(listed.next_token.is_none());
+        let bubble = BlobstoreKeyParam::from("eph1.".to_string()..="eph1.\u{10ffff}".to_string());
+        let listed = with_unlink.enumerate(&ctx, &bubble).await?;
+        assert_eq!(listed.keys, ["eph1.key".to_string()].into_iter().collect());
+        with_unlink.unlink(&ctx, "eph1.key").await?;
+        assert!(with_unlink.unlink(&ctx, "eph1.key").await.is_err());
+        Ok(())
+    }
+
+    /// A store that cannot be reached is an error when the blobstore is
+    /// made, not when the first blob is asked for.
+    #[mononoke::fbinit_test]
+    async fn object_store_that_does_not_answer_fails_when_made(
+        fb: FacebookInit,
+    ) -> Result<(), Error> {
+        let options = blobstore_options(ThrottleOptions::default(), PutBehaviour::IfAbsent);
+        // Nothing listens on this loopback port.
+        let config = BlobConfig::ObjectStore {
+            url: "s3://bucket/prefix".to_string(),
+            endpoint: Some("http://127.0.0.1:9".to_string()),
+            region: Some("us-east-1".to_string()),
+            anonymous: true,
+            num_concurrent_operations: None,
+            request_timeout: Some(Duration::from_secs(5)),
+            max_retries: Some(0),
+        };
+        for readonly in [false, true] {
+            let made = make_with(fb, config.clone(), readonly, &options).await;
+            let error = format!("{:#}", made.expect_err("the store is unreachable"));
+            assert!(error.contains("cannot be listed"), "{error}");
+        }
+        let unlink = make_blobstore_enumerable_with_unlink(fb, config, &options).await;
+        assert!(unlink.is_err());
+        Ok(())
     }
 
     #[mononoke::fbinit_test]

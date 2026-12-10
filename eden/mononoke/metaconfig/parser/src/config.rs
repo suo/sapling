@@ -2718,6 +2718,126 @@ mod test {
     }
 
     #[mononoke::test]
+    fn test_object_store_blobstore() {
+        const STORAGE: &str = r#"
+        [object_storage.metadata.local]
+        local_db_path = "/tmp/test"
+
+        [object_storage.blobstore.object_store]
+        url = "gs://bucket/prefix"
+        num_concurrent_operations = 64
+        request_timeout_ms = 30000
+        max_retries = 5
+
+        [object_storage.mutable_blobstore.object_store]
+        url = "s3://bucket/mutable"
+        endpoint = "http://localhost:9000"
+        region = "us-east-1"
+        anonymous = true
+        "#;
+
+        const REPO: &str = r#"
+        storage_config = "object_storage"
+        "#;
+
+        const REPO_DEF: &str = r#"
+        repo_id = 123
+        repo_name = "test"
+        repo_config = "test"
+        "#;
+
+        const COMMON: &str = r#"
+        [redaction_config]
+        blobstore = "object_storage"
+        redaction_sets_location = "loc"
+
+        [internal_identity]
+        identity_type = "SERVICE_IDENTITY"
+        identity_data = "internal"
+        "#;
+
+        let paths = btreemap! {
+            "common/storage.toml" => STORAGE,
+            "common/common.toml" => COMMON,
+            "repos/test/server.toml" => REPO,
+            "repo_definitions/test/server.toml" => REPO_DEF,
+        };
+        let res = load_test_configs(&paths).expect("Read configs failed");
+        let storage = &res.repos["test"].config.storage_config;
+
+        assert_eq!(
+            storage.blobstore,
+            BlobConfig::ObjectStore {
+                url: "gs://bucket/prefix".to_string(),
+                endpoint: None,
+                region: None,
+                anonymous: false,
+                num_concurrent_operations: Some(64),
+                request_timeout: Some(Duration::from_secs(30)),
+                max_retries: Some(5),
+            }
+        );
+        assert!(!storage.blobstore.is_local());
+        assert_eq!(
+            storage.mutable_blobstore,
+            BlobConfig::ObjectStore {
+                url: "s3://bucket/mutable".to_string(),
+                endpoint: Some("http://localhost:9000".to_string()),
+                region: Some("us-east-1".to_string()),
+                anonymous: true,
+                num_concurrent_operations: None,
+                request_timeout: None,
+                max_retries: None,
+            }
+        );
+        assert!(
+            BlobConfig::ObjectStore {
+                url: "file:///tmp/blobs".to_string(),
+                endpoint: None,
+                region: None,
+                anonymous: false,
+                num_concurrent_operations: None,
+                request_timeout: None,
+                max_retries: None,
+            }
+            .is_local()
+        );
+
+        // Limits that cannot work are refused when the config is read.
+        for (setting, replacement, message) in [
+            (
+                "request_timeout_ms = 30000",
+                "request_timeout_ms = 0",
+                "request_timeout_ms",
+            ),
+            (
+                "request_timeout_ms = 30000",
+                "request_timeout_ms = -5",
+                "request_timeout_ms",
+            ),
+            (
+                "num_concurrent_operations = 64",
+                "num_concurrent_operations = 0",
+                "num_concurrent_operations",
+            ),
+        ] {
+            let storage = STORAGE.replace(setting, replacement);
+            let paths = btreemap! {
+                "common/storage.toml" => storage.as_str(),
+                "common/common.toml" => COMMON,
+                "repos/test/server.toml" => REPO,
+                "repo_definitions/test/server.toml" => REPO_DEF,
+            };
+            let error = load_test_configs(&paths).expect_err("a bad limit was accepted");
+            let expected = format!("object_store {message} must be larger than zero");
+            assert!(
+                format!("{error:#}").contains(&expected),
+                "{replacement}: {error:#}"
+            );
+        }
+    }
+
+    #[mononoke::test]
     fn test_tier_manifest_and_repo_config_handles() {
         use cached_config::ModificationTime;
 

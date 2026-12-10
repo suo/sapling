@@ -851,7 +851,9 @@ def setup_mononoke_config(
     fs.chdir(env.getenv("TESTTMP"))
 
     fs.mkdir("mononoke-config")
-    repotype = "blob_sqlite"
+    # DEFAULT_REPOTYPE points every test that names no storage type at
+    # another one, so a whole run can use a different blobstore.
+    repotype = env.getenv("DEFAULT_REPOTYPE") or "blob_sqlite"
     if len(args) > 0:
         repotype = args.pop(0)
     env.setenv("REPOTYPE", repotype)
@@ -1707,6 +1709,26 @@ def setup_mononoke_storage_config(
     return 0
 
 
+def _leaf_blobstore(underlying_storage: str, path: str) -> str:
+    """The TOML entry for one physical blobstore rooted at `path`.
+
+    `object_store` selects the URL-configured blobstore in its local-file
+    form; every other storage type takes the path as is.
+    """
+    if underlying_storage == "object_store":
+        return f'object_store = {{ url = "file://{path}" }}'
+    return f'{underlying_storage} = {{ path = "{path}" }}'
+
+
+def _make_blobstore_dir(fs: ShellFS, underlying_storage: str, path: str) -> None:
+    """Create the directory a physical blobstore rooted at `path` expects."""
+    if underlying_storage == "object_store":
+        # The object store lays out its own directory.
+        fs.mkdir(path)
+    else:
+        fs.mkdir(f"{path}/blobs")
+
+
 def _generate_storage_config(
     underlying_storage: str,
     blobstore_name: str,
@@ -1758,19 +1780,20 @@ components = [
 """
 
     for i in range(int(multiplexed) + 1):
-        fs.mkdir(f"{blobstore_path}/{i}/blobs")
+        _make_blobstore_dir(fs, underlying_storage, f"{blobstore_path}/{i}")
 
+        leaf = _leaf_blobstore(underlying_storage, f"{blobstore_path}/{i}")
         if env.getenv("PACK_BLOB") and i <= int(env.getenv("PACK_BLOB")):
-            config += f'  {{ blobstore_id = {i}, blobstore = {{ pack = {{ blobstore = {{ {underlying_storage} = {{ path = "{blobstore_path}/{i}" }} }} }} }} }},\n'
+            config += f"  {{ blobstore_id = {i}, blobstore = {{ pack = {{ blobstore = {{ {leaf} }} }} }} }},\n"
         else:
-            config += f'  {{ blobstore_id = {i}, blobstore = {{ {underlying_storage} = {{ path = "{blobstore_path}/{i}" }} }} }},\n'
+            config += f"  {{ blobstore_id = {i}, blobstore = {{ {leaf} }} }},\n"
 
     config += "]\n"
 
     # Add mutable blobstore config
     config += f"""
     [{blobstore_name}.mutable_blobstore]
-      {underlying_storage} = {{ path = "{blobstore_path}/mutable" }}\n
+      {_leaf_blobstore(underlying_storage, f"{blobstore_path}/mutable")}\n
     """
     return config
 
@@ -1783,7 +1806,7 @@ def _generate_standard_config(
     stderr: BinaryIO,
     env: Env,
 ) -> str:
-    fs.mkdir(f"{blobstore_path}/blobs")
+    _make_blobstore_dir(fs, underlying_storage, blobstore_path)
 
     bubble_deletion_mode = env.getenv("BUBBLE_DELETION_MODE", "0")
     bubble_lifespan_secs = env.getenv("BUBBLE_LIFESPAN_SECS", "1000")
@@ -1792,13 +1815,20 @@ def _generate_standard_config(
     ephem_db_cfg = ephemeral_db_config(
         [f"{blobstore_name}.ephemeral_blobstore"], stderr, env
     )
+    leaf = _leaf_blobstore(underlying_storage, blobstore_path)
+    # Ephemeral blobs live in files unless the object store is under test.
+    ephemeral_leaf = (
+        leaf
+        if underlying_storage == "object_store"
+        else _leaf_blobstore("blob_files", blobstore_path)
+    )
 
     config = f"""{db_config([blobstore_name], stderr, env)}
 [{blobstore_name}.ephemeral_blobstore]
 initial_bubble_lifespan_secs = {bubble_lifespan_secs}
 bubble_expiration_grace_secs = {bubble_expiration_secs}
 bubble_deletion_mode = {bubble_deletion_mode}
-blobstore = {{ blob_files = {{ path = "{blobstore_path}" }} }}
+blobstore = {{ {ephemeral_leaf} }}
 
 {ephem_db_cfg}
 
@@ -1806,14 +1836,14 @@ blobstore = {{ blob_files = {{ path = "{blobstore_path}" }} }}
 """
 
     if env.getenv("PACK_BLOB"):
-        config += f'  pack = {{ blobstore = {{ {underlying_storage} = {{ path = "{blobstore_path}" }} }} }}\n'
+        config += f"  pack = {{ blobstore = {{ {leaf} }} }}\n"
     else:
-        config += f'  {underlying_storage} = {{ path = "{blobstore_path}" }}\n'
+        config += f"  {leaf}\n"
 
     # Add mutable blobstore config
     config += f"""
     [{blobstore_name}.mutable_blobstore]
-      {underlying_storage} = {{ path = "{blobstore_path}" }}\n
+      {leaf}\n
     """
 
     return config
