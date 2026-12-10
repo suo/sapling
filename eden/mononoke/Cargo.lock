@@ -4038,6 +4038,7 @@ dependencies = [
  "panichandler",
  "scribe_ext",
  "scuba_ext",
+ "serde_json",
  "tracing",
  "tracing-glog",
  "tracing-log",

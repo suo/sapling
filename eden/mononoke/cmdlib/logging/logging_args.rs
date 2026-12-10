@@ -31,6 +31,7 @@ use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::fmt::FormatEvent;
 use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::fmt::FormattedFields;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
@@ -73,6 +74,19 @@ pub struct LoggingArgs {
     // for example `--with-dynamic-observability=true`.
     #[clap(long, default_value_t = false, value_name = "BOOL", action = ArgAction::Set)]
     pub with_dynamic_observability: bool,
+
+    /// Format of the process log on stderr: glog-style text lines, or one
+    /// JSON object per line
+    #[cfg(not(fbcode_build))]
+    #[clap(long, value_enum, default_value_t = LogFormat::Glog, conflicts_with = "tracing_test_format")]
+    pub log_format: LogFormat,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[clap(rename_all = "lower")]
+pub enum LogFormat {
+    Glog,
+    Json,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -93,6 +107,17 @@ const GLOG_FORMAT_LEVEL_CHARS: FormatLevelChars = FormatLevelChars {
 };
 
 impl LoggingArgs {
+    fn log_format(&self) -> LogFormat {
+        #[cfg(not(fbcode_build))]
+        {
+            self.log_format
+        }
+        #[cfg(fbcode_build)]
+        {
+            LogFormat::Glog
+        }
+    }
+
     fn setup_panic_handler(&self) {
         // Set the panic handler up here. Not really relevant to logger other than it emits output
         // when things go wrong. This writes directly to stderr as coredumper expects.
@@ -212,6 +237,14 @@ impl LoggingArgs {
                 subscriber,
                 artillery_http_ext::tracing_layer(fb),
             ))?;
+        } else if self.log_format() == LogFormat::Json {
+            let log_layer = json_layer(std::io::stderr).with_filter(filter);
+
+            let subscriber = tracing_subscriber::registry().with(log_layer);
+            tracing::dispatcher::set_global_default(dispatch_with_optional_layer(
+                subscriber,
+                artillery_http_ext::tracing_layer(fb),
+            ))?;
         } else {
             let event_format = Glog::default()
                 .with_timer(tracing_glog::LocalTime::default())
@@ -256,6 +289,22 @@ impl LoggingArgs {
     pub fn setup_logging(&self, fb: FacebookInit) -> Result<()> {
         self.setup_tracing(fb)
     }
+}
+
+/// One JSON object per line: `timestamp` (RFC 3339, UTC), `level`, `target`,
+/// the event's fields with its text as `message`, and the fields of the
+/// span it happened in as `span`.
+fn json_layer<S, W>(writer: W) -> impl Layer<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'a> MakeWriter<'a> + 'static,
+{
+    tracing_subscriber::fmt::layer()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_writer(writer)
 }
 
 /// Adds `layer` only when present; a `None` layer breaks the per-layer filtering beneath it.
@@ -316,6 +365,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -339,6 +389,74 @@ mod tests {
         let cli = TestCli::try_parse_from(["test", "--log-level", "INFO", "--log-level", "OFF"])
             .expect("repeated --log-level should parse");
         assert_eq!(cli.logging.log_level.as_deref(), Some("OFF"));
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[mononoke::test]
+    fn log_format_defaults_to_glog() {
+        let cli = TestCli::try_parse_from(["test"]).expect("no flags should parse");
+        assert_eq!(cli.logging.log_format(), LogFormat::Glog);
+        let cli = TestCli::try_parse_from(["test", "--log-format", "json"])
+            .expect("--log-format json should parse");
+        assert_eq!(cli.logging.log_format(), LogFormat::Json);
+        assert!(TestCli::try_parse_from(["test", "--log-format", "xml"]).is_err());
+        assert!(
+            TestCli::try_parse_from(["test", "--log-format", "json", "--tracing-test-format"])
+                .is_err()
+        );
+    }
+
+    /// Held by tests that install a dispatcher: one that is live on another
+    /// thread changes which callsites tracing considers enabled.
+    static DISPATCHER_TESTS: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("poisoned lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[mononoke::test]
+    fn json_format_writes_one_object_per_line() {
+        let _guard = DISPATCHER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::registry().with(json_layer(move || writer.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("plain message");
+            let span = tracing::info_span!("request", repo = "repo\"with\nnewline");
+            let _guard = span.enter();
+            tracing::warn!(attempt = 2, "multi\nline \"quoted\" message");
+        });
+
+        let output = String::from_utf8(captured.0.lock().expect("poisoned lock").clone())
+            .expect("log output is UTF-8");
+        let lines: Vec<serde_json::Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each line is a JSON object"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{output}");
+        assert_eq!(lines[0]["level"], "INFO");
+        assert_eq!(lines[0]["message"], "plain message");
+        assert!(lines[0]["target"].is_string());
+        let timestamp = lines[0]["timestamp"].as_str().expect("timestamp");
+        assert!(
+            timestamp.ends_with('Z') && timestamp.contains('T'),
+            "{timestamp}"
+        );
+        assert_eq!(lines[1]["level"], "WARN");
+        assert_eq!(lines[1]["message"], "multi\nline \"quoted\" message");
+        assert_eq!(lines[1]["attempt"], 2);
+        assert_eq!(lines[1]["span"]["name"], "request");
+        assert_eq!(lines[1]["span"]["repo"], "repo\"with\nnewline");
     }
 
     #[mononoke::test]
@@ -379,6 +497,7 @@ mod tests {
 
     #[mononoke::fbinit_test]
     fn optional_layer_preserves_log_filtering(fb: FacebookInit) {
+        let _guard = DISPATCHER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(check_then_warn_twice(None), (false, 2));
         assert_eq!(
             check_then_warn_twice(artillery_http_ext::tracing_layer(fb)),
