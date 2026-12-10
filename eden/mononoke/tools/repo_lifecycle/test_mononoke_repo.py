@@ -572,6 +572,82 @@ class SecretsTest(TempDirTest):
             self.assertNotIn("u:pw", text)
 
 
+class PasswordTest(TempDirTest):
+    """Fetching from a server that asks for a password."""
+
+    def serve(self, directory: Path, user: str, password: str):
+        import base64
+        import functools
+        import http.server
+        import threading
+
+        wanted = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+        seen = []
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen.append(self.headers.get("Authorization"))
+                if self.headers.get("Authorization") != wanted:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="test"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                super().do_GET()
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        handler = functools.partial(Handler, directory=str(directory))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"127.0.0.1:{server.server_address[1]}", seen
+
+    def test_the_password_reaches_the_server_and_nothing_else(self) -> None:
+        source = self.make_repo("source")
+        served = self.tmp / "served"
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(source), str(served / "repo.git")],
+            check=True,
+        )
+        self.git(served / "repo.git", "update-server-info")
+        host, seen = self.serve(served, "ci-user", "SECRETPW123")
+        self.runner.secrets.add("SECRETPW123")
+        cases = {
+            "file": GitAccess(
+                "SOURCE", f"http://{host}/repo.git", "ci-user", "SECRETPW123"
+            ),
+            "url": GitAccess("SOURCE", f"http://ci-user:SECRETPW123@{host}/repo.git"),
+        }
+        for name, access in cases.items():
+            mirror = self.tmp / f"mirror-{name}.git"
+            _, head = mononoke_repo.fetch_source(
+                self.runner, access, mirror, mononoke_repo.DEFAULT_REFSPECS
+            )
+            self.assertEqual(head, "refs/heads/trunk")
+            self.assertEqual(len(mononoke_repo.list_refs(self.runner, mirror)), 4)
+            self.assertEqual(
+                self.git(mirror, "config", "remote.origin.url"),
+                f"http://{host}/repo.git",
+            )
+        self.assertIn(None, seen, "git asks for the password only when the server does")
+        wrong = GitAccess(
+            "SOURCE", f"http://{host}/repo.git", "ci-user", "not-the-password"
+        )
+        self.runner.secrets.add("not-the-password")
+        with self.assertRaises(Failure):
+            mononoke_repo.fetch_source(
+                self.runner, wrong, self.tmp / "m.git", mononoke_repo.DEFAULT_REFSPECS
+            )
+        for path in self.tmp.rglob("*"):
+            if path.is_file() and served not in path.parents:
+                text = path.read_text(errors="replace")
+                self.assertNotIn("SECRETPW123", text, path)
+                self.assertNotIn("not-the-password", text, path)
+
+
 class RunnerInputTest(TempDirTest):
     def test_stdin_and_merged_output(self) -> None:
         code, out = self.runner.run(
