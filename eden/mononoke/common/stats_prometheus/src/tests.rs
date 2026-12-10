@@ -637,49 +637,242 @@ fn stats_cannot_take_the_backend_own_names() {
 }
 
 #[mononoke::test]
-fn series_limit_stops_exporting_but_not_recording() {
+fn every_line_counts_towards_the_limit() {
     let registry = Registry::new();
-    registry.set_max_series(3);
     let manager = manager(&registry);
-    for repo in 0..10 {
+    manager.create_counter("n.counter").increment_value(1);
+    assert_eq!(registry.series(), 1);
+    manager.create_timeseries("n.sum", &[Sum], &[]).add_value(1);
+    assert_eq!(registry.series(), 2);
+    manager
+        .create_timeseries("n.avg", &[Average], &[])
+        .add_value(1);
+    assert_eq!(registry.series(), 4);
+    manager
+        .create_quantile_stat("n.quantiles", &[], &[], &[])
+        .add_value(1);
+    assert_eq!(registry.series(), 4 + 31);
+    SingletonCounterHandle::new(registry.clone(), "n.gauge").set(1);
+    assert_eq!(registry.series(), 4 + 31 + 1);
+
+    let mut out = String::new();
+    registry.render(&mut out);
+    let lines = out
+        .lines()
+        .filter(|line| line.starts_with("mononoke_n_"))
+        .count();
+    assert_eq!(lines, registry.series());
+    assert_eq!(
+        sample(&parse_exposition(&out), "mononoke_stats_backend_series"),
+        36.0
+    );
+}
+
+#[mononoke::test]
+fn stats_past_the_limit_are_refused_and_forgotten() {
+    let registry = Registry::new();
+    registry.set_max_series(10);
+    let manager = manager(&registry);
+    for junk in 0..10_000 {
         manager
-            .create_timeseries(&format!("l.{repo}.push"), &[Sum], &[])
+            .create_counter(&format!("junk.{junk}.requests"))
+            .increment_value(1);
+        manager
+            .create_timeseries(&format!("junk.{junk}.bytes"), &[Sum], &[])
+            .add_value(1);
+        manager
+            .create_quantile_stat(&format!("junk.{junk}.ms"), &[], &[], &[])
+            .add_value(1);
+        SingletonCounterHandle::new(registry.clone(), &format!("junk.{junk}.gauge")).set(1);
+    }
+
+    // Ten one-line stats fit; the histograms never do.
+    assert_eq!(registry.series(), 10);
+    assert_eq!(
+        registry.kept_names(),
+        10,
+        "nothing is kept for a refused stat"
+    );
+    assert_eq!(registry.refused(), 40_000 - 10);
+    let mut out = String::new();
+    registry.render(&mut out);
+    let samples = parse_exposition(&out);
+    let exported = out
+        .lines()
+        .filter(|line| line.starts_with("mononoke_junk_"))
+        .count();
+    assert_eq!(exported, 10);
+    assert_eq!(sample(&samples, "mononoke_stats_backend_series"), 10.0);
+    assert_eq!(
+        sample(&samples, "mononoke_stats_backend_refused_stats_total"),
+        39_990.0
+    );
+
+    // A refused stat reads as absent, not as some other stat's value.
+    let late = SingletonCounterHandle::new(registry.clone(), "junk.9999.gauge");
+    late.set(11);
+    late.increment(1);
+    assert_eq!(late.get(), None);
+    assert_eq!(
+        SingletonCounterHandle::new(registry.clone(), "junk.9999.requests").get(),
+        None
+    );
+    assert_eq!(
+        SingletonCounterHandle::new(registry.clone(), "junk.9999.bytes.sum").get(),
+        None
+    );
+
+    // A stat that got in keeps working.
+    manager.create_counter("junk.0.requests").increment_value(1);
+    assert_eq!(
+        sample(&render(&registry), "mononoke_junk_0_requests_total"),
+        2.0
+    );
+    assert_eq!(
+        SingletonCounterHandle::new(registry.clone(), "junk.0.requests").get(),
+        Some(2)
+    );
+}
+
+#[mononoke::test]
+fn repositories_cannot_use_up_the_room_of_other_stats() {
+    let registry = Registry::new();
+    registry.set_max_series(1000);
+    let manager = manager(&registry);
+    // Far more repositories than fit, in several per-repository families.
+    for repo in 0..5_000 {
+        for stat in ["requests", "success", "failure_4xx", "failure_5xx"] {
+            manager
+                .create_timeseries(
+                    &format!("mononoke.lfs.request.junk_{repo}.batch.{stat}"),
+                    &[Rate, Sum],
+                    &[],
+                )
+                .add_value(1);
+        }
+        manager
+            .create_histogram(
+                &format!("mononoke.lfs.request.junk_{repo}.batch_ms"),
+                &[],
+                BucketConfig {
+                    width: 10,
+                    min: 0,
+                    max: 500,
+                },
+                &[],
+            )
             .add_value(1);
     }
-    let late = SingletonCounterHandle::new(registry.clone(), "l.late");
-    late.set(11);
+    assert!(registry.series() <= 500, "{}", registry.series());
+    assert!(registry.series() > 480, "{}", registry.series());
+    let per_repo = registry.series();
+    let kept = registry.kept_names();
+    let refused = registry.refused();
 
-    assert_eq!(registry.series(), 3);
-    assert_eq!(registry.dropped(), 8);
-    let samples = render(&registry);
-    let exported = samples
-        .keys()
-        .filter(|key| key.starts_with("mononoke_l_"))
-        .count();
-    assert_eq!(exported, 3, "{samples:#?}");
-    assert_eq!(sample(&samples, "mononoke_stats_backend_series"), 3.0);
-    assert_eq!(
-        sample(&samples, "mononoke_stats_backend_dropped_series_total"),
-        8.0
-    );
-
-    // Stats over the limit still work for the code that reads them back.
-    assert_eq!(late.get(), Some(11));
-    assert_eq!(
-        SingletonCounterHandle::new(registry.clone(), "l.late").get(),
-        Some(11)
-    );
-    assert_eq!(
-        SingletonCounterHandle::new(registry.clone(), "l.9.push.sum").get(),
-        Some(1)
-    );
-
-    // A stat registered before the limit keeps its series.
+    // Stats without a repository label still get in: error counters that
+    // are created on their first error, per-method stats, histograms.
     manager
-        .create_timeseries("l.0.push", &[Sum], &[])
+        .create_timeseries("mononoke.lfs.request.failure_5xx", &[Rate, Sum], &[])
+        .add_value(7);
+    manager
+        .create_timeseries(
+            "mononoke.edenapi.request.trees.failure_5xx",
+            &[Rate, Sum],
+            &[],
+        )
+        .add_value(3);
+    manager
+        .create_quantile_stat("mononoke.edenapi.request.trees_duration_ms", &[], &[], &[])
         .add_value(1);
-    assert_eq!(sample(&render(&registry), "mononoke_l_0_push_total"), 2.0);
-    assert_eq!(registry.dropped(), 8);
+    assert_eq!(registry.refused(), refused);
+
+    let samples = render(&registry);
+    assert_eq!(
+        sample(&samples, "mononoke_lfs_request_failure_5xx_total"),
+        7.0
+    );
+    assert_eq!(
+        sample(
+            &samples,
+            "mononoke_edenapi_request_method_failure_5xx_total{method=\"trees\"}"
+        ),
+        3.0
+    );
+    assert_eq!(
+        sample(
+            &samples,
+            "mononoke_edenapi_request_method_duration_ms_count{method=\"trees\"}"
+        ),
+        1.0
+    );
+    assert_eq!(registry.series(), per_repo + 2 + 31);
+    assert_eq!(registry.kept_names(), kept + 3);
+}
+
+#[mononoke::test]
+fn time_since_aggregation_is_exported_once_it_has_run() {
+    let registry = Registry::new();
+    assert_eq!(registry.since_last_tick(), None);
+    assert!(!render(&registry).contains_key("mononoke_stats_backend_seconds_since_aggregation"));
+
+    // The first second of a registry's life has no tick.
+    std::thread::sleep(Duration::from_millis(1100));
+    registry.tick();
+    let since = registry.since_last_tick().expect("ticked");
+    assert!(since < Duration::from_secs(1), "{since:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    let age = sample(
+        &render(&registry),
+        "mononoke_stats_backend_seconds_since_aggregation",
+    );
+    assert!((0.3..5.0).contains(&age), "{age}");
+}
+
+#[cfg(target_os = "linux")]
+#[mononoke::test]
+fn stats_are_registered_when_the_program_is_loaded() {
+    assert!(crate::registered_at_load());
+    // Later calls are harmless.
+    crate::register();
+    crate::register();
+}
+
+#[mononoke::test]
+fn counters_never_decrease() {
+    let registry = Registry::new();
+    let manager = manager(&registry);
+    let counter = manager.create_counter("d.counter");
+    counter.increment_value(5);
+    counter.increment_value(-3);
+    let sum = manager.create_timeseries("d.sum", &[Rate, Sum], &[]);
+    sum.add_value(5);
+    sum.add_value(-3);
+    sum.add_value_aggregated(-10, 4);
+    let average = manager.create_timeseries("d.average", &[Average], &[]);
+    average.add_value(5);
+    average.add_value(-8);
+
+    let mut out = String::new();
+    registry.render(&mut out);
+    let samples = parse_exposition(&out);
+    // Counters leave the negative values out and say how many there were.
+    assert_eq!(sample(&samples, "mononoke_d_counter_total"), 5.0);
+    assert_eq!(sample(&samples, "mononoke_d_sum_total"), 5.0);
+    assert_eq!(
+        sample(&samples, "mononoke_stats_backend_negative_samples_total"),
+        4.0
+    );
+    // A summary's sum is the plain sum.
+    assert_eq!(sample(&samples, "mononoke_d_average_sum"), -3.0);
+    // Reading back gives the plain sum too.
+    assert_eq!(
+        SingletonCounterHandle::new(registry.clone(), "d.counter").get(),
+        Some(2)
+    );
+    assert_eq!(
+        SingletonCounterHandle::new(registry.clone(), "d.sum.sum").get(),
+        Some(-8)
+    );
 }
 
 #[mononoke::test]
@@ -738,7 +931,8 @@ fn concurrent_writers_lose_nothing() {
         .filter(|key| key.starts_with("mononoke_p_dynamic_"))
         .count();
     assert_eq!(dynamic, THREADS * 20);
-    assert_eq!(registry.series(), 4 + THREADS * 20);
+    // A counter, a summary, a histogram, a gauge and the dynamic counters.
+    assert_eq!(registry.series(), 1 + 2 + 31 + 1 + THREADS * 20);
 }
 
 #[mononoke::test]
@@ -748,7 +942,8 @@ fn empty_registry_renders_only_its_own_metrics() {
     assert_eq!(
         samples.keys().collect::<Vec<_>>(),
         vec![
-            "mononoke_stats_backend_dropped_series_total",
+            "mononoke_stats_backend_negative_samples_total",
+            "mononoke_stats_backend_refused_stats_total",
             "mononoke_stats_backend_series"
         ]
     );

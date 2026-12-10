@@ -12,8 +12,8 @@ use std::fmt::Write;
 
 use crate::naming::Labels;
 use crate::registry::Cell;
-use crate::registry::Family;
 use crate::registry::FamilyKind;
+use crate::registry::FamilySnapshot;
 use crate::registry::Registry;
 use crate::registry::TimeseriesExport;
 
@@ -21,11 +21,14 @@ use crate::registry::TimeseriesExport;
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 const SERIES: &str = "mononoke_stats_backend_series";
-const DROPPED: &str = "mononoke_stats_backend_dropped_series_total";
+const REFUSED: &str = "mononoke_stats_backend_refused_stats_total";
+const NEGATIVE: &str = "mononoke_stats_backend_negative_samples_total";
+const SINCE_TICK: &str = "mononoke_stats_backend_seconds_since_aggregation";
 pub(crate) const BUILD_INFO: &str = "mononoke_build_info";
 
 /// Sample names written outside the stat families, which no stat may take.
-pub(crate) const RESERVED_SAMPLE_NAMES: &[&str] = &[SERIES, DROPPED, BUILD_INFO];
+pub(crate) const RESERVED_SAMPLE_NAMES: &[&str] =
+    &[SERIES, REFUSED, NEGATIVE, SINCE_TICK, BUILD_INFO];
 
 fn escape_help(text: &str, out: &mut String) {
     for c in text.chars() {
@@ -92,9 +95,9 @@ pub(crate) fn write_sample(
 
 fn write_series(out: &mut String, family: &str, labels: &Labels, cell: &Cell) {
     match cell {
-        Cell::Counter(cell) => write_sample(out, family, labels, None, cell.get()),
+        Cell::Counter(cell) => write_sample(out, family, labels, None, cell.increase()),
         Cell::Timeseries(cell, TimeseriesExport::Sum) => {
-            write_sample(out, family, labels, None, cell.sum())
+            write_sample(out, family, labels, None, cell.increase())
         }
         Cell::Timeseries(cell, TimeseriesExport::Count) => {
             write_sample(out, family, labels, None, cell.count())
@@ -131,12 +134,12 @@ fn write_series(out: &mut String, family: &str, labels: &Labels, cell: &Cell) {
     }
 }
 
-fn write_family(out: &mut String, name: &str, family: &Family) {
+fn write_family(out: &mut String, family: &FamilySnapshot) {
     let start = out.len();
-    write_header(out, name, family.kind.type_name(), &family.help);
+    write_header(out, &family.name, family.kind.type_name(), &family.help);
     let header_end = out.len();
     for (labels, cell) in &family.series {
-        write_series(out, name, labels, cell);
+        write_series(out, &family.name, labels, cell);
     }
     if out.len() == header_end {
         // Only gauges that were never set: leave the family out.
@@ -148,25 +151,39 @@ impl Registry {
     /// Append every stat family, sorted by name, and the registry's own
     /// metrics.
     pub fn render(&self, out: &mut String) {
-        self.with_families(|families| {
-            for (name, family) in families {
-                write_family(out, name, family);
-            }
-        });
+        for family in self.snapshot() {
+            write_family(out, &family);
+        }
         write_header(
             out,
             SERIES,
             FamilyKind::Gauge.type_name(),
-            "Series exported by the stats backend.",
+            "Series the stats backend exports: every line of a stat counts.",
         );
         write_sample(out, SERIES, &[], None, self.series());
         write_header(
             out,
-            DROPPED,
+            REFUSED,
             FamilyKind::Counter.type_name(),
-            "Stats that are not exported because the series limit was reached.",
+            "Times a stat was refused because the series limit was reached.",
         );
-        write_sample(out, DROPPED, &[], None, self.dropped());
+        write_sample(out, REFUSED, &[], None, self.refused());
+        write_header(
+            out,
+            NEGATIVE,
+            FamilyKind::Counter.type_name(),
+            "Negative values left out of stats that are exported as counters.",
+        );
+        write_sample(out, NEGATIVE, &[], None, self.negative_samples());
+        if let Some(since_tick) = self.since_last_tick() {
+            write_header(
+                out,
+                SINCE_TICK,
+                FamilyKind::Gauge.type_name(),
+                "Seconds since the server's runtime last aggregated stats, which it does every second.",
+            );
+            write_sample(out, SINCE_TICK, &[], None, since_tick.as_secs_f64());
+        }
     }
 }
 

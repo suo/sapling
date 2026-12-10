@@ -36,32 +36,108 @@ const MAX_WINDOWS: usize = 4096;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 
-pub(crate) struct CounterCell(AtomicI64);
+/// Labels whose values come from data (the repositories served, their
+/// bookmarks) rather than from code or configuration. Series that carry one
+/// may use only part of the limit: see [`Registry::set_max_series`].
+const DATA_LABELS: &[&str] = &["repo", "bookmark"];
+
+/// Negative values given to stats that are exported as counters.
+struct NegativeSamples {
+    count: AtomicU64,
+    /// Whether the first one is worth a log line.
+    report: bool,
+}
+
+impl NegativeSamples {
+    fn new(report: bool) -> Arc<Self> {
+        Arc::new(Self {
+            count: AtomicU64::new(0),
+            report,
+        })
+    }
+
+    fn note(&self) {
+        if self.count.fetch_add(1, Ordering::Relaxed) == 0 && self.report {
+            tracing::warn!(
+                "A stat exported as a counter was given a negative value; \
+                 such values are left out of the exported counter"
+            );
+        }
+    }
+}
+
+pub(crate) struct CounterCell {
+    value: AtomicI64,
+    /// The sum of the non-negative increments: what a counter may export.
+    increase: AtomicU64,
+    negative: Arc<NegativeSamples>,
+}
 
 impl CounterCell {
+    fn new(negative: Arc<NegativeSamples>) -> Self {
+        Self {
+            value: AtomicI64::new(0),
+            increase: AtomicU64::new(0),
+            negative,
+        }
+    }
+
     pub(crate) fn add(&self, value: i64) {
-        self.0.fetch_add(value, Ordering::Relaxed);
+        self.value.fetch_add(value, Ordering::Relaxed);
+        match u64::try_from(value) {
+            Ok(value) => {
+                self.increase.fetch_add(value, Ordering::Relaxed);
+            }
+            Err(_) => self.negative.note(),
+        }
     }
 
     pub(crate) fn get(&self) -> i64 {
-        self.0.load(Ordering::Relaxed)
+        self.value.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn increase(&self) -> u64 {
+        self.increase.load(Ordering::Relaxed)
     }
 }
 
 pub(crate) struct TimeseriesCell {
     sum: AtomicI64,
+    /// The sum of the non-negative values: what a counter may export.
+    increase: AtomicU64,
     count: AtomicU64,
     created: Instant,
+    negative: Arc<NegativeSamples>,
 }
 
 impl TimeseriesCell {
+    fn new(negative: Arc<NegativeSamples>) -> Self {
+        Self {
+            sum: AtomicI64::new(0),
+            increase: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+            created: Instant::now(),
+            negative,
+        }
+    }
+
     pub(crate) fn add(&self, value: i64, samples: u64) {
         self.sum.fetch_add(value, Ordering::Relaxed);
         self.count.fetch_add(samples, Ordering::Relaxed);
+        match u64::try_from(value) {
+            Ok(value) => {
+                self.increase.fetch_add(value, Ordering::Relaxed);
+            }
+            Err(_) => self.negative.note(),
+        }
     }
 
     pub(crate) fn sum(&self) -> i64 {
         self.sum.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn increase(&self) -> u64 {
+        self.increase.load(Ordering::Relaxed)
     }
 
     pub(crate) fn count(&self) -> u64 {
@@ -224,13 +300,22 @@ impl Cell {
         }
     }
 
+    /// Lines this cell writes: each is a series to whoever scrapes them.
+    fn samples(&self) -> usize {
+        match self {
+            Self::Histogram(cell) => cell.bounds.len() + 3,
+            Self::Timeseries(_, TimeseriesExport::SumAndCount) => 2,
+            Self::Counter(_) | Self::Gauge(_) | Self::Timeseries(..) => 1,
+        }
+    }
+
     /// Index of this stat type in `Inner::stats`.
     fn stat_type(&self) -> usize {
         match self {
-            Self::Counter(_) => 0,
-            Self::Timeseries(..) => 1,
-            Self::Gauge(_) => 2,
-            Self::Histogram(_) => 3,
+            Self::Counter(_) => COUNTER,
+            Self::Timeseries(..) => TIMESERIES,
+            Self::Gauge(_) => GAUGE,
+            Self::Histogram(_) => HISTOGRAM,
         }
     }
 }
@@ -240,19 +325,30 @@ const TIMESERIES: usize = 1;
 const GAUGE: usize = 2;
 const HISTOGRAM: usize = 3;
 
-pub(crate) struct Family {
+struct Family {
+    kind: FamilyKind,
+    help: Arc<str>,
+    series: BTreeMap<Arc<Labels>, Cell>,
+}
+
+/// A family as it was when a scrape began, to be written without a lock.
+pub(crate) struct FamilySnapshot {
+    pub(crate) name: Arc<str>,
     pub(crate) kind: FamilyKind,
-    pub(crate) help: String,
-    pub(crate) series: BTreeMap<Labels, Cell>,
+    pub(crate) help: Arc<str>,
+    pub(crate) series: Vec<(Arc<Labels>, Cell)>,
 }
 
 #[derive(Default)]
 struct Inner {
-    /// Stats by stat type and name, exported or not.
+    /// Exported stats by stat type and name. Nothing else is kept by name.
     stats: [HashMap<String, Cell>; 4],
-    families: BTreeMap<String, Family>,
+    families: BTreeMap<Arc<str>, Family>,
     /// Sample names in use, so that no two families write the same one.
     claimed: HashSet<String>,
+    /// Series exported, and how many of them carry one of [`DATA_LABELS`].
+    series: usize,
+    data_series: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -300,14 +396,46 @@ impl Window {
     }
 
     /// Sum and count added over the interval, and the time actually covered.
+    ///
+    /// The totals at the start of the interval are interpolated between the
+    /// snapshots on either side of it. With regular ticks that is close to
+    /// exact; when nothing recorded a snapshot for longer than the interval,
+    /// it attributes to the interval its share of what was added since the
+    /// last one, rather than all of it.
     fn delta(&self, now: Instant) -> (i64, u64, Duration) {
         self.record(now);
+        let current = Snapshot {
+            at: now,
+            sum: self.cell.sum(),
+            count: self.cell.count(),
+        };
         let snapshots = self.snapshots.lock().expect("poisoned lock");
-        let base = snapshots.front().expect("a window always has a snapshot");
+        let before = *snapshots.front().expect("a window always has a snapshot");
+        let covered = now.duration_since(before.at);
+        if covered <= self.interval {
+            // The window is younger than its interval: everything counts.
+            return (
+                current.sum.wrapping_sub(before.sum),
+                current.count.wrapping_sub(before.count),
+                covered,
+            );
+        }
+        // `record` left at most one snapshot from before the interval.
+        let after = snapshots.get(1).copied().unwrap_or(current);
+        let gap = after.at.duration_since(before.at).as_secs_f64();
+        let into_gap = (covered - self.interval).as_secs_f64();
+        let share = if gap > 0.0 {
+            (into_gap / gap).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let start_sum = before.sum as f64 + after.sum.wrapping_sub(before.sum) as f64 * share;
+        let start_count =
+            before.count as f64 + after.count.wrapping_sub(before.count) as f64 * share;
         (
-            self.cell.sum().wrapping_sub(base.sum),
-            self.cell.count().wrapping_sub(base.count),
-            now.duration_since(base.at),
+            (current.sum as f64 - start_sum).round() as i64,
+            (current.count as f64 - start_count).round().max(0.0) as u64,
+            self.interval,
         )
     }
 }
@@ -384,9 +512,15 @@ impl DerivedReader {
 
 struct Shared {
     inner: RwLock<Inner>,
+    /// `Inner::series`, readable without the lock.
     series: AtomicUsize,
     max_series: AtomicUsize,
-    dropped: AtomicU64,
+    refused: AtomicU64,
+    negative: Arc<NegativeSamples>,
+    /// Where stats that were refused record: one cell for all of them.
+    counter_sink: Arc<CounterCell>,
+    timeseries_sink: Arc<TimeseriesCell>,
+    histogram_sink: Arc<HistogramCell>,
     windows: Mutex<HashMap<(String, u64), Arc<Window>>>,
     start: Instant,
     last_tick_ms: AtomicU64,
@@ -410,12 +544,19 @@ impl Registry {
         for name in crate::render::RESERVED_SAMPLE_NAMES {
             inner.claimed.insert(name.to_string());
         }
+        let negative = NegativeSamples::new(true);
+        // Not counted: what goes to a sink is thrown away.
+        let unused = NegativeSamples::new(false);
         Self {
             shared: Arc::new(Shared {
                 inner: RwLock::new(inner),
                 series: AtomicUsize::new(0),
                 max_series: AtomicUsize::new(DEFAULT_MAX_SERIES),
-                dropped: AtomicU64::new(0),
+                refused: AtomicU64::new(0),
+                negative,
+                counter_sink: Arc::new(CounterCell::new(unused.clone())),
+                timeseries_sink: Arc::new(TimeseriesCell::new(unused)),
+                histogram_sink: Arc::new(HistogramCell::new(Vec::new())),
                 windows: Mutex::new(HashMap::new()),
                 start: Instant::now(),
                 last_tick_ms: AtomicU64::new(0),
@@ -423,27 +564,51 @@ impl Registry {
         }
     }
 
-    /// Limit the number of exported series. Stats created past the limit
-    /// still record and read back, but are not exported.
+    /// Limit the number of exported series, where every line of the output
+    /// is one: a histogram is one per bucket and two more.
+    ///
+    /// A stat that would go past the limit is refused: it is not exported,
+    /// what it is given is thrown away, it cannot be read back, and the
+    /// registry keeps nothing for it. Series with a `repo` or `bookmark`
+    /// label are refused from half of the limit, so that however many of
+    /// those there are, the other half stays free for everything else.
     pub fn set_max_series(&self, max_series: usize) {
         self.shared.max_series.store(max_series, Ordering::Relaxed);
     }
 
-    /// Number of exported series (a histogram or summary counts as one).
+    /// Number of exported series.
     pub fn series(&self) -> usize {
         self.shared.series.load(Ordering::Relaxed)
     }
 
-    /// Number of stats that record but are not exported because of the limit.
-    pub fn dropped(&self) -> u64 {
-        self.shared.dropped.load(Ordering::Relaxed)
+    /// Times a stat was refused because of the limit. A stat used from
+    /// several threads is refused once on each.
+    pub fn refused(&self) -> u64 {
+        self.shared.refused.load(Ordering::Relaxed)
+    }
+
+    /// Negative values given to stats that are exported as counters. They
+    /// are left out of the exported value, which must not decrease.
+    pub fn negative_samples(&self) -> u64 {
+        self.shared.negative.count.load(Ordering::Relaxed)
+    }
+
+    /// How long ago [`Registry::tick`] last ran, once it has. The server's
+    /// runtime calls it every second, so this grows when the runtime stalls.
+    pub fn since_last_tick(&self) -> Option<Duration> {
+        let last_ms = self.shared.last_tick_ms.load(Ordering::Relaxed);
+        if last_ms == 0 {
+            return None;
+        }
+        let now_ms = self.shared.start.elapsed().as_millis() as u64;
+        Some(Duration::from_millis(now_ms.saturating_sub(last_ms)))
     }
 
     pub(crate) fn counter(&self, stat: &str) -> Arc<CounterCell> {
-        let new = || Cell::Counter(Arc::new(CounterCell(AtomicI64::new(0))));
+        let new = || Cell::Counter(Arc::new(CounterCell::new(self.shared.negative.clone())));
         match self.cell(COUNTER, stat, new) {
-            Cell::Counter(cell) => cell,
-            _ => unreachable!("stats are stored by type"),
+            Some(Cell::Counter(cell)) => cell,
+            _ => self.shared.counter_sink.clone(),
         }
     }
 
@@ -454,21 +619,19 @@ impl Registry {
     ) -> Arc<TimeseriesCell> {
         let new = || {
             Cell::Timeseries(
-                Arc::new(TimeseriesCell {
-                    sum: AtomicI64::new(0),
-                    count: AtomicU64::new(0),
-                    created: Instant::now(),
-                }),
+                Arc::new(TimeseriesCell::new(self.shared.negative.clone())),
                 TimeseriesExport::from_aggregations(aggregations),
             )
         };
         match self.cell(TIMESERIES, stat, new) {
-            Cell::Timeseries(cell, _) => cell,
-            _ => unreachable!("stats are stored by type"),
+            Some(Cell::Timeseries(cell, _)) => cell,
+            _ => self.shared.timeseries_sink.clone(),
         }
     }
 
-    pub(crate) fn gauge(&self, stat: &str) -> Arc<GaugeCell> {
+    /// `None` when the gauge is refused: a shared cell would read back as
+    /// another gauge's value.
+    pub(crate) fn gauge(&self, stat: &str) -> Option<Arc<GaugeCell>> {
         let new = || {
             Cell::Gauge(Arc::new(GaugeCell {
                 value: AtomicI64::new(0),
@@ -476,48 +639,58 @@ impl Registry {
             }))
         };
         match self.cell(GAUGE, stat, new) {
-            Cell::Gauge(cell) => cell,
-            _ => unreachable!("stats are stored by type"),
+            Some(Cell::Gauge(cell)) => Some(cell),
+            _ => None,
         }
     }
 
     pub(crate) fn histogram(&self, stat: &str, bounds: Vec<i64>) -> Arc<HistogramCell> {
         let new = || Cell::Histogram(Arc::new(HistogramCell::new(bounds)));
         match self.cell(HISTOGRAM, stat, new) {
-            Cell::Histogram(cell) => cell,
-            _ => unreachable!("stats are stored by type"),
+            Some(Cell::Histogram(cell)) => cell,
+            _ => self.shared.histogram_sink.clone(),
         }
     }
 
-    /// The cell of `stat`, created and exported on first use. A stat keeps
-    /// the definition it was first created with.
-    fn cell(&self, stat_type: usize, stat: &str, new: impl FnOnce() -> Cell) -> Cell {
+    /// The cell of `stat`, created and exported on first use, or `None` if
+    /// the limit refuses it. A stat keeps the definition it was first
+    /// created with.
+    fn cell(&self, stat_type: usize, stat: &str, new: impl FnOnce() -> Cell) -> Option<Cell> {
         if let Some(cell) =
             self.shared.inner.read().expect("poisoned lock").stats[stat_type].get(stat)
         {
-            return cell.clone();
+            return Some(cell.clone());
         }
-        let mut inner = self.shared.inner.write().expect("poisoned lock");
-        if let Some(cell) = inner.stats[stat_type].get(stat) {
-            return cell.clone();
-        }
+        // Everything that takes time happens before the lock is taken.
+        let resolved = naming::resolve(stat);
         let cell = new();
         debug_assert_eq!(cell.stat_type(), stat_type);
-        inner.stats[stat_type].insert(stat.to_string(), cell.clone());
+        let kind = cell.kind();
+        let cost = cell.samples();
+        let from_data = resolved
+            .labels
+            .iter()
+            .any(|(name, _)| DATA_LABELS.contains(name));
 
-        if self.series() >= self.shared.max_series.load(Ordering::Relaxed) {
-            if self.shared.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+        let mut inner = self.shared.inner.write().expect("poisoned lock");
+        if let Some(cell) = inner.stats[stat_type].get(stat) {
+            return Some(cell.clone());
+        }
+        let max = self.shared.max_series.load(Ordering::Relaxed);
+        let fits =
+            inner.series + cost <= max && (!from_data || inner.data_series + cost <= max - max / 2);
+        if !fits {
+            drop(inner);
+            if self.shared.refused.fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::warn!(
-                    "Stats series limit of {} reached; {} and later new stats are not exported",
-                    self.series(),
+                    "Stats series limit of {} reached; {:?} and later new stats are not exported",
+                    max,
                     stat,
                 );
             }
-            return cell;
+            return None;
         }
 
-        let kind = cell.kind();
-        let resolved = naming::resolve(stat);
         let mut attempt = 1;
         let family = loop {
             // A name that another family already writes gets a numeric suffix.
@@ -526,7 +699,7 @@ impl Registry {
                 n => format!("{}_{}", resolved.metric, n),
             };
             let family = kind.family_name(&metric);
-            let free = match inner.families.get(&family) {
+            let free = match inner.families.get(family.as_str()) {
                 Some(existing) => {
                     existing.kind == kind && !existing.series.contains_key(&resolved.labels)
                 }
@@ -540,21 +713,26 @@ impl Registry {
             }
             attempt += 1;
         };
-        if !inner.families.contains_key(&family) {
+        if !inner.families.contains_key(family.as_str()) {
             inner.claimed.extend(kind.sample_names(&family));
         }
         inner
             .families
-            .entry(family)
+            .entry(family.into())
             .or_insert_with(|| Family {
                 kind,
-                help: format!("Mononoke stat {}", resolved.origin),
+                help: format!("Mononoke stat {}", resolved.origin).into(),
                 series: BTreeMap::new(),
             })
             .series
-            .insert(resolved.labels, cell.clone());
-        self.shared.series.fetch_add(1, Ordering::Relaxed);
-        cell
+            .insert(Arc::new(resolved.labels), cell.clone());
+        inner.stats[stat_type].insert(stat.to_string(), cell.clone());
+        inner.series += cost;
+        if from_data {
+            inner.data_series += cost;
+        }
+        self.shared.series.store(inner.series, Ordering::Relaxed);
+        Some(cell)
     }
 
     /// A reader for `<timeseries>.<aggregation>[.<seconds>]`, if `key` names
@@ -635,8 +813,31 @@ impl Registry {
         }
     }
 
-    pub(crate) fn with_families<T>(&self, f: impl FnOnce(&BTreeMap<String, Family>) -> T) -> T {
-        f(&self.shared.inner.read().expect("poisoned lock").families)
+    /// Stat names the registry holds, of every type.
+    #[cfg(test)]
+    pub(crate) fn kept_names(&self) -> usize {
+        let inner = self.shared.inner.read().expect("poisoned lock");
+        inner.stats.iter().map(|stats| stats.len()).sum()
+    }
+
+    /// Every family, sorted by name. The lock is held only to copy
+    /// references, not while the values are written out.
+    pub(crate) fn snapshot(&self) -> Vec<FamilySnapshot> {
+        let inner = self.shared.inner.read().expect("poisoned lock");
+        inner
+            .families
+            .iter()
+            .map(|(name, family)| FamilySnapshot {
+                name: name.clone(),
+                kind: family.kind,
+                help: family.help.clone(),
+                series: family
+                    .series
+                    .iter()
+                    .map(|(labels, cell)| (labels.clone(), cell.clone()))
+                    .collect(),
+            })
+            .collect()
     }
 }
 
@@ -747,13 +948,34 @@ mod tests {
         assert_eq!(parse_derived("x.sum."), None);
     }
 
+    fn timeseries_cell() -> Arc<TimeseriesCell> {
+        Arc::new(TimeseriesCell::new(NegativeSamples::new(false)))
+    }
+
+    #[mononoke::test]
+    fn window_without_ticks_does_not_claim_old_values() {
+        let cell = timeseries_cell();
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        let window = Window::new(cell.clone(), Duration::from_secs(1), at(0));
+        cell.add(100, 1);
+
+        // Three seconds later, with no tick in between: a third of the time
+        // since the last snapshot is inside the interval, so a third counts.
+        assert_eq!(window.delta(at(3000)), (33, 0, Duration::from_secs(1)));
+        assert_eq!(window.delta(at(3000)), (33, 0, Duration::from_secs(1)));
+        // Once a snapshot from after the value exists, nothing counts.
+        assert_eq!(window.delta(at(4100)), (0, 0, Duration::from_secs(1)));
+
+        // A value added inside the interval counts in full.
+        cell.add(40, 2);
+        assert_eq!(window.delta(at(4600)), (40, 2, Duration::from_secs(1)));
+        assert_eq!(window.delta(at(9000)).0, 0);
+    }
+
     #[mononoke::test]
     fn window_covers_only_its_interval() {
-        let cell = Arc::new(TimeseriesCell {
-            sum: AtomicI64::new(0),
-            count: AtomicU64::new(0),
-            created: Instant::now(),
-        });
+        let cell = timeseries_cell();
         let start = Instant::now();
         let at = |secs: u64| start + Duration::from_secs(secs);
         let window = Window::new(cell.clone(), Duration::from_secs(60), at(0));

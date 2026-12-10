@@ -153,8 +153,9 @@ pub(crate) struct SingletonCounterHandle {
     registry: Registry,
     name: String,
     /// Created on the first write, so that a name that is only read exports
-    /// nothing.
-    cell: OnceLock<Arc<GaugeCell>>,
+    /// nothing. `None` once the registry has refused the gauge: writes are
+    /// then dropped and it reads as unset.
+    cell: OnceLock<Option<Arc<GaugeCell>>>,
     derived: OnceLock<DerivedReader>,
 }
 
@@ -168,32 +169,46 @@ impl SingletonCounterHandle {
         }
     }
 
-    fn cell(&self) -> &GaugeCell {
-        self.cell.get_or_init(|| self.registry.gauge(&self.name))
+    fn cell(&self) -> Option<&GaugeCell> {
+        self.cell
+            .get_or_init(|| self.registry.gauge(&self.name))
+            .as_deref()
     }
 
     pub(crate) fn set(&self, value: i64) {
-        self.cell().set(value);
+        if let Some(cell) = self.cell() {
+            cell.set(value);
+        }
     }
 
     pub(crate) fn increment(&self, value: i64) {
-        self.cell().add(value);
+        if let Some(cell) = self.cell() {
+            cell.add(value);
+        }
     }
 
     pub(crate) fn get(&self) -> Option<i64> {
-        if let Some(value) = self.cell.get().and_then(|cell| cell.get()) {
-            return Some(value);
+        match self.cell.get() {
+            Some(Some(cell)) => {
+                if let Some(value) = cell.get() {
+                    return Some(value);
+                }
+            }
+            Some(None) => {}
+            // Another handle may have written the gauge since: look again
+            // on every read until it has.
+            None => {
+                if let Some(cell) = self.registry.find_gauge(&self.name)
+                    && let Some(value) = self.cell.get_or_init(|| Some(cell)).as_ref()?.get()
+                {
+                    return Some(value);
+                }
+            }
         }
         if let Some(derived) = self.derived.get() {
             return Some(derived.read());
         }
-        // Another handle may write the gauge, and the timeseries may be
-        // created, after this handle: look again on every read until then.
-        if let Some(cell) = self.registry.find_gauge(&self.name)
-            && let Some(value) = self.cell.get_or_init(|| cell).get()
-        {
-            return Some(value);
-        }
+        // The timeseries may be created after this handle: as above.
         if let Some(derived) = self.registry.derived_reader(&self.name) {
             return Some(self.derived.get_or_init(|| derived).read());
         }
