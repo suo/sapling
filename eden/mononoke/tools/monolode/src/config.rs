@@ -17,7 +17,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
-use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -178,7 +177,8 @@ fn local_db(path: &Path) -> RawDbLocal {
 
 /// The SQLite file holding the local deployment's metadata tables:
 /// Mononoke keeps a local database as `sqlite_dbs` in its directory.
-pub(crate) fn sqlite_db_path(deployment_dir: &Path) -> PathBuf {
+#[cfg(fbcode_build)]
+pub(crate) fn sqlite_db_path(deployment_dir: &Path) -> std::path::PathBuf {
     deployment_dir.join("data/sqlite/sqlite_dbs")
 }
 
@@ -216,7 +216,6 @@ fn proxy_identity() -> RawAllowlistIdentity {
 fn common_config(deployment_dir: &Path, storage: &BlobStorage) -> RawCommonConfig {
     let data = deployment_dir.join("data");
     RawCommonConfig {
-        enable_http_control_api: Some(true),
         redaction_config: Some(RawRedactionConfig {
             blobstore: "repodata".to_owned(),
             redaction_sets_location: "scm/mononoke/redaction/redaction_sets".to_owned(),

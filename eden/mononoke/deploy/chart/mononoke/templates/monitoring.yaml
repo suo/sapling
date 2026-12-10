@@ -1,0 +1,51 @@
+{{- /* For a monitoring stack: nothing here is created unless asked for. */}}
+{{- if and .Values.metrics.enabled .Values.metrics.podMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "mononoke.fullname" . }}
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    {{- with .Values.metrics.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  jobLabel: app.kubernetes.io/name
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "mononoke.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  podMetricsEndpoints:
+    - port: metrics
+      path: {{ .Values.metrics.path }}
+      interval: {{ .Values.metrics.podMonitor.interval }}
+{{- end }}
+{{- if .Values.metrics.rules.content }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "mononoke.fullname" . }}
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    {{- with .Values.metrics.rules.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- .Values.metrics.rules.content | fromYaml | toYaml | nindent 2 }}
+{{- end }}
+{{- if .Values.metrics.dashboard.content }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mononoke.fullname" . }}-dashboard
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    {{- with .Values.metrics.dashboard.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+data:
+  mononoke-overview.json: {{ .Values.metrics.dashboard.content | quote }}
+{{- end }}

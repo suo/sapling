@@ -51,6 +51,7 @@ rust_library(
         "//eden/mononoke/common/scribe_ext:scribe_ext",
         "//eden/mononoke/common/scuba_ext:scuba_ext",
         "//eden/mononoke/common/session_id:session_id",
+        "//eden/mononoke/common/token_auth:token_auth",
         "//eden/mononoke/metaconfig:metaconfig_types",
         "//eden/mononoke/mononoke_api:mononoke_api",
         "//eden/mononoke/repo_attributes/bookmarks:bookmarks",

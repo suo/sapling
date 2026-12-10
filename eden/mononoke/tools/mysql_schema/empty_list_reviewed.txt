@@ -1,0 +1,32 @@
+# Queries with a `>list` parameter for which the text alone does not show that
+# an empty list leaves no rows (see empty_lists.py), as `<file>:<query> <why no
+# caller passes an empty list>`. check_queries.py fails for such a query that
+# is not listed here.
+
+# The request queue picks a query by whether its repo filter is empty, and
+# returns early for an empty type filter or an empty list of repos to serve.
+features/async_requests/requests_table/src/store.rs:GetOneNewRequestForReposFilteredTypes claim_and_get_new_request returns early for no types and no repos
+features/async_requests/requests_table/src/store.rs:GetOneNewRequestExcludingReposFilteredTypes claim_and_get_new_request returns early for no types; no exclusions use GetOneNewRequestFilteredTypes
+features/async_requests/requests_table/src/store.rs:GetOneNewRequestFilteredTypes claim_and_get_new_request returns early for no types
+features/async_requests/requests_table/src/store.rs:FindAbandonedRequestsExcludingReposFilteredTypes find_abandoned_requests returns early for no types; no exclusions use FindAbandonedRequestsFilteredTypes
+features/async_requests/requests_table/src/store.rs:ListRequestsForRepos list_requests returns early for no repos
+features/async_requests/requests_table/src/store.rs:ListRequestsExcludingRepos list_requests uses ListRequestsForAnyRepo for no exclusions
+features/async_requests/requests_table/src/store.rs:ListOldReadyRequestsForReposExcludingTypes list_old_ready_requests returns early for no repos; the excluded types are a fixed list
+features/async_requests/requests_table/src/store.rs:ListOldReadyRequestsForAllReposExcludingTypes the excluded types are a fixed list
+features/async_requests/requests_table/src/store.rs:ListOldReadyRequestsExcludingRepos list_old_ready_requests uses the ForAllRepos queries for no exclusions
+features/async_requests/requests_table/src/store.rs:ListOldReadyRequestsExcludingReposExcludingTypes list_old_ready_requests uses the ForAllRepos queries for no exclusions; the excluded types are a fixed list
+features/async_requests/requests_table/src/store.rs:CountInProgressByTypes count_inprogress_by_types returns 0 for no types
+features/async_requests/requests_table/src/store.rs:GetOneNewRequestForReposWithDeps not called
+features/async_requests/requests_table/src/store.rs:GetOneNewRequestExcludingReposWithDeps not called
+features/async_requests/requests_table/src/store.rs:FindAbandonedRequestsExcludingRepos not called
+
+features/commit_rewriting/synced_commit_mapping/src/sql.rs:SelectManyMappings get_many_impl returns early for no commits
+features/commit_rewriting/synced_commit_mapping/src/sql.rs:SelectMappingsManyTargets get_maybe_stale_many_targets returns early for no target repos
+mercurial/mutation/src/store.rs:CountChangesets the caller returns early for no changesets
+mercurial/mutation/src/store.rs:SelectBySuccessorChain called per chunk of the changesets, and a chunk is never empty
+repo_attributes/bonsai_globalrev_mapping/src/sql.rs:SelectMappingByGlobalrevCacheFriendly select_mapping returns early for no globalrevs
+repo_attributes/commit_graph/sql_commit_graph_storage/src/lib.rs:SelectManyChangesets fetch_many_edges_impl returns early for no changesets
+repo_attributes/commit_graph/sql_commit_graph_storage/src/lib.rs:SelectManyChangesetsWithFirstParentPrefetch fetch_many_edges_impl returns early for no changesets
+repo_attributes/commit_graph/sql_commit_graph_storage/src/lib.rs:SelectManyChangesetsWithExactSkipTreeAncestorPrefetch fetch_many_edges_impl returns early for no changesets
+repo_attributes/commit_graph/sql_commit_graph_storage/src/lib.rs:SelectManyChangesetsWithExactSkipTreeAncestorPrefetchThroughRoots fetch_many_edges_impl returns early for no changesets
+repo_attributes/mutable_renames/src/lib.rs:FindUsedPathHashes delete_renames is only called with renames to delete, and each has two paths

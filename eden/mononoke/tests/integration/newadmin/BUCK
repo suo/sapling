@@ -1,3 +1,4 @@
+load("@fbcode_macros//build_defs/lib:rust_oss.bzl", "rust_oss")
 load(
     "//eden/mononoke/tests/integration/facebook:fb_manifest_deps.bzl",
     "dott_test",
@@ -5,11 +6,18 @@ load(
 
 oncall("scm_server_infra")
 
+# Tests of commands that only open source builds of the admin tool have
+OSS_ONLY_TESTS = [
+    "test-admin-derived-data-check.t",
+    "test-admin-git-source-of-truth.t",
+]
+
 dott_test(
     name = "admin",
-    dott_files = glob([
-        "*.t",
-    ]),
+    dott_files = glob(
+        ["*.t"],
+        exclude = [] if rust_oss.is_oss_build() else OSS_ONLY_TESTS,
+    ),
     deps = [
         "//eden/mononoke:mononoke",
         "//eden/mononoke/git/gitimport:gitimport",

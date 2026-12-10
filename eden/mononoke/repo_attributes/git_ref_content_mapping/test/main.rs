@@ -161,6 +161,10 @@ async fn test_delete_mappings_by_name(fb: FacebookInit) -> Result<(), Error> {
         ])
     );
 
+    // Deleting nothing deletes nothing.
+    mapping.delete_mappings_by_name(&ctx, vec![]).await?;
+    assert_eq!(mapping.get_all_entries(&ctx).await?.len(), 2);
+
     mapping
         .delete_mappings_by_name(
             &ctx,

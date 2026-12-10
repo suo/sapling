@@ -1,0 +1,7 @@
+#!/bin/sh
+echo "Mononoke image, source revision $(cat /usr/local/share/mononoke/revision)"
+printf 'Programs:'
+for program in /usr/local/bin/*; do
+    [ "${program##*/}" = mononoke-image-info ] || printf ' %s' "${program##*/}"
+done
+echo

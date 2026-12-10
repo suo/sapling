@@ -28,6 +28,7 @@ pub use self::load::RequestLoad;
 pub use self::log::LogMiddleware;
 pub use self::metadata::MetadataMiddleware;
 pub use self::metadata::MetadataState;
+pub use self::metadata::RequestAuth;
 pub use self::post_request::PostResponseCallbacks;
 pub use self::post_request::PostResponseConfig;
 pub use self::post_request::PostResponseInfo;

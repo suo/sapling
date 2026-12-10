@@ -1,0 +1,26 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# Reference server for validating the harness: git's own http-backend
+# behind Apache httpd with HTTP Basic authentication, and the git-lfs
+# project's lfs-test-server. Not a Mononoke component.
+ARG GIT_IMAGE
+ARG GO_IMAGE
+FROM ${GO_IMAGE} AS lfs
+ARG LFS_TEST_SERVER_COMMIT
+RUN GOBIN=/out go install "github.com/git-lfs/lfs-test-server@${LFS_TEST_SERVER_COMMIT}"
+
+FROM ${GIT_IMAGE}
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends apache2 apache2-utils \
+ && rm -rf /var/lib/apt/lists/* \
+ && a2enmod -q ssl http2 cgid authn_anon authz_groupfile headers proxy proxy_http setenvif \
+ && a2dissite -q 000-default \
+ && rm -f /etc/apache2/ports.conf && touch /etc/apache2/ports.conf
+COPY --from=lfs /out/lfs-test-server /usr/local/bin/lfs-test-server
+COPY entrypoint.sh create-repo delete-repo post-receive /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/create-repo \
+      /usr/local/bin/delete-repo /usr/local/bin/post-receive
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

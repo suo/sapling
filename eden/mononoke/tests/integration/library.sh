@@ -1191,14 +1191,19 @@ function lfs_server {
       [[ "$1" = "--always-wait-for-upstream" ]] ||
       [[ "$1" = "--readonly" ]] ||
       [[ "$1" = "--git-blob-upload-allowed" ]] ||
-      [[ "$1" = "--enable-compression-sniff" ]]
+      [[ "$1" = "--enable-compression-sniff" ]] ||
+      [[ "$1" = "--disable-mtls" ]] ||
+      [[ "$1" = "--dont-require-client-info" ]] ||
+      [[ "$1" = "--enforce-acl-check" ]]
     then
       opts=("${opts[@]}" "$1")
       shift
     elif
       [[ "$1" = "--scuba-dataset" ]] ||
       [[ "$1" = "--scuba-log-file" ]] ||
-      [[ "$1" = "--max-upload-size" ]]
+      [[ "$1" = "--max-upload-size" ]] ||
+      [[ "$1" = "--auth-token-file" ]] ||
+      [[ "$1" = "--auth-failed-login-limit" ]]
     then
       opts=("${opts[@]}" "$1" "$2")
       shift
@@ -1958,6 +1963,32 @@ function repo_import() {
 }
 
 function sqlite3() {
+  # With the metadata in MySQL (see oss_mysql_metadata in the test harness),
+  # SQL meant for the metadata file goes there, unless it is about tables that
+  # are not metadata (the ephemeral store, the async request queue): those are
+  # still in the file. Status 3 says the same for tables MySQL does not have.
+  if [ -n "$MONONOKE_TEST_MYSQL_HOST" ] && [ -n "$MONONOKE_TEST_MYSQL_SQL" ] \
+    && [ "$(realpath -m -- "$1" 2>/dev/null)" = "$(realpath -m -- "$TESTTMP/monsql/sqlite_dbs")" ]; then
+    local db="$MONONOKE_TEST_MYSQL_DATABASE" sql rv
+    if [ -z "$db" ]; then
+      db="mononoke_test_$(printf %s "$TESTTMP" | sha1sum | cut -c1-16)"
+    fi
+    if [ $# -gt 1 ]; then sql="$2"; else sql="$(cat)"; fi
+    case "$sql" in
+      *ephemeral_bubble*|*long_running_request_*) rv=3 ;;
+      *)
+        # Another database has an unrelated `bookmarks` table.
+        # shellcheck disable=SC2086
+        $MONONOKE_TEST_MYSQL_SQL "${MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE:-${db}_bookmarks}" "$db" --sql "$sql"
+        rv=$?
+        ;;
+    esac
+    if [ $rv -ne 3 ]; then
+      return $rv
+    fi
+    command sqlite3 -cmd '.timeout 1000' "$1" "$sql"
+    return $?
+  fi
   # Set a longer timeout so that we don't break if Mononoke currently has a
   # handle on the DB.
   command sqlite3 -cmd '.timeout 1000' "$@"

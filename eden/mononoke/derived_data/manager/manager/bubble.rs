@@ -81,6 +81,8 @@ impl DerivedDataManager {
                             repo_blobstore: wrapped_blobstore,
                             derivation_context,
                             scuba,
+                            #[cfg(not(fbcode_build))]
+                            local_derivation_requests: Default::default(),
                             ..self.inner.as_ref().clone()
                         }),
                     },
@@ -90,6 +92,8 @@ impl DerivedDataManager {
                 }),
                 bubble_id: Some(bubble.bubble_id()),
                 commit_graph,
+                #[cfg(not(fbcode_build))]
+                local_derivation_requests: Default::default(),
                 ..self.inner.as_ref().clone()
             }),
         }

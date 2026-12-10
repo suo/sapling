@@ -1,0 +1,20 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# Expected failures of Mononoke deployments. This is the one reviewed list
+# of known conformance gaps; every change to it needs review.
+#
+#   [[expected_failure]]
+#   scenario = "git.clone.partial"   # exact scenario name (see `run list`)
+#   client   = "git-old"             # a client name, or "*" for all
+#   reason   = "why it fails"
+#   owner    = "who is fixing it"
+#   expires  = 2027-01-31            # the run fails once this date has passed
+#   match    = "regex"               # optional: the failure message must match
+#
+# An entry turns that failure into an expected one. If the scenario passes,
+# the report says so and the entry should be removed. A run fails when an
+# entry has expired, names something that does not exist, or (with `match`)
+# the scenario fails in a different way than recorded.

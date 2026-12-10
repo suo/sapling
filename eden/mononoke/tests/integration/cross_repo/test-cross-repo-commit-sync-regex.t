@@ -85,26 +85,26 @@
   Error: Missing outcome for * from small repo (glob)
   [1]
 
--- sync the missing commits
-  $ mononoke_x_repo_sync 2 0 once --bookmark-regex ".+bookmark"
+-- sync the missing commits (bookmarks are synced in the order the database lists them)
+  $ mononoke_x_repo_sync 2 0 once --bookmark-regex ".+bookmark" 2>&1 | sort
+  [INFO] 1 unsynced ancestors of 1bb2a7206ca6be0c58d221310122be17839ac6969017d940aa6ef6ca8eec495f
+  [INFO] 2 unsynced ancestors of 545278b8c8976a9d986b1ef0270e80cbf79ae8a7991af12fa437d19341d884a8
+  [INFO] 9f68d735e272dce827b1c41311f8e99a8ae9f10ed971f541f0ba1a76e606f832 is already synced
+  [INFO] Checking if 1bb2a7206ca6be0c58d221310122be17839ac6969017d940aa6ef6ca8eec495f is already synced 2->0
+  [INFO] Checking if 545278b8c8976a9d986b1ef0270e80cbf79ae8a7991af12fa437d19341d884a8 is already synced 2->0
+  [INFO] Checking if 9f68d735e272dce827b1c41311f8e99a8ae9f10ed971f541f0ba1a76e606f832 is already synced 2->0
   [INFO] Starting session with id * (glob)
   [INFO] Starting up X Repo Sync from small repo ovr-mon to large repo meg-mon
   [INFO] Syncing 3 commits and all of their unsynced ancestors
-  [INFO] Checking if 9f68d735e272dce827b1c41311f8e99a8ae9f10ed971f541f0ba1a76e606f832 is already synced 2->0
-  [INFO] 9f68d735e272dce827b1c41311f8e99a8ae9f10ed971f541f0ba1a76e606f832 is already synced
-  [INFO] Checking if 1bb2a7206ca6be0c58d221310122be17839ac6969017d940aa6ef6ca8eec495f is already synced 2->0
-  [INFO] 1 unsynced ancestors of 1bb2a7206ca6be0c58d221310122be17839ac6969017d940aa6ef6ca8eec495f
-  [INFO] syncing 1bb2a7206ca6be0c58d221310122be17839ac6969017d940aa6ef6ca8eec495f
-  [INFO] changeset 1bb2a7206ca6be0c58d221310122be17839ac6969017d940aa6ef6ca8eec495f synced as 8213e7f8c5768f72236f6d18cf84dfe5f6af4266c13da41d7eae97873d46e593 in * (glob)
-  [INFO] successful sync
-  [INFO] Checking if 545278b8c8976a9d986b1ef0270e80cbf79ae8a7991af12fa437d19341d884a8 is already synced 2->0
-  [INFO] 2 unsynced ancestors of 545278b8c8976a9d986b1ef0270e80cbf79ae8a7991af12fa437d19341d884a8
-  [INFO] syncing 814d6ccdf14dbc46142c13c098b59d316c98ee4dfd921f85a5d2186048142b24
-  [INFO] changeset 814d6ccdf14dbc46142c13c098b59d316c98ee4dfd921f85a5d2186048142b24 synced as aa1d76f7d25dc8a93190a32de9c5784c3d2b57e0d0a3d92a52d98aca800f48b8 in * (glob)
-  [INFO] syncing 545278b8c8976a9d986b1ef0270e80cbf79ae8a7991af12fa437d19341d884a8
-  [INFO] changeset 545278b8c8976a9d986b1ef0270e80cbf79ae8a7991af12fa437d19341d884a8 synced as bf8d1698e43e07e19660eca448c1c155aae5673a3c8f81cc53880ffda469fe6d in * (glob)
-  [INFO] successful sync
   [INFO] X Repo Sync execution finished from small repo ovr-mon to large repo meg-mon
+  [INFO] changeset 1bb2a7206ca6be0c58d221310122be17839ac6969017d940aa6ef6ca8eec495f synced as 8213e7f8c5768f72236f6d18cf84dfe5f6af4266c13da41d7eae97873d46e593 in * (glob)
+  [INFO] changeset 545278b8c8976a9d986b1ef0270e80cbf79ae8a7991af12fa437d19341d884a8 synced as bf8d1698e43e07e19660eca448c1c155aae5673a3c8f81cc53880ffda469fe6d in * (glob)
+  [INFO] changeset 814d6ccdf14dbc46142c13c098b59d316c98ee4dfd921f85a5d2186048142b24 synced as aa1d76f7d25dc8a93190a32de9c5784c3d2b57e0d0a3d92a52d98aca800f48b8 in * (glob)
+  [INFO] successful sync
+  [INFO] successful sync
+  [INFO] syncing 1bb2a7206ca6be0c58d221310122be17839ac6969017d940aa6ef6ca8eec495f
+  [INFO] syncing 545278b8c8976a9d986b1ef0270e80cbf79ae8a7991af12fa437d19341d884a8
+  [INFO] syncing 814d6ccdf14dbc46142c13c098b59d316c98ee4dfd921f85a5d2186048142b24
 
 -- now update the inconsistent bookmarks
   $ crossrepo_verify_bookmarks 2 0 --update-large-repo-bookmarks

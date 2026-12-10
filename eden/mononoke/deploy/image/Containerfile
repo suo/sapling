@@ -1,0 +1,253 @@
+# Mononoke images: the servers and tools of one source revision.
+#
+# Build from the repository root, so the whole tree is the build context.
+# There are two targets:
+#
+#   server   mononoke, git_server and lfs_server, and nothing to run beside
+#            them: no Python, no database client. What the pods serve from.
+#   (last)   the server image plus admin, gitimport, walker, the config and
+#            migration tools and the repo lifecycle tool, with Python, git
+#            and a MySQL client. What the Jobs run from.
+#
+#   rev=$(git rev-parse HEAD)$(git diff --quiet HEAD || echo -dirty)
+#   podman build -f eden/mononoke/deploy/image/Containerfile \
+#       --ignorefile eden/mononoke/deploy/image/containerignore \
+#       --build-arg SOURCE_REVISION=$rev --target server -t mononoke:$rev .
+#   podman build ...the same... -t mononoke:$rev-tools .
+#
+# The builder stage runs the repository's getdeps build, which takes hours on
+# a small machine and downloads its dependencies: pass proxy settings as
+# --build-arg http_proxy=... https_proxy=... if the build host needs them.
+#
+# To package binaries built elsewhere instead (on the same distribution
+# release as the base image), put them in a directory inside the context and
+# skip the builder stage:
+#
+#   podman build ... --build-arg ARTIFACTS=prebuilt --build-arg PREBUILT_DIR=path/to/bin .
+#
+# What decides the result besides the source: BASE_IMAGE and APT_SNAPSHOT.
+# Raise both together, at least monthly, and rebuild: that is how the images
+# get the distribution's security fixes. With APT_SNAPSHOT empty the
+# distribution packages are whatever the archive holds on the day. The
+# snapshot service can be much slower than the archive's mirrors.
+
+# Every stage uses one base image, pinned by digest, so the libraries the
+# binaries are linked against are the ones they run with.
+ARG BASE_IMAGE=docker.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+# A timestamp of snapshot.ubuntu.com, such as 20261201T000000Z: every stage
+# then installs the packages of that moment. Empty: the current ones.
+ARG APT_SNAPSHOT=""
+# The stage the images take their files from: builder or prebuilt.
+ARG ARTIFACTS=builder
+
+FROM ${BASE_IMAGE} AS base
+
+ARG APT_SNAPSHOT
+ENV DEBIAN_FRONTEND=noninteractive
+# The snapshot service speaks HTTPS, which needs the CA certificates first:
+# that package and the TLS library it depends on come from the archive as
+# it is today, in this stage and the builder. The server and tools images
+# start from the base image again and take everything from the snapshot.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && if [ -n "${APT_SNAPSHOT}" ]; then \
+        printf 'APT::Snapshot "%s";\nAcquire::Retries "5";\n' "${APT_SNAPSHOT}" > /etc/apt/apt.conf.d/50snapshot; \
+        apt-get update; \
+    fi \
+    && apt-get -y upgrade \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM base AS builder
+
+# Empty takes the version the project's getdeps manifest names.
+ARG RUST_VERSION=""
+ARG RUSTUP_VERSION=1.28.2
+ARG RUSTUP_SHA256_AMD64=20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c
+ARG RUSTUP_SHA256_ARM64=e3853c5a252fca15252d07cb23a1bdd9377a8c6f3efa01531109281ae47f841c
+# getdeps build type: MinSizeRel is what the project's manifest asks for.
+ARG BUILD_TYPE=MinSizeRel
+# Parallel build jobs; 0 leaves the choice to getdeps.
+ARG NUM_JOBS=0
+ARG TARGETARCH
+
+ENV CARGO_HOME=/opt/cargo \
+    RUSTUP_HOME=/opt/rustup \
+    PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    # Everything is compiled with GCC; clang is only there for the bindings.
+    CC=gcc \
+    CXX=g++ \
+    # The code uses unstable features on a stable toolchain.
+    RUSTC_BOOTSTRAP=1 \
+    # getdeps installs Python packages with pip, unpinned: this pins them.
+    PIP_CONSTRAINT=/etc/pip-constraints.txt \
+    PIP_BREAK_SYSTEM_PACKAGES=1
+
+# clang and libclang: the SQLite bindings are generated at build time.
+# pip: getdeps installs a Python package with it after the system packages.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential clang curl git libclang-dev pkg-config \
+        python3 python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# The system packages getdeps wants, the Rust version and the dependencies
+# getdeps builds depend only on its manifests and the revisions it pins, so
+# these layers are reused when only the source changes.
+COPY build build
+COPY eden/mononoke/deploy/image/pip-constraints.txt /etc/pip-constraints.txt
+RUN apt-get update \
+    && python3 build/fbcode_builder/getdeps.py --allow-system-packages \
+        install-system-deps --recursive mononoke \
+    && python3 build/fbcode_builder/getdeps.py --allow-system-packages \
+        install-system-deps --recursive patchelf \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+        amd64) triple=x86_64-unknown-linux-gnu; sum="${RUSTUP_SHA256_AMD64}" ;; \
+        arm64) triple=aarch64-unknown-linux-gnu; sum="${RUSTUP_SHA256_ARM64}" ;; \
+        *) echo "unsupported architecture" >&2; exit 1 ;; \
+    esac; \
+    version="${RUST_VERSION}"; \
+    [ -n "$version" ] || version=$(sed -n 's/^rust_version *= *//p' build/fbcode_builder/manifests/mononoke); \
+    curl -fsSL -o /tmp/rustup-init \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${triple}/rustup-init"; \
+    echo "${sum}  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$version"; \
+    rm /tmp/rustup-init
+
+RUN set -eu; \
+    jobs=""; [ "${NUM_JOBS}" = "0" ] || jobs="--num-jobs ${NUM_JOBS}"; \
+    python3 build/fbcode_builder/getdeps.py --allow-system-packages build --no-tests \
+        --only-deps --build-type "${BUILD_TYPE}" ${jobs} --src-dir=. mononoke
+
+COPY . .
+
+# Fail in seconds, not after the build, if the knob file would crash a server.
+RUN python3 eden/mononoke/deploy/knobs/check_knobs.py \
+        --baseline eden/mononoke/common/mononoke_macros/test_just_knobs/just_knobs.json \
+    && python3 -m unittest discover -s eden/mononoke/deploy/knobs \
+    && python3 -m unittest discover -s eden/mononoke/deploy/config
+
+# The revision is recorded in the binaries, for their build information
+# metric, and in the images. The build context has no .git, so it cannot be
+# found here: see the command at the top for one that marks a changed tree.
+ARG SOURCE_REVISION=""
+RUN set -eu; \
+    [ -n "${SOURCE_REVISION}" ] || { echo "pass --build-arg SOURCE_REVISION=..." >&2; exit 1; }; \
+    jobs=""; [ "${NUM_JOBS}" = "0" ] || jobs="--num-jobs ${NUM_JOBS}"; \
+    MONONOKE_BUILD_REVISION="${SOURCE_REVISION}" \
+    python3 build/fbcode_builder/getdeps.py --allow-system-packages build --no-tests \
+        --build-type "${BUILD_TYPE}" ${jobs} --src-dir=. mononoke \
+        --project-install-prefix mononoke:/
+
+# getdeps does not build with --locked: make sure it resolved every crate
+# to what the committed Cargo.lock says.
+RUN eden/mononoke/deploy/image/check-lock.sh
+
+# Copies the executables, stripped, with the shared libraries getdeps built
+# for them, and points their run path at /usr/local/lib.
+RUN python3 build/fbcode_builder/getdeps.py --allow-system-packages fixup-dyn-deps --strip \
+        --src-dir=. mononoke /out --project-install-prefix mononoke:/ \
+        --final-install-prefix /usr/local
+
+# A tree without the MySQL migrations gives images that cannot create their
+# schema: say so on purpose with --build-arg ALLOW_NO_SCHEMA=1.
+ARG ALLOW_NO_SCHEMA=""
+RUN SOURCE_REVISION="${SOURCE_REVISION}" ALLOW_NO_SCHEMA="${ALLOW_NO_SCHEMA}" \
+        eden/mononoke/deploy/image/collect-runtime.sh /out /rootfs \
+    && python3 eden/mononoke/deploy/image/collect-notices.py /rootfs/notices
+
+FROM base AS prebuilt
+
+# A directory of the context holding mononoke, git_server, lfs_server,
+# admin, gitimport and walker.
+ARG PREBUILT_DIR=prebuilt
+# Packages owning the shared libraries those binaries load, if the base image
+# lacks them: collect-runtime.sh names what is missing.
+ARG PREBUILT_PACKAGES=""
+ARG SOURCE_REVISION=""
+ARG ALLOW_NO_SCHEMA=""
+
+RUN if [ -n "${PREBUILT_PACKAGES}" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends ${PREBUILT_PACKAGES} \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+WORKDIR /src
+COPY LICENSE LICENSE
+COPY eden/mononoke/deploy eden/mononoke/deploy
+COPY configerator/structs/scm/mononoke configerator/structs/scm/mononoke
+# For the MySQL migrations and the repo lifecycle tool, when the tree has them.
+COPY eden/mononoke/tools eden/mononoke/tools
+COPY ${PREBUILT_DIR} /out/bin
+RUN [ -n "${SOURCE_REVISION}" ] || { echo "pass --build-arg SOURCE_REVISION=..." >&2; exit 1; }; \
+    SOURCE_REVISION="${SOURCE_REVISION}" ALLOW_NO_SCHEMA="${ALLOW_NO_SCHEMA}" \
+        eden/mononoke/deploy/image/collect-runtime.sh /out /rootfs \
+    && install -D LICENSE /rootfs/notices/LICENSE
+
+FROM ${ARTIFACTS} AS artifacts
+
+# The servers alone. No package is added to the base image beyond what the
+# binaries load, and nothing in it runs with another user's rights.
+FROM ${BASE_IMAGE} AS server
+
+ARG APT_SNAPSHOT
+ARG MONONOKE_UID=10001
+ARG SOURCE_REVISION=""
+LABEL org.opencontainers.image.title="mononoke-server" \
+      org.opencontainers.image.source="https://github.com/meta/sapling" \
+      org.opencontainers.image.revision="${SOURCE_REVISION}" \
+      org.opencontainers.image.version="${SOURCE_REVISION}" \
+      org.opencontainers.image.licenses="GPL-2.0-only"
+ENV DEBIAN_FRONTEND=noninteractive
+
+# CA certificates as a file, for the servers and for the package manager:
+# the package would bring a TLS toolkit with it.
+COPY --from=artifacts /rootfs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+# runtime-packages.txt lists the distribution packages that own the shared
+# libraries the binaries load, found by collect-runtime.sh.
+COPY --from=artifacts /rootfs/runtime-packages.txt /tmp/runtime-packages.txt
+RUN if [ -n "${APT_SNAPSHOT}" ]; then \
+        printf 'APT::Snapshot "%s";\nAcquire::Retries "5";\n' "${APT_SNAPSHOT}" > /etc/apt/apt.conf.d/50snapshot; \
+    fi \
+    && apt-get update \
+    && apt-get -y upgrade \
+    && xargs -a /tmp/runtime-packages.txt apt-get install -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* /tmp/runtime-packages.txt \
+    && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
+    && groupadd --system --gid "${MONONOKE_UID}" mononoke \
+    && useradd --system --uid "${MONONOKE_UID}" --gid mononoke --no-create-home \
+        --home-dir /var/lib/mononoke --shell /usr/sbin/nologin mononoke \
+    && install -d -o mononoke -g mononoke /var/lib/mononoke
+
+COPY --from=artifacts /rootfs/server/usr/local /usr/local
+# The licence of this software and of what is linked into the binaries.
+COPY --from=artifacts /rootfs/notices /usr/local/share/mononoke/notices
+
+USER ${MONONOKE_UID}:${MONONOKE_UID}
+WORKDIR /var/lib/mononoke
+# The chart sets the command; alone, the image prints what it holds.
+CMD ["/usr/local/bin/mononoke-image-info"]
+
+# The server image plus the tools. python3 runs mononoke-config, the repo
+# lifecycle tool and, with PyMySQL, the schema migrations; the MySQL client
+# creates the servers' database user; git and git-lfs are for imports.
+FROM server AS full
+
+ARG MONONOKE_UID=10001
+LABEL org.opencontainers.image.title="mononoke"
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates git git-lfs mysql-client-core-8.0 \
+        python3 python3-cryptography python3-pymysql \
+    && rm -rf /var/lib/apt/lists/* \
+    && find / -xdev -type f -perm /6000 -exec chmod a-s {} +
+
+COPY --from=artifacts /rootfs/full/usr/local /usr/local
+
+USER ${MONONOKE_UID}:${MONONOKE_UID}

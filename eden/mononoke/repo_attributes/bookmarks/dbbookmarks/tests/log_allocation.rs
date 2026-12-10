@@ -52,6 +52,12 @@ fn by_name_knobs() -> JustKnobsInMemory {
 async fn name_scoped_ids_reuse_numbers_and_order_recreation(fb: FacebookInit) -> Result<()> {
     let ctx = CoreContext::test_mock(fb);
     let store = SqlBookmarksBuilder::with_sqlite_in_memory()?.with_repo_id(REPO_ZERO);
+    // Ids repeat within a repository in this mode, which the MySQL schema
+    // refuses (see mysql-bookmarks.sql and tests/mysql_concurrency.rs).
+    #[cfg(all(not(fbcode_build), mononoke_test_mysql))]
+    if store.write_connection().is_stock_mysql() {
+        return Ok(());
+    }
     let first = BookmarkKey::new("heads/first")?;
     let second = BookmarkKey::new("heads/second")?;
     let created = BookmarkKey::new("heads/created")?;
@@ -126,6 +132,12 @@ async fn name_scoped_ids_reuse_numbers_and_order_recreation(fb: FacebookInit) ->
 async fn case_distinct_names_have_independent_sequences(fb: FacebookInit) -> Result<()> {
     let ctx = CoreContext::test_mock(fb);
     let store = SqlBookmarksBuilder::with_sqlite_in_memory()?.with_repo_id(REPO_ZERO);
+    // Ids repeat within a repository in this mode, which the MySQL schema
+    // refuses (see mysql-bookmarks.sql and tests/mysql_concurrency.rs).
+    #[cfg(all(not(fbcode_build), mononoke_test_mysql))]
+    if store.write_connection().is_stock_mysql() {
+        return Ok(());
+    }
     with_just_knobs_async(
         by_name_knobs(),
         async {

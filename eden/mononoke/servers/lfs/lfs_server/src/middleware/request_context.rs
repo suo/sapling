@@ -64,6 +64,9 @@ impl LfsMethod {
 pub struct RequestContext {
     pub ctx: CoreContext,
     pub repository: Option<String>,
+    /// Whether `repository` is one this server has, rather than only a
+    /// name from the request.
+    pub repository_resolved: bool,
     pub method: Option<LfsMethod>,
     #[allow(dead_code)]
     pub error_msg: Option<String>,
@@ -75,6 +78,7 @@ impl RequestContext {
         Self {
             ctx,
             repository: None,
+            repository_resolved: false,
             method: None,
             error_msg: None,
             should_log,
@@ -84,6 +88,11 @@ impl RequestContext {
     pub fn set_request(&mut self, repository: String, method: LfsMethod) {
         self.repository = Some(repository);
         self.method = Some(method);
+    }
+
+    /// The repository named by the request exists.
+    pub fn set_repository_resolved(&mut self) {
+        self.repository_resolved = true;
     }
 }
 

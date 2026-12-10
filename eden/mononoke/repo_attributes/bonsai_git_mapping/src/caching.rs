@@ -376,3 +376,25 @@ impl KeyedEntityStore<GitSha1, BonsaiGitMappingCacheEntry> for CacheRequest<'_> 
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use mononoke_macros::mononoke;
+    use mononoke_types_mocks::changesetid::ONES_CSID;
+    use mononoke_types_mocks::hash::ONES_GIT_SHA1;
+
+    use super::*;
+
+    #[mononoke::test]
+    fn cache_keys_are_per_repository() {
+        for key in [
+            BonsaiOrGitSha::Bonsai(ONES_CSID),
+            BonsaiOrGitSha::GitSha1(ONES_GIT_SHA1),
+        ] {
+            assert_ne!(
+                get_cache_key(RepositoryId::new(0), &key),
+                get_cache_key(RepositoryId::new(1), &key),
+            );
+        }
+    }
+}

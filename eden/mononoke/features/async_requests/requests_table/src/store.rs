@@ -37,6 +37,121 @@ use crate::RowId;
 use crate::types::QueueStats;
 use crate::types::QueueStatsEntry;
 
+#[cfg(fbcode_build)]
+mononoke_queries! {
+    read AddRequestWithRepoAndRootIfAbsent(request_type: RequestType, repo_id: RepositoryId, args_blobstore_key: BlobstoreKey, created_at: Timestamp, root_request_id: RowId, created_by: Option<String>) -> (RowId) {
+        mysql("INSERT INTO long_running_request_queue
+            (request_type, repo_id, args_blobstore_key, status, created_at, root_request_id, created_by)
+         VALUES ({request_type}, {repo_id}, {args_blobstore_key}, 'new', {created_at}, {root_request_id}, {created_by})
+         ON DUPLICATE KEY UPDATE id = id
+         RETURNING id
+        ")
+        sqlite("INSERT INTO long_running_request_queue
+            (request_type, repo_id, args_blobstore_key, status, created_at, root_request_id, created_by)
+         VALUES ({request_type}, {repo_id}, {args_blobstore_key}, 'new', {created_at}, {root_request_id}, {created_by})
+         ON CONFLICT(root_request_id, request_type, repo_id, args_blobstore_key) DO UPDATE SET id = id
+         RETURNING id
+        ")
+    }
+}
+
+// Stock MySQL has no `INSERT ... RETURNING`, so the open-source build adds
+// the request and then reads its id, in one transaction.
+#[cfg(not(fbcode_build))]
+mononoke_queries! {
+    write AddRequestWithRepoAndRootIfAbsentInsert(request_type: RequestType, repo_id: RepositoryId, args_blobstore_key: BlobstoreKey, created_at: Timestamp, root_request_id: RowId, created_by: Option<String>) {
+        none,
+        mysql("INSERT INTO long_running_request_queue
+            (request_type, repo_id, args_blobstore_key, status, created_at, root_request_id, created_by)
+         VALUES ({request_type}, {repo_id}, {args_blobstore_key}, 'new', {created_at}, {root_request_id}, {created_by})
+         ON DUPLICATE KEY UPDATE id = id
+        ")
+        sqlite("INSERT INTO long_running_request_queue
+            (request_type, repo_id, args_blobstore_key, status, created_at, root_request_id, created_by)
+         VALUES ({request_type}, {repo_id}, {args_blobstore_key}, 'new', {created_at}, {root_request_id}, {created_by})
+         ON CONFLICT(root_request_id, request_type, repo_id, args_blobstore_key) DO UPDATE SET id = id
+        ")
+    }
+
+    // On MySQL a locking read: it sees a row committed after this
+    // transaction took its snapshot, and the insert above has locked it.
+    read AddRequestWithRepoAndRootIfAbsentSelect(request_type: RequestType, repo_id: RepositoryId, args_blobstore_key: BlobstoreKey, root_request_id: RowId) -> (RowId) {
+        mysql("SELECT id FROM long_running_request_queue
+         WHERE root_request_id = {root_request_id} AND request_type = {request_type}
+           AND repo_id = {repo_id} AND args_blobstore_key = {args_blobstore_key}
+         FOR SHARE
+        ")
+        sqlite("SELECT id FROM long_running_request_queue
+         WHERE root_request_id = {root_request_id} AND request_type = {request_type}
+           AND repo_id = {repo_id} AND args_blobstore_key = {args_blobstore_key}
+        ")
+    }
+}
+
+/// `AddRequestWithRepoAndRootIfAbsent` as the two statements above.
+#[cfg(not(fbcode_build))]
+#[allow(non_snake_case)]
+mod AddRequestWithRepoAndRootIfAbsent {
+    use sql_ext::SqlQueryTelemetry;
+    use sql_ext::Transaction;
+
+    use super::*;
+
+    pub async fn query(
+        connection: &Connection,
+        sql_query_tel: SqlQueryTelemetry,
+        request_type: &RequestType,
+        repo_id: &RepositoryId,
+        args_blobstore_key: &BlobstoreKey,
+        created_at: &Timestamp,
+        root_request_id: &RowId,
+        created_by: &Option<String>,
+    ) -> Result<Vec<(RowId,)>> {
+        let transaction = connection.start_transaction(sql_query_tel).await?;
+        let (transaction, rows) = query_with_transaction(
+            transaction,
+            request_type,
+            repo_id,
+            args_blobstore_key,
+            created_at,
+            root_request_id,
+            created_by,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(rows)
+    }
+
+    pub async fn query_with_transaction(
+        transaction: Transaction,
+        request_type: &RequestType,
+        repo_id: &RepositoryId,
+        args_blobstore_key: &BlobstoreKey,
+        created_at: &Timestamp,
+        root_request_id: &RowId,
+        created_by: &Option<String>,
+    ) -> Result<(Transaction, Vec<(RowId,)>)> {
+        let (transaction, _) = AddRequestWithRepoAndRootIfAbsentInsert::query_with_transaction(
+            transaction,
+            request_type,
+            repo_id,
+            args_blobstore_key,
+            created_at,
+            root_request_id,
+            created_by,
+        )
+        .await?;
+        AddRequestWithRepoAndRootIfAbsentSelect::query_with_transaction(
+            transaction,
+            request_type,
+            repo_id,
+            args_blobstore_key,
+            root_request_id,
+        )
+        .await
+    }
+}
+
 mononoke_queries! {
     read TestGetRequest(id: RowId) -> (
         RowId,
@@ -501,21 +616,6 @@ mononoke_queries! {
          (request_type, repo_id, args_blobstore_key, status, created_at, root_request_id, created_by)
          VALUES ({request_type}, {repo_id}, {args_blobstore_key}, 'new', {created_at}, {root_request_id}, {created_by})
         "
-    }
-
-    read AddRequestWithRepoAndRootIfAbsent(request_type: RequestType, repo_id: RepositoryId, args_blobstore_key: BlobstoreKey, created_at: Timestamp, root_request_id: RowId, created_by: Option<String>) -> (RowId) {
-        mysql("INSERT INTO long_running_request_queue
-            (request_type, repo_id, args_blobstore_key, status, created_at, root_request_id, created_by)
-         VALUES ({request_type}, {repo_id}, {args_blobstore_key}, 'new', {created_at}, {root_request_id}, {created_by})
-         ON DUPLICATE KEY UPDATE id = id
-         RETURNING id
-        ")
-        sqlite("INSERT INTO long_running_request_queue
-            (request_type, repo_id, args_blobstore_key, status, created_at, root_request_id, created_by)
-         VALUES ({request_type}, {repo_id}, {args_blobstore_key}, 'new', {created_at}, {root_request_id}, {created_by})
-         ON CONFLICT(root_request_id, request_type, repo_id, args_blobstore_key) DO UPDATE SET id = id
-         RETURNING id
-        ")
     }
 
     write AddRequestWithRoot(request_type: RequestType, args_blobstore_key: BlobstoreKey, created_at: Timestamp, root_request_id: RowId, created_by: Option<String>) {
@@ -2339,6 +2439,10 @@ impl LongRunningRequestsQueue for SqlLongRunningRequestsQueue {
         ctx: &CoreContext,
         request_types: &[&str],
     ) -> Result<i64> {
+        if request_types.is_empty() {
+            // `IN ()` is not valid on every server; it would count nothing.
+            return Ok(0);
+        }
         let types: Vec<RequestType> = request_types
             .iter()
             .map(|t| RequestType(t.to_string()))

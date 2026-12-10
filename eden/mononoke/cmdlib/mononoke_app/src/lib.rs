@@ -12,6 +12,8 @@ pub mod args;
 mod builder;
 mod extension;
 pub mod monitoring;
+#[cfg(not(fbcode_build))]
+mod ops;
 mod pager;
 mod repos_manager;
 #[cfg(fbcode_build)]
@@ -51,6 +53,9 @@ pub mod macro_export {
 /// }
 /// ```
 ///
+///   A module may carry attributes such as `#[cfg(...)]`; they apply to its
+///   subcommand as well.
+///
 /// * Each command should provide two things at the root of its module:
 ///
 ///   * A `CommandArgs` type which should derive `clap::Parser` and represents
@@ -69,7 +74,7 @@ pub mod macro_export {
 ///     selected subcommand.
 #[macro_export]
 macro_rules! subcommands {
-    ( $( mod $command:ident; )* ) => {
-        $crate::macro_export::base_app::subcommands!{ type App = $crate::MononokeApp; $( mod $command; )* }
+    ( $( $(#[$attr:meta])* mod $command:ident; )* ) => {
+        $crate::macro_export::base_app::subcommands!{ type App = $crate::MononokeApp; $( $(#[$attr])* mod $command; )* }
     }
 }

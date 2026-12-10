@@ -1171,6 +1171,13 @@ impl BookmarkTransaction for SqlBookmarksTransaction {
             let mut attempt = 0;
             let result: Result<(sql_ext::Transaction, u64), _> = loop {
                 attempt += 1;
+                // On stock MySQL the usual reason to be here again is a
+                // lost race for the next log id: let the others finish.
+                #[cfg(not(fbcode_build))]
+                if attempt > 1 {
+                    sql_ext::oss_mysql::backoff_after_contention(&write_connection, attempt - 1)
+                        .await;
+                }
 
                 let mut txn = write_connection
                     .start_transaction(ctx.sql_query_telemetry())
@@ -1189,6 +1196,16 @@ impl BookmarkTransaction for SqlBookmarksTransaction {
                 match payload.attempt_write(&ctx, txn).await {
                     Err(BookmarkTransactionError::RetryableError(_))
                         if attempt < MAX_BOOKMARK_TRANSACTION_ATTEMPT_COUNT =>
+                    {
+                        continue;
+                    }
+                    // A deadlock rolled the whole transaction back, as when
+                    // two writers create the same bookmark.
+                    #[cfg(not(fbcode_build))]
+                    Err(BookmarkTransactionError::Other(err))
+                        if attempt < MAX_BOOKMARK_TRANSACTION_ATTEMPT_COUNT
+                            && sql_ext::oss_mysql::classify(&err)
+                                == Some(sql_ext::oss_mysql::MysqlErrorKind::Deadlock) =>
                     {
                         continue;
                     }

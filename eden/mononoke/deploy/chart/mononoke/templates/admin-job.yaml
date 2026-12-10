@@ -1,0 +1,75 @@
+{{- include "mononoke.validate" . }}
+{{- if .Values.adminJob.enabled }}
+# A one-off command with the servers' config and credentials.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: {{ include "mononoke.fullname" . }}-{{ .Values.adminJob.name }}-
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        {{- include "mononoke.labels" . | nindent 8 }}
+        app.kubernetes.io/component: admin
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "mononoke.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.common.podSecurityContext | nindent 8 }}
+      containers:
+        - name: admin
+          image: {{ include "mononoke.toolsImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [{{ .Values.adminJob.command | quote }}]
+          workingDir: /scratch
+          args:
+            {{- include "mononoke.configArgs" . | nindent 12 }}
+            {{- include "mononoke.cacheArgs" (dict "cacheSizeGb" .Values.adminJob.cacheSizeGb) | nindent 12 }}
+            {{- range .Values.adminJob.args }}
+            - {{ tpl . $ | quote }}
+            {{- end }}
+          {{- with include "mononoke.serverEnv" . | trim }}
+          env:
+            {{- . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.common.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.adminJob.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "mononoke.configVolumeMounts" . | nindent 12 }}
+            - name: scratch
+              mountPath: /scratch
+            {{- with .Values.common.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        {{- include "mononoke.configVolumes" . | nindent 8 }}
+        - name: scratch
+          {{- if .Values.adminJob.scratch.storageClass }}
+          ephemeral:
+            volumeClaimTemplate:
+              spec:
+                accessModes: ["ReadWriteOnce"]
+                storageClassName: {{ .Values.adminJob.scratch.storageClass }}
+                resources:
+                  requests:
+                    storage: {{ .Values.adminJob.scratch.sizeLimit }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.adminJob.scratch.sizeLimit }}
+          {{- end }}
+        {{- with .Values.common.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

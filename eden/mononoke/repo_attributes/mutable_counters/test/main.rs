@@ -108,6 +108,27 @@ async fn test_counter_conditional_update(fb: FacebookInit) -> Result<()> {
     );
     assert_eq!(mutable_counters.get_counter(&ctx, "counter2").await?, None);
 
+    // To the value it has: succeeds only if it has that value.
+    assert!(
+        mutable_counters
+            .set_counter(&ctx, "counter", 2, Some(2))
+            .await?
+    );
+    assert!(
+        !mutable_counters
+            .set_counter(&ctx, "counter", 7, Some(7))
+            .await?
+    );
+    assert!(
+        !mutable_counters
+            .set_counter(&ctx, "counter2", 7, Some(7))
+            .await?
+    );
+    assert_eq!(
+        mutable_counters.get_counter(&ctx, "counter").await?,
+        Some(2)
+    );
+
     Ok(())
 }
 
@@ -238,5 +259,65 @@ async fn test_set_counters_empty_is_noop(fb: FacebookInit) -> Result<()> {
         mutable_counters.get_all_counters(&ctx).await?,
         vec![("a".to_owned(), 1)]
     );
+    Ok(())
+}
+
+/// The path a server takes with an `oss_remote` metadata config. Needs a
+/// MySQL server: built only for test runs against one.
+#[cfg(all(not(fbcode_build), mononoke_test_mysql))]
+#[mononoke::fbinit_test]
+async fn test_oss_remote_metadata_config(fb: FacebookInit) -> Result<()> {
+    use metaconfig_types::MetadataDatabaseConfig;
+    use metaconfig_types::OssRemoteDatabaseConfig;
+    use metaconfig_types::OssRemoteMetadataDatabaseConfig;
+    use sql_construct::SqlConstructFromMetadataDatabaseConfig;
+    use sql_ext::facebook::MysqlOptions;
+
+    // A fresh database with the counters table.
+    let Some(connections) = sql_ext::oss_mysql::test_mysql_connections(
+        SqlMutableCountersBuilder::LABEL,
+        SqlMutableCountersBuilder::CREATION_QUERY,
+    )?
+    else {
+        return Ok(());
+    };
+    let var = |name: &str| std::env::var(name).expect(name);
+    let db = OssRemoteDatabaseConfig {
+        host: var("MONONOKE_TEST_MYSQL_HOST"),
+        port: std::env::var("MONONOKE_TEST_MYSQL_PORT").map_or(3306, |port| port.parse().unwrap()),
+        database: sql_ext::oss_mysql::database_name(&connections.write_connection).unwrap(),
+        user_secret: var("MONONOKE_TEST_MYSQL_USER_SECRET"),
+        password_secret: var("MONONOKE_TEST_MYSQL_PASSWORD_SECRET"),
+    };
+    let config = MetadataDatabaseConfig::OssRemote(OssRemoteMetadataDatabaseConfig {
+        production: db.clone(),
+        commit_graph: db.clone(),
+        bookmarks: db.clone(),
+        bonsai_hg_mapping: db.clone(),
+        filenodes: db.clone(),
+        mutation: db.clone(),
+        sparse_profiles: db,
+        bonsai_blob_mapping: None,
+        deletion_log: None,
+        commit_derived_data_mapping: None,
+    });
+    let ctx = CoreContext::test_mock(fb);
+    let options = MysqlOptions::default();
+
+    let counters =
+        SqlMutableCountersBuilder::with_metadata_database_config(fb, &config, &options, false)
+            .await?
+            .build(REPO_ZERO);
+    counters.set_counter(&ctx, "counter", 7, None).await?;
+    assert_eq!(counters.get_counter(&ctx, "counter").await?, Some(7));
+
+    // Read-only storage: reads work and the server refuses writes.
+    let readonly =
+        SqlMutableCountersBuilder::with_metadata_database_config(fb, &config, &options, true)
+            .await?
+            .build(REPO_ZERO);
+    assert_eq!(readonly.get_counter(&ctx, "counter").await?, Some(7));
+    assert!(readonly.set_counter(&ctx, "counter", 8, None).await.is_err());
+    assert_eq!(counters.get_counter(&ctx, "counter").await?, Some(7));
     Ok(())
 }

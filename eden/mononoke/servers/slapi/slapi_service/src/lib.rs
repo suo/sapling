@@ -35,6 +35,7 @@ use gotham_ext::middleware::LoadMiddleware;
 use gotham_ext::middleware::LogMiddleware;
 use gotham_ext::middleware::MetadataMiddleware;
 use gotham_ext::middleware::PostResponseMiddleware;
+use gotham_ext::middleware::RequestAuth;
 use gotham_ext::middleware::RequestContextMiddleware;
 use gotham_ext::middleware::ScubaMiddleware;
 use gotham_ext::middleware::ServerIdentityMiddleware;
@@ -68,6 +69,7 @@ pub fn build<R: Send + Sync + Clone + 'static>(
     common_config: &CommonConfig,
     readonly: bool,
     mtls_disabled: bool,
+    request_auth: RequestAuth,
     config_store: &ConfigStore,
     is_shadow_tier: bool,
     tls_ca_path: Option<&Path>,
@@ -130,13 +132,16 @@ pub fn build<R: Send + Sync + Clone + 'static>(
     let handler = MononokeHttpHandler::builder()
         .with_root_trace_selector(crate::handlers::select_root_trace_endpoint)
         .add(TlsSessionDataMiddleware::new(tls_session_data_log_path)?)
-        .add(MetadataMiddleware::new(
-            fb,
-            common_config.internal_identity.clone(),
-            ClientEntryPoint::SaplingRemoteApi,
-            mtls_disabled,
-            true,
-        ))
+        .add(
+            MetadataMiddleware::new(
+                fb,
+                common_config.internal_identity.clone(),
+                ClientEntryPoint::SaplingRemoteApi,
+                mtls_disabled,
+                true,
+            )
+            .with_request_auth(request_auth),
+        )
         .add(ServerIdentityMiddleware::new(HeaderValue::from_static(
             "edenapi_server",
         )))

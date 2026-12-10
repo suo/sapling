@@ -176,6 +176,8 @@ mod test {
             rows,
             vec![("one".to_string(), 45), ("three".to_string(), 55)]
         );
+        // No profiles asked for, none found.
+        assert_eq!(sql.get_profiles_sizes(&ctx, TWOS_CSID, vec![]).await?, vec![]);
         Ok(())
     }
 }

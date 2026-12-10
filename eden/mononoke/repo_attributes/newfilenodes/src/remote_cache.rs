@@ -415,6 +415,21 @@ pub mod test {
     const TIMEOUT_MS: u64 = 100;
     const SLEEP_MS: u64 = 5;
 
+    #[mononoke::test]
+    fn cache_keys_are_per_repository() {
+        let path = RepoPath::file("file").unwrap();
+        let path = PathWithHash::from_repo_path(&path);
+        let other = mononoke_types::RepositoryId::new(1);
+        assert_ne!(
+            filenode_cache_key(REPO_ZERO, &path, &ONES_FNID).key,
+            filenode_cache_key(other, &path, &ONES_FNID).key,
+        );
+        assert_ne!(
+            history_cache_key(REPO_ZERO, &path, None).key,
+            history_cache_key(other, &path, None).key,
+        );
+    }
+
     fn filenode() -> FilenodeInfo {
         FilenodeInfo {
             filenode: ONES_FNID,

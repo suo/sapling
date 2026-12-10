@@ -1,0 +1,67 @@
+{{- include "mononoke.validate" . }}
+{{- if eq .Values.migrations.mode "hook" }}
+# Applies the schema before the servers of this revision start.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "mononoke.fullname" . }}-migrate
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "mononoke.labels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.common.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "mononoke.toolsImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["mononoke-migrate"]
+          args:
+            {{- include "mononoke.migrateArgs" . | nindent 12 }}
+          env:
+            {{- include "mononoke.migrateEnv" . | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.common.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+          volumeMounts:
+            - name: {{ include "mononoke.fullname" . }}-tmp
+              mountPath: /tmp
+            {{- include "mononoke.databaseVolumeMounts" . | trim | nindent 12 }}
+            {{- with include "mononoke.migrateVolumeMounts" . | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: {{ include "mononoke.fullname" . }}-tmp
+          emptyDir: {}
+        {{- include "mononoke.databaseVolume" . | trim | nindent 8 }}
+        {{- with include "mononoke.migrateVolumes" . | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.common.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.common.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

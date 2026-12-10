@@ -114,6 +114,15 @@ Metrics (ODS/stats), logging (Scuba), tracing, dashboards, health checks, and pe
 **[6.4 - SCS Reduced Availability Workarounds](6.4-scs-reduced-availability.md)**
 How to work around SCS reduced availability when downstream consequences would be SEV1 or above. Covers immediate mitigation actions, alternative access paths, and guidance for downstream service owners.
 
+**[6.5 - Token Login](6.5-token-login.md)**
+Authenticating `git`, `git-lfs` and `sl` clients with tokens instead of client certificates: token files, OpenID Connect, TLS without client certificates, ACL reload, and client setup.
+
+**[6.6 - Metrics and Health Endpoints in Open-Source Builds](6.6-metrics-and-health-endpoints.md)**
+The Prometheus metrics and health listener of open-source builds: flags, endpoints, how stats map to metric names, the metrics worth watching, and logs for containers.
+
+**[6.7 - Repository Lifecycle](6.7-repository-lifecycle.md)**
+Operator runbook: create a repo, import an existing Git repository, verify that a repo's data is complete, and retire or rename a repo.
+
 ### Appendix A. Future Improvements
 
 **[A.1 - Better Engineering](A.1-better-engineering.md)**

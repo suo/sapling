@@ -97,6 +97,7 @@ dependencies = [
  "async_requests",
  "async_requests_client",
  "backsyncer",
+ "basename_suffix_skeleton_manifest_v3",
  "blame",
  "blobrepo_hg",
  "blobrepo_utils",
@@ -156,6 +157,7 @@ dependencies = [
  "filestore",
  "fixtures",
  "flate2",
+ "fsnodes",
  "futures 0.3.34",
  "futures_stats",
  "git_ref_content_mapping",
@@ -247,10 +249,12 @@ dependencies = [
  "sql_query_config",
  "strum",
  "synced_commit_mapping",
+ "tempfile",
  "test_repo_factory",
  "tests_utils",
  "thiserror 2.0.21",
  "time_measuring",
+ "token_auth",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -1606,7 +1610,7 @@ dependencies = [
  "bytes",
  "cacheblob",
  "cached_config",
- "cachelib",
+ "cachelib_local",
  "clap",
  "context",
  "fbinit",
@@ -2024,6 +2028,7 @@ dependencies = [
  "borrowed",
  "bytes",
  "cacheblob",
+ "cachelib_local",
  "clap",
  "context",
  "either",
@@ -3500,7 +3505,7 @@ dependencies = [
  "blobstore",
  "borrowed",
  "bytes",
- "cachelib",
+ "cachelib_local",
  "cloned",
  "context",
  "fbinit",
@@ -3538,11 +3543,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "cachelib"
+name = "cachelib_local"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bincode 2.0.1",
  "bytes",
+ "fbinit",
+ "linked-hash-map",
 ]
 
 [[package]]
@@ -3582,7 +3590,7 @@ dependencies = [
  "async-trait",
  "bincode 2.0.1",
  "bytes",
- "cachelib",
+ "cachelib_local",
  "cloned",
  "futures 0.3.34",
  "itertools 0.15.0",
@@ -4006,7 +4014,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arg_extensions",
- "cachelib",
+ "cachelib_local",
  "clap",
  "environment",
  "fbinit",
@@ -4063,6 +4071,7 @@ dependencies = [
  "panichandler",
  "scribe_ext",
  "scuba_ext",
+ "serde_json",
  "tracing",
  "tracing-glog",
  "tracing-log",
@@ -5884,6 +5893,7 @@ dependencies = [
  "sql",
  "test_repo_factory",
  "tests_utils",
+ "tokio",
 ]
 
 [[package]]
@@ -7884,6 +7894,7 @@ dependencies = [
  "stats",
  "strum",
  "thiserror 2.0.21",
+ "token_auth",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -8828,6 +8839,7 @@ dependencies = [
  "context",
  "either",
  "fbinit",
+ "fbinit-tokio",
  "fbthrift",
  "futures 0.3.34",
  "futures_stats",
@@ -8858,6 +8870,7 @@ dependencies = [
  "scuba_ext",
  "serde_json",
  "time_ext",
+ "token_auth",
  "tokio",
  "tokio-openssl",
  "tokio-util",
@@ -9215,6 +9228,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -10869,6 +10883,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time_ext",
  "time_window_counter",
+ "token_auth",
  "tokio",
  "tracing",
 ]
@@ -12205,6 +12220,7 @@ dependencies = [
  "executor_lib",
  "fbinit",
  "futures 0.3.34",
+ "gotham_ext",
  "metaconfig_types",
  "mononoke_api",
  "mononoke_app",
@@ -12216,6 +12232,7 @@ dependencies = [
  "scuba_ext",
  "secure_utils",
  "sharding_ext",
+ "token_auth",
  "tokio",
  "tracing",
 ]
@@ -12472,6 +12489,7 @@ dependencies = [
  "mononoke_macros",
  "mononoke_repos",
  "mononoke_types",
+ "ops_listener",
  "permission_checker",
  "redactedblobstore",
  "regex",
@@ -12489,6 +12507,7 @@ dependencies = [
  "shutdown_timeout",
  "sql_ext",
  "stats",
+ "stats_prometheus",
  "strum",
  "tls",
  "tokio",
@@ -13926,6 +13945,21 @@ dependencies = [
  "openssl-src",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "ops_listener"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "http 1.6.0",
+ "http-body-util",
+ "hyper 1.11.0",
+ "hyper-util",
+ "mononoke_macros",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -15992,7 +16026,7 @@ dependencies = [
  "bookmarks_cache",
  "bundle_uri",
  "cacheblob",
- "cachelib",
+ "cachelib_local",
  "caching_commit_graph_storage",
  "caching_ext",
  "commit_cloud",
@@ -16208,6 +16242,7 @@ dependencies = [
  "textwrap",
  "thiserror 2.0.21",
  "time_ext",
+ "token_auth",
  "tokio",
  "tokio-openssl",
  "tokio-util",
@@ -19410,6 +19445,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "stats_prometheus"
+version = "0.1.0"
+dependencies = [
+ "fbinit",
+ "libc",
+ "mononoke_macros",
+ "regex",
+ "stats",
+ "stats_traits",
+ "tracing",
+]
+
+[[package]]
 name = "stats_traits"
 version = "0.1.0"
 dependencies = [
@@ -20521,6 +20569,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "token_auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "clap",
+ "hex",
+ "http 1.6.0",
+ "http-body-util",
+ "hyper-openssl 0.10.3",
+ "hyper-util",
+ "mononoke_macros",
+ "openssl",
+ "permission_checker",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -21230,7 +21305,7 @@ dependencies = [
  "borrowed",
  "bytes",
  "cacheblob",
- "cachelib",
+ "cachelib_local",
  "cloned",
  "context",
  "fbinit",
@@ -22185,6 +22260,10 @@ dependencies = [
 
 [[patch.unused]]
 name = "async_process_traits"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "cachelib"
 version = "0.1.0"
 
 [[patch.unused]]

@@ -163,6 +163,18 @@ fn memcache_serialize(entry: &HgMutationCacheEntry) -> Bytes {
 const CHUNK_SIZE: usize = 1000;
 const PARALLEL_CHUNKS: usize = 1;
 
+fn cache_disposition(entry: &HgMutationCacheEntry) -> CacheDisposition {
+    // Writing a history does not invalidate a cached "no history", and a
+    // cache that is each process's own cannot be told to drop it.
+    #[cfg(not(fbcode_build))]
+    if entry.mutation_entries.is_empty() {
+        return CacheDisposition::Ignore;
+    }
+    #[cfg(fbcode_build)]
+    let _ = entry;
+    CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_hours(1)))
+}
+
 #[async_trait]
 impl HgMutationStore for CachedHgMutationStore {
     fn repo_id(&self) -> RepositoryId {
@@ -248,8 +260,8 @@ impl EntityStore<HgMutationCacheEntry> for CacheRequest<'_> {
         &inner_store.memcache
     }
 
-    fn cache_determinator(&self, _: &HgMutationCacheEntry) -> CacheDisposition {
-        CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_hours(1)))
+    fn cache_determinator(&self, entry: &HgMutationCacheEntry) -> CacheDisposition {
+        cache_disposition(entry)
     }
 
     caching_ext::impl_singleton_stats!("hg_mutation_store");
@@ -310,8 +322,8 @@ impl EntityStore<HgMutationCacheEntry> for SplitCacheRequest<'_> {
         &self.store.memcache
     }
 
-    fn cache_determinator(&self, _: &HgMutationCacheEntry) -> CacheDisposition {
-        CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_hours(1)))
+    fn cache_determinator(&self, entry: &HgMutationCacheEntry) -> CacheDisposition {
+        cache_disposition(entry)
     }
 
     caching_ext::impl_singleton_stats!("hg_mutation_store_split");
