@@ -186,7 +186,7 @@ impl ObjectStoreBlob {
         Ok(store.counted())
     }
 
-    fn prepare(
+    pub(crate) fn prepare(
         url: &str,
         options: ObjectStoreOptions,
         put_behaviour: PutBehaviour,
@@ -205,6 +205,14 @@ impl ObjectStoreBlob {
             presence: Arc::default(),
             create_if_absent_checked: OnceCell::new(),
         })
+    }
+
+    /// Take the check before the first write as passed, for tests of
+    /// single requests.
+    #[cfg(test)]
+    pub(crate) fn write_check_passed(self) -> Self {
+        let _ = self.create_if_absent_checked.set(());
+        self
     }
 
     fn counted(self) -> CountedBlobstore<Self> {

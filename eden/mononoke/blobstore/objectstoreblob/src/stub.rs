@@ -74,6 +74,23 @@ pub(crate) fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A way for an answer to go wrong on its way to the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// The connection is closed and nothing is sent.
+    Closed,
+    /// The same, with a TCP reset.
+    Reset,
+    /// The answer stops half way through its body, or through its head if
+    /// it has no body, although its length was announced.
+    Cut,
+    /// The same for a body sent in chunks: the last chunk never comes.
+    CutChunked,
+    /// Half the body, with no length announced, and the connection is
+    /// closed: an answer that looks whole to an HTTP client.
+    CutUnannounced,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Reply {
     status: u16,
@@ -83,6 +100,7 @@ pub(crate) struct Reply {
     delay: Duration,
     /// Send the body in pieces of this size, pausing before each.
     drip: Option<(usize, Duration)>,
+    fault: Option<Fault>,
 }
 
 impl Reply {
@@ -93,7 +111,13 @@ impl Reply {
             body: Vec::new(),
             delay: Duration::ZERO,
             drip: None,
+            fault: None,
         }
+    }
+
+    pub fn broken(mut self, fault: Fault) -> Self {
+        self.fault = Some(fault);
+        self
     }
 
     pub fn delayed(mut self, delay: Duration) -> Self {
@@ -232,8 +256,12 @@ fn serve(
         for (name, value) in &reply.headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
-        head.push_str(&format!("Content-Length: {}\r\n\r\n", reply.body.len()));
         std::thread::sleep(reply.delay);
+        if let Some(fault) = reply.fault {
+            let body = if is_head { &[][..] } else { &reply.body[..] };
+            return break_off(stream, fault, head, body);
+        }
+        head.push_str(&format!("Content-Length: {}\r\n\r\n", reply.body.len()));
         if stream.write_all(head.as_bytes()).is_err() {
             return;
         }
@@ -251,6 +279,45 @@ fn serve(
             }
         }
     }
+}
+
+/// Send what `fault` lets through of an answer, and close the connection.
+fn break_off(mut stream: TcpStream, fault: Fault, mut head: String, body: &[u8]) {
+    let half = &body[..body.len() / 2];
+    let sent = match fault {
+        Fault::Closed => Ok(()),
+        Fault::Reset => {
+            // Closing a socket that does not linger resets the connection.
+            let socket = tokio::net::TcpSocket::from_std_stream(stream);
+            let _ = socket.set_zero_linger();
+            return;
+        }
+        Fault::Cut | Fault::CutChunked | Fault::CutUnannounced if body.is_empty() => {
+            head.push_str("Content-Length: 0\r\n\r\n");
+            stream.write_all(&head.as_bytes()[..head.len() / 2])
+        }
+        Fault::Cut => {
+            head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+            stream
+                .write_all(head.as_bytes())
+                .and_then(|()| stream.write_all(half))
+        }
+        Fault::CutChunked => {
+            head.push_str("Transfer-Encoding: chunked\r\n\r\n");
+            head.push_str(&format!("{:x}\r\n", half.len()));
+            stream
+                .write_all(head.as_bytes())
+                .and_then(|()| stream.write_all(half))
+                .and_then(|()| stream.write_all(b"\r\n"))
+        }
+        Fault::CutUnannounced => {
+            head.push_str("Connection: close\r\n\r\n");
+            stream
+                .write_all(head.as_bytes())
+                .and_then(|()| stream.write_all(half))
+        }
+    };
+    let _ = sent.and_then(|()| stream.flush());
 }
 
 /// One bucket of a service reached with `s3://`, held in memory.
@@ -283,6 +350,12 @@ impl StubBucket {
     pub fn insert(&self, key: &str, value: &[u8]) {
         let mut objects = self.objects.lock().expect("lock poisoned");
         objects.insert(key.to_string(), value.to_vec());
+    }
+
+    /// The object stored under `key`, as the service knows it.
+    pub fn object(&self, key: &str) -> Option<Vec<u8>> {
+        let objects = self.objects.lock().expect("lock poisoned");
+        objects.get(key).cloned()
     }
 
     pub fn serve(&self) -> Stub {

@@ -85,9 +85,17 @@
 //! that replaces a blob, and an unlink, are not retried after a timeout and
 //! fail instead, because a late first attempt could replace or remove
 //! something written after it; the caller then knows the outcome is open.
+//!
+//! A lost connection, silence, an answer that breaks off and a server error
+//! are all failures of the request. None of them makes a blob look absent,
+//! a read return other bytes than were stored, or a write look done. A blob
+//! whose answer does not announce its length is refused, since nothing
+//! could tell whether it is whole.
 
 mod client;
 mod enumerate;
+#[cfg(test)]
+mod faults;
 pub mod key;
 mod location;
 mod request;
