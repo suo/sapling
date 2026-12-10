@@ -160,6 +160,9 @@ pub fn log_query_error(
     ) {
         tracing::error!("Failed to log error to MononokeXDBTelemetry logger: {log_err:?}");
     }
+    #[cfg(not(fbcode_build))]
+    error_stats::count(shard_name, query_name);
+
     let mut scuba = match setup_error_logging(
         sql_query_tel,
         granularity,
@@ -1168,4 +1171,25 @@ define_stats! {
         Count, Sum
     ),
 
+}
+
+/// Failed query attempts by shard and query, for builds that have no
+/// telemetry logger to send them to.
+#[cfg(not(fbcode_build))]
+mod error_stats {
+    use stats::prelude::*;
+
+    define_stats! {
+        prefix = "mononoke.sql_telemetry";
+        error: dynamic_timeseries("{}.error", (shard_name: String); Rate, Sum),
+        error_query: dynamic_timeseries(
+            "{}.error.query.{}", (shard_name: String, query_name: String);
+            Rate, Sum
+        ),
+    }
+
+    pub(super) fn count(shard_name: &str, query_name: &str) {
+        STATS::error.add_value(1, (shard_name.to_string(),));
+        STATS::error_query.add_value(1, (shard_name.to_string(), query_name.to_string()));
+    }
 }
