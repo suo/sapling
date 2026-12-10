@@ -5780,6 +5780,7 @@ dependencies = [
  "sql",
  "test_repo_factory",
  "tests_utils",
+ "tokio",
 ]
 
 [[package]]
