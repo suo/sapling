@@ -8,6 +8,7 @@ oncall("scm_server_infra")
 
 # Tests of commands that only open source builds of the admin tool have
 OSS_ONLY_TESTS = [
+    "test-admin-derived-data-check.t",
     "test-admin-git-source-of-truth.t",
 ]
 

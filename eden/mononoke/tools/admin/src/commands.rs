@@ -44,6 +44,8 @@ mononoke_app::subcommands! {
     mod cross_repo_config;
     mod derivation_queue;
     mod derived_data;
+    #[cfg(not(fbcode_build))]
+    mod derived_data_check;
     mod diff;
     mod drill;
     mod ephemeral_store;
