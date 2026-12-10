@@ -108,6 +108,27 @@ async fn test_counter_conditional_update(fb: FacebookInit) -> Result<()> {
     );
     assert_eq!(mutable_counters.get_counter(&ctx, "counter2").await?, None);
 
+    // To the value it has: succeeds only if it has that value.
+    assert!(
+        mutable_counters
+            .set_counter(&ctx, "counter", 2, Some(2))
+            .await?
+    );
+    assert!(
+        !mutable_counters
+            .set_counter(&ctx, "counter", 7, Some(7))
+            .await?
+    );
+    assert!(
+        !mutable_counters
+            .set_counter(&ctx, "counter2", 7, Some(7))
+            .await?
+    );
+    assert_eq!(
+        mutable_counters.get_counter(&ctx, "counter").await?,
+        Some(2)
+    );
+
     Ok(())
 }
 
@@ -264,7 +285,7 @@ async fn test_oss_remote_metadata_config(fb: FacebookInit) -> Result<()> {
     let db = OssRemoteDatabaseConfig {
         host: var("MONONOKE_TEST_MYSQL_HOST"),
         port: std::env::var("MONONOKE_TEST_MYSQL_PORT").map_or(3306, |port| port.parse().unwrap()),
-        database: connections.write_connection.shard_name().to_string(),
+        database: sql_ext::oss_mysql::database_name(&connections.write_connection).unwrap(),
         user_secret: var("MONONOKE_TEST_MYSQL_USER_SECRET"),
         password_secret: var("MONONOKE_TEST_MYSQL_PASSWORD_SECRET"),
     };
