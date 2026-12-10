@@ -73,6 +73,15 @@ mononoke_queries! {
         "SELECT {id}, MAX(name) FROM t WHERE id = {id}"
     }
 
+    read CountByIds(>list ids: u64) -> (u64) {
+        "SELECT COUNT(*) FROM t WHERE id IN {ids}"
+    }
+
+    write DeleteByIds(>list ids: u64) {
+        none,
+        "DELETE FROM t WHERE id IN {ids}"
+    }
+
     read SelectSession() -> (String, String, String, u64, u64) {
         "SELECT @@session.time_zone, @@session.transaction_isolation, @@collation_connection,
                 @@session.max_execution_time, @@session.transaction_read_only"
@@ -216,6 +225,43 @@ async fn queries_round_trip(fb: FacebookInit) -> Result<()> {
     txn.commit().await?;
     let rows = SelectNames::query(conn, telemetry(fb), &[1, 2]).await?;
     assert_eq!(rows, vec![(1, "one".to_string()), (2, "dos".to_string())]);
+    Ok(())
+}
+
+#[mononoke::fbinit_test]
+async fn empty_lists(fb: FacebookInit) -> Result<()> {
+    let Some(server) = Server::from_env() else {
+        return Ok(());
+    };
+    let _shared = SERVER_STATE.read().await;
+    let database = server.database("empty_lists")?;
+    let connections = server.connect(&database, false).await?;
+    let conn = &connections.write_connection;
+    InsertRows::query(conn, telemetry(fb), &[(&1, &"one".to_string(), &true, &None)]).await?;
+
+    // The server would reject `IN ()`; these never reach it.
+    assert_eq!(SelectNames::query(conn, telemetry(fb), &[]).await?, vec![]);
+    let res = DeleteByIds::query(conn, telemetry(fb), &[]).await?;
+    assert_eq!((res.affected_rows(), res.last_insert_id()), (0, None));
+
+    let txn = conn.start_transaction(telemetry(fb)).await?;
+    let (txn, rows) = SelectNames::query_with_transaction(txn, &[]).await?;
+    assert_eq!(rows, vec![]);
+    let (txn, res) = DeleteByIds::query_with_transaction(txn, &[]).await?;
+    assert_eq!(res.affected_rows(), 0);
+    // The transaction is still good for statements that do reach the server.
+    let (txn, rows) = SelectNames::query_with_transaction(txn, &[1]).await?;
+    assert_eq!(rows.len(), 1);
+    let (txn, res) = DeleteByIds::query_with_transaction(txn, &[1]).await?;
+    assert_eq!(res.affected_rows(), 1);
+    txn.commit().await?;
+    assert_eq!(SelectRows::query(conn, telemetry(fb)).await?, vec![]);
+
+    // An aggregate has a row to return for an empty list, so it is not
+    // answered here: its callers have to keep empty lists away from it.
+    assert_eq!(CountByIds::query(conn, telemetry(fb), &[1]).await?, vec![(0,)]);
+    let err = CountByIds::query(conn, telemetry(fb), &[]).await.unwrap_err();
+    assert!(format!("{err:#}").contains("1064"), "{err:#}");
     Ok(())
 }
 
