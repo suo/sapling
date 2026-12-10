@@ -498,6 +498,57 @@ async fn survives_killed_connections(fb: FacebookInit) -> Result<()> {
     Ok(())
 }
 
+/// A write that was running when its connection broke may have been
+/// applied: it is reported, not sent again.
+#[mononoke::fbinit_test]
+async fn a_write_is_not_repeated_after_its_connection_broke(fb: FacebookInit) -> Result<()> {
+    let Some(server) = Server::from_env() else {
+        return Ok(());
+    };
+    let _shared = SERVER_STATE.read().await;
+    let database = server.database("norepeat")?;
+    let connections = server.connect(&database, false).await?;
+    let conn = &connections.write_connection;
+    InsertRows::query(conn, telemetry(fb), &[(&1, &"one".to_string(), &true, &None)]).await?;
+
+    // The write waits for a row that a transaction holds, and the server
+    // drops its connection while it waits.
+    let txn = conn.start_transaction(telemetry(fb)).await?;
+    let (txn, _) = UpdateName::query_with_transaction(txn, &1, &"held".to_string()).await?;
+    let killer = async {
+        let mut killer = raw_conn(conn).await?;
+        for _ in 0..100 {
+            let waiting: Vec<u64> = killer
+                .query(format!(
+                    "SELECT id FROM information_schema.processlist
+                     WHERE db = '{database}' AND id <> CONNECTION_ID() AND info LIKE 'UPDATE t SET name = \\'late\\'%'"
+                ))
+                .await?;
+            if let Some(id) = waiting.first() {
+                killer.query_drop(format!("KILL {id}")).await?;
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(anyhow!("the write never reached the server"))
+    };
+    let start = Instant::now();
+    let (res, killed) = futures::future::join(
+        UpdateName::query(conn, telemetry(fb), &1, &"late".to_string()),
+        killer,
+    )
+    .await;
+    killed?;
+    let err = res.unwrap_err();
+    assert_eq!(classify(&err), Some(MysqlErrorKind::ConnectionLost), "{err:#}");
+    // A retry would have come 10 to 15 seconds later.
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    txn.rollback().await?;
+    let rows = SelectRows::query(conn, telemetry(fb)).await?;
+    assert_eq!(rows[0].1, "one");
+    Ok(())
+}
+
 /// How many of these connections the server still has.
 async fn still_connected(admin: &mut Conn, ids: &[u64]) -> Result<usize> {
     let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
