@@ -15,8 +15,8 @@
 //! | Blobs of the repo blobstore, and that a blob exists | never in normal operation: a key's content does not change, and absence is not cached |
 //! | Commit graph edges, Bonsai-Git and Bonsai-Mercurial mappings, public phases, filenodes of a file version, derived data mappings | never in normal operation: written once, and a miss is not cached |
 //! | All filenodes of a path | until evicted; readers treat it as a prefetch and look missing ones up |
-//! | Mercurial mutation history | 1 hour; "no history" for 1 minute |
-//! | Mutable renames, "no rename" included | 1 minute |
+//! | Mercurial mutation history | 1 hour; "no history" is not cached |
+//! | Mutable renames | 1 minute; "no rename" is not cached |
 //! | SQL queries marked cacheable | their own lifetime; with the knob `pushredirection_config_cache_ttl_secs` at 0 the push redirection row never expires |
 //!
 //! Not cached: bookmarks, Git symbolic refs when their knob says so, the

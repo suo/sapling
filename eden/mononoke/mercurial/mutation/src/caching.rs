@@ -164,11 +164,11 @@ const CHUNK_SIZE: usize = 1000;
 const PARALLEL_CHUNKS: usize = 1;
 
 fn cache_disposition(entry: &HgMutationCacheEntry) -> CacheDisposition {
-    // Writing a history does not invalidate a cached "no history". Where the
-    // cache is each process's own, that answer is kept for a minute only.
+    // Writing a history does not invalidate a cached "no history", and a
+    // cache that is each process's own cannot be told to drop it.
     #[cfg(not(fbcode_build))]
     if entry.mutation_entries.is_empty() {
-        return CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_mins(1)));
+        return CacheDisposition::Ignore;
     }
     #[cfg(fbcode_build)]
     let _ = entry;

@@ -178,7 +178,12 @@ async fn both_cache_tiers_keep_default_and_singleton_histories_independent(
                 assert_eq!(actual.len(), expected_len);
             }
         }
-        assert_eq!(counted.legacy_calls.lock().expect("calls").as_slice(), &[2]);
+        // Where the cache is each process's own, "no history" is asked again.
+        let legacy_calls: &[usize] = if cfg!(fbcode_build) { &[2] } else { &[2, 1] };
+        assert_eq!(
+            counted.legacy_calls.lock().expect("calls").as_slice(),
+            legacy_calls
+        );
         assert_eq!(
             counted.split_calls.lock().expect("calls").as_slice(),
             &[3, 7, 5].map(make_hg_cs_id)
@@ -334,6 +339,7 @@ async fn legacy_chunks_and_singleton_fills_do_not_cross_pollute(fb: FacebookInit
     Ok(())
 }
 
+#[cfg(fbcode_build)]
 #[mononoke::fbinit_test]
 async fn empty_split_histories_stay_cached_across_late_backfill(fb: FacebookInit) -> Result<()> {
     let ctx = CoreContext::test_mock(fb);
@@ -529,22 +535,63 @@ fn cache_keys_are_per_repository() {
 
 #[cfg(not(fbcode_build))]
 #[mononoke::test]
-fn an_empty_history_is_cached_for_a_minute_at_most() {
+fn an_empty_history_is_not_cached() {
     use crate::caching::CacheDisposition;
-    use crate::caching::CacheTtl;
 
     let entry = |mutation_entries| HgMutationCacheEntry {
         mutation_entries,
         repo_id: RepositoryId::new(0),
         changeset_id: make_hg_cs_id(9),
     };
-    let lifetime = |entry: &HgMutationCacheEntry| match crate::caching::cache_disposition(entry) {
-        CacheDisposition::Cache(CacheTtl::Ttl(lifetime)) => lifetime,
-        _ => panic!("expected an entry that expires"),
-    };
-    assert!(lifetime(&entry(vec![])) <= Duration::from_mins(1));
-    assert_eq!(
-        lifetime(&entry(vec![self::entry(9, &[8], &[], "amend")])),
-        Duration::from_hours(1)
+    assert!(matches!(
+        crate::caching::cache_disposition(&entry(vec![])),
+        CacheDisposition::Ignore
+    ));
+    assert!(matches!(
+        crate::caching::cache_disposition(&entry(vec![self::entry(9, &[8], &[], "amend")])),
+        CacheDisposition::Cache(_)
+    ));
+}
+
+/// A history written after a server found none is served at once.
+#[cfg(not(fbcode_build))]
+#[mononoke::fbinit_test]
+async fn empty_histories_are_read_again_after_late_backfill(fb: FacebookInit) -> Result<()> {
+    let ctx = CoreContext::test_mock(fb);
+    let counted = fixture(&ctx).await?;
+    let cached = CachedHgMutationStore::new_test(counted.clone());
+    let changeset = make_hg_cs_id(9);
+    assert!(
+        cached
+            .all_predecessors_following_splits(&ctx, changeset)
+            .await?
+            .is_empty()
     );
+    assert!(
+        cached
+            .all_predecessors_by_changeset(&ctx, HashSet::from([changeset]))
+            .await?[&changeset]
+            .is_empty()
+    );
+    counted
+        .add_entries(
+            &ctx,
+            HashSet::from([changeset]),
+            vec![entry(9, &[8], &[], "amend")],
+        )
+        .await?;
+    let written = vec![entry(9, &[8], &[], "amend")];
+    assert_eq!(
+        cached
+            .all_predecessors_following_splits(&ctx, changeset)
+            .await?,
+        written
+    );
+    assert_eq!(
+        cached
+            .all_predecessors_by_changeset(&ctx, HashSet::from([changeset]))
+            .await?[&changeset],
+        written
+    );
+    Ok(())
 }

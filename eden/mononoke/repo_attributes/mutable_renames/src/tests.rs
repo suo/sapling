@@ -158,6 +158,55 @@ async fn test_overwrite(fb: FacebookInit) -> Result<(), Error> {
     Ok(())
 }
 
+/// A rename added after a server answered "no rename" is seen at once.
+#[cfg(not(fbcode_build))]
+#[mononoke::fbinit_test]
+async fn a_rename_added_after_a_lookup_is_seen(fb: FacebookInit) -> Result<(), Error> {
+    let ctx = CoreContext::test_mock(fb);
+    let store = SqlMutableRenamesStore::with_sqlite_in_memory()?;
+    let mutable_renames = MutableRenames::new_test(RepositoryId::new(0), store);
+    let commit_graph = setup_commit_graph(&ctx).await?;
+    let dst_path = MPath::new("dstpath")?;
+
+    assert!(!mutable_renames.has_rename(&ctx, TWOS_CSID).await?);
+    assert_eq!(
+        mutable_renames
+            .get_rename(&ctx, TWOS_CSID, dst_path.clone())
+            .await?,
+        None
+    );
+    assert!(
+        mutable_renames
+            .get_cs_ids_with_rename(&ctx, dst_path.clone())
+            .await?
+            .is_empty()
+    );
+
+    let entry = MutableRenameEntry::new(
+        TWOS_CSID,
+        dst_path.clone(),
+        ONES_CSID,
+        MPath::new("srcpath")?,
+        Entry::Leaf(FileUnodeId::new(ONES)),
+    )?;
+    mutable_renames
+        .add_or_overwrite_renames(&ctx, &commit_graph, vec![entry.clone()])
+        .await?;
+
+    assert!(mutable_renames.has_rename(&ctx, TWOS_CSID).await?);
+    assert_eq!(
+        mutable_renames
+            .get_rename(&ctx, TWOS_CSID, dst_path.clone())
+            .await?,
+        Some(entry)
+    );
+    assert_eq!(
+        mutable_renames.get_cs_ids_with_rename(&ctx, dst_path).await?,
+        hashset![TWOS_CSID]
+    );
+    Ok(())
+}
+
 #[mononoke::fbinit_test]
 async fn cache_keys_are_per_repository(fb: FacebookInit) -> Result<(), Error> {
     use caching_ext::KeyedEntityStore;
