@@ -1,0 +1,233 @@
+{
+  "dynamic_reads": {
+    "common/observability/src/context.rs": "Evaluates the knobs named by `enabled_experiments_jk` in the observability config (scm/mononoke/observability/observability_config). The generated config leaves that list empty; a name added there must also be added to the knob file."
+  },
+  "constraints": {
+    "scm/mononoke:git_server_perf_log_sampling": {
+      "min": 1,
+      "why": "converted to a non-zero sampling rate at git_server startup; 0 stops the server from starting"
+    },
+    "scm/mononoke:pushrebase_max_commits_per_request": {
+      "min": 1,
+      "why": "0 rejects every push through pushrebase"
+    },
+    "scm/mononoke:git_server_max_packfile_size": {
+      "min": 1,
+      "why": "0 rejects every git push"
+    },
+    "scm/mononoke:hgmanifest_retirement_stage": {
+      "one_of": [
+        0,
+        1,
+        2
+      ],
+      "why": "any other stage fails Mercurial derivation and tree upload"
+    },
+    "scm/mononoke:backsyncer_bookmark_discovery_page_size": {
+      "min": 1,
+      "why": "the backsyncer refuses to run with a non-positive page size"
+    },
+    "scm/mononoke:backsyncer_max_discovered_bookmarks": {
+      "min": 1,
+      "why": "the backsyncer refuses to run with a non-positive limit"
+    },
+    "scm/mononoke:sql_telemetry_sample_rate": {
+      "min": 1,
+      "why": "a 1-in-N rate; 0 logs an error for every SQL query"
+    },
+    "scm/mononoke:sql_telemetry_error_sample_rate": {
+      "min": 1,
+      "why": "a 1-in-N rate; 0 logs an error for every failed SQL query"
+    },
+    "scm/mononoke:pushredirection_config_cache_ttl_secs": {
+      "min": 1,
+      "why": "0 keeps a repo's push redirection row in a server's cache until the server restarts"
+    },
+    "scm/mononoke:mononoke_enforce_draft_acl": {
+      "one_of": [
+        true
+      ],
+      "why": "pushes, draft uploads, LFS uploads and scratch bookmark moves require the draft or write action"
+    },
+    "scm/mononoke:git_server_enforce_diverted_push_acl": {
+      "one_of": [
+        true
+      ],
+      "why": "a push diverted to the land service is refused when the pusher may not move the branch"
+    },
+    "scm/mononoke:create_commit_bypass_config_enforce": {
+      "one_of": [
+        true
+      ],
+      "why": "a commit creation that bypasses the service write restrictions is refused"
+    },
+    "scm/mononoke:fail_derivation_on_restricted_manifest_id_store_error": {
+      "one_of": [
+        true
+      ],
+      "why": "derivation fails when a restricted path cannot be recorded"
+    },
+    "scm/mononoke:fail_closed_on_repo_config_parse_error": {
+      "one_of": [
+        true
+      ],
+      "why": "a server refuses to start when a repo's config does not parse"
+    },
+    "scm/mononoke:enforce_acl_file_protection_on_create": {
+      "one_of": [
+        true
+      ],
+      "why": "adding or changing a path ACL file requires the access that file grants"
+    },
+    "scm/mononoke:block_hook_bypass_for_agents": {
+      "one_of": [
+        true
+      ],
+      "why": "automated agents are refused a hook bypass"
+    },
+    "scm/mononoke:reject_commit_cloud_writes_on_readonly_repos": {
+      "one_of": [
+        true
+      ],
+      "why": "a read-only repo refuses draft commits"
+    },
+    "scm/mononoke:commitcloud_manager_access": {
+      "one_of": [
+        false
+      ],
+      "why": "access to a workspace comes from its ACL alone"
+    },
+    "scm/mononoke:identity_forwarding_disable_forwarder_cat_filter": {
+      "one_of": [
+        false
+      ],
+      "why": "a forwarding proxy's own credentials are kept out of the identities it forwards"
+    },
+    "scm/mononoke:disable_hooks_on_plain_push": {
+      "one_of": [
+        false
+      ],
+      "why": "hooks run on plain pushes"
+    },
+    "scm/mononoke:disable_running_hooks_in_pushredirected_repo": {
+      "one_of": [
+        false
+      ],
+      "why": "hooks run in a repo that pushes are redirected to"
+    },
+    "scm/mononoke:resolve_unlisted_repos_by_name": {
+      "one_of": [
+        false
+      ],
+      "why": "only repos that the deployment lists are served"
+    },
+    "scm/mononoke:scs_restricted_paths_use_mock_api": {
+      "one_of": [
+        false
+      ],
+      "why": "restricted path queries are answered by the real implementation"
+    },
+    "scm/mononoke:edenapi_force_local_pushrebase": {
+      "one_of": [
+        true
+      ],
+      "why": "a land is performed by the server that received it"
+    },
+    "scm/mononoke:scs_force_local_pushrebase": {
+      "one_of": [
+        true
+      ],
+      "why": "a land through the service API is performed by the server that received it"
+    },
+    "scm/mononoke:wireproto_force_local_pushrebase": {
+      "one_of": [
+        true
+      ],
+      "why": "a wire protocol push is landed by the server that received it"
+    },
+    "scm/mononoke:git_atomic_tag_mapping": {
+      "one_of": [
+        true
+      ],
+      "why": "an annotated tag's target is recorded in the same transaction as the ref move"
+    },
+    "scm/mononoke:git_block_indirect_unshallow_fetch": {
+      "one_of": [
+        true
+      ],
+      "why": "a costly shape of shallow fetch is refused"
+    },
+    "scm/mononoke:git_server_dynamic_repo_loading": {
+      "one_of": [
+        false
+      ],
+      "why": "the Git server serves the repos it has loaded from config; a request does not load one"
+    },
+    "scm/mononoke:git_server_enable_v1_protocol": {
+      "one_of": [
+        false
+      ],
+      "why": "Git protocol version 2 is the only one served"
+    },
+    "scm/mononoke:scs_reject_tree_id_requests": {
+      "one_of": [
+        true
+      ],
+      "why": "the service API refuses a request for a tree by its id"
+    },
+    "scm/mononoke:check_hook_bypass_permission_group_with_client_identities": {
+      "one_of": [
+        false
+      ],
+      "why": "a hook bypass group is checked against the commit author, not the pusher's identities"
+    },
+    "scm/mononoke:request_log_enabled": {
+      "one_of": [
+        true
+      ],
+      "why": "every request is logged"
+    },
+    "scm/mononoke:pushrebase_land_stack_validation": {
+      "one_of": [
+        2
+      ],
+      "why": "2 refuses a stack that fails validation"
+    },
+    "scm/mononoke:resolve_unixname_from_employee_service_for_hook_bypass": {
+      "one_of": [
+        false
+      ],
+      "why": "a commit author is matched to a hook bypass group by membership alone"
+    },
+    "scm/mononoke:scs_history_enforce_limit": {
+      "one_of": [
+        true
+      ],
+      "why": "the service API caps history requests"
+    },
+    "scm/mononoke:enable_diff_service_path_acls": {
+      "one_of": [
+        true
+      ],
+      "why": "the diff service checks path ACLs"
+    },
+    "scm/mononoke:diff_service_thriftcache_nocache_for_path_acls": {
+      "one_of": [
+        true
+      ],
+      "why": "the diff service's response cache is bypassed where path ACLs apply"
+    },
+    "scm/mononoke:scs_thriftcache_nocache_for_proxied_callers": {
+      "one_of": [
+        true
+      ],
+      "why": "the service API's response cache is bypassed for proxied callers"
+    },
+    "scm/mononoke:scs_thriftcache_nocache_for_non_kcb_identities": {
+      "one_of": [
+        true
+      ],
+      "why": "the service API's response cache is bypassed for non-kcb identities"
+    }
+  }
+}

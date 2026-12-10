@@ -44,6 +44,7 @@ use gotham_ext::middleware::LoadMiddleware;
 use gotham_ext::middleware::LogMiddleware;
 use gotham_ext::middleware::MetadataMiddleware;
 use gotham_ext::middleware::PostResponseMiddleware;
+use gotham_ext::middleware::RequestAuth;
 use gotham_ext::middleware::RequestContextMiddleware;
 use gotham_ext::middleware::ScubaMiddleware;
 use gotham_ext::middleware::ServerIdentityMiddleware;
@@ -74,8 +75,11 @@ use scuba_ext::MononokeScubaSampleBuilder;
 #[cfg(fbcode_build)]
 use shadow_forwarder::ShadowForwarderMiddleware;
 use stats::prelude::*;
+use token_auth::ServerSetup;
+use token_auth::TokenAuthArgs;
 use tokio::net::TcpListener;
 use tracing::info;
+use tracing::warn;
 
 use crate::middleware::Ods3Middleware;
 use crate::middleware::RequestContentEncodingMiddleware;
@@ -152,6 +156,9 @@ struct GitServerArgs {
     /// TLS parameters for this service
     #[clap(flatten)]
     tls_params: Option<TLSArgs>,
+    /// Token login for this service
+    #[clap(flatten)]
+    token_auth_args: TokenAuthArgs,
     /// The host to listen on locally
     #[clap(long, default_value = "127.0.0.1")]
     listen_host: String,
@@ -316,16 +323,32 @@ fn main(fb: FacebookInit) -> Result<(), Error> {
     let tls_acceptor = args
         .tls_params
         .clone()
-        .map(|tls_params| {
-            secure_utils::SslConfig::new(
+        .map(|tls_params| -> Result<_> {
+            let mut acceptor = secure_utils::SslConfig::new(
                 tls_params.tls_ca,
                 tls_params.tls_certificate,
                 tls_params.tls_private_key,
                 tls_params.tls_ticket_seeds,
             )
-            .build_tls_acceptor(())
+            .tls_acceptor_builder(())?;
+            if tls_params.disable_mtls {
+                serve::disable_client_certificates(&mut acceptor);
+            }
+            Ok(acceptor.build())
         })
         .transpose()?;
+    let token_auth = args.token_auth_args.build(ServerSetup {
+        acl_provider: &app.environment().acl_provider,
+        serves_tls: tls_acceptor.is_some(),
+        listen_host: &listen_host,
+    })?;
+    let verifies_client_certificates = args
+        .tls_params
+        .as_ref()
+        .is_some_and(|tls_params| !tls_params.disable_mtls);
+    if token_auth.is_none() && !verifies_client_certificates {
+        warn!("Neither token login nor the verification of TLS client certificates is configured");
+    }
     let acl_provider = app.environment().acl_provider.clone();
     let scuba = app.environment().scuba_sample_builder.clone();
     let common = app.repo_configs().common.clone();
@@ -425,13 +448,19 @@ fn main(fb: FacebookInit) -> Result<(), Error> {
                 .add(ServerIdentityMiddleware::new(HeaderValue::from_static(
                     "mononoke_git_server",
                 )))
-                .add(MetadataMiddleware::new(
-                    fb,
-                    common.internal_identity.clone(),
-                    ClientEntryPoint::MononokeGitServer,
-                    false,
-                    false,
-                ))
+                .add(
+                    MetadataMiddleware::new(
+                        fb,
+                        common.internal_identity.clone(),
+                        ClientEntryPoint::MononokeGitServer,
+                        false,
+                        false,
+                    )
+                    .with_request_auth(RequestAuth {
+                        token_auth,
+                        trust_client_cert_header: false,
+                    }),
+                )
                 .add(RequestContentEncodingMiddleware {})
                 .add(RequestContextMiddleware::new(
                     fb,
@@ -479,6 +508,7 @@ fn main(fb: FacebookInit) -> Result<(), Error> {
                 writer.write_all(bound_addr.as_bytes())?;
                 writer.write_all(b"\n")?;
             }
+            app.ready_flag().set_ready();
 
             if let Some(executor) = args
                 .sharded_executor_args

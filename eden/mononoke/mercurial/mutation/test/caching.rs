@@ -94,6 +94,10 @@ impl HgMutationStore for CountedHgMutationStore {
     }
 }
 
+/// Store reads for a changeset whose history was found empty before: an
+/// open source build does not cache "no history".
+const EMPTY_READ_AGAIN: usize = if cfg!(fbcode_build) { 0 } else { 1 };
+
 #[mononoke::fbinit_test]
 async fn cached_split_member_keeps_legacy_empty_until_explicit_opt_in(
     fb: FacebookInit,
@@ -133,7 +137,7 @@ async fn cached_split_member_keeps_legacy_empty_until_explicit_opt_in(
         );
     }
     check_entries(&cached, &ctx, hashset![make_hg_cs_id(7)], &entries, &[]).await?;
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 2 + EMPTY_READ_AGAIN);
     Ok(())
 }
 
@@ -216,7 +220,10 @@ async fn add_entries_and_fetch_predecessors_with_caching(fb: FacebookInit) -> Re
     // The value should still be returned from cache and the counters should
     // remain the same.
     check_entries(&store, &ctx, hashset![make_hg_cs_id(7)], &entries, &[]).await?;
-    assert_eq!(all_predecessors.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        all_predecessors.load(Ordering::Relaxed),
+        4 + EMPTY_READ_AGAIN
+    );
 
     check_entries(
         &store,

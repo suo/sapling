@@ -215,10 +215,10 @@ Prepare for the invisible merge
 1.5. Mark independent ovrsource DAG in fbsource as preserved
   $ cd "$TESTTMP"
   $ hg log -T "{node}\n" --cwd "ovr-hg-cnt" \
-  > | xargs -I {} sqlite3 monsql/sqlite_dbs "SELECT HEX(bcs_id) FROM bonsai_hg_mapping WHERE hg_cs_id = X'{}'" \
+  > | while read -r node; do sqlite3 monsql/sqlite_dbs "SELECT HEX(bcs_id) FROM bonsai_hg_mapping WHERE hg_cs_id = X'$node'"; done \
   > | sort \
   > | uniq \
-  > | xargs -I {} sqlite3 monsql/sqlite_dbs "INSERT INTO synced_commit_mapping (small_repo_id, small_bcs_id, large_repo_id, large_bcs_id) VALUES ($OVR_REPOID, X'{}', $FBS_REPOID, X'{}')"
+  > | while read -r bcs; do sqlite3 monsql/sqlite_dbs "INSERT INTO synced_commit_mapping (small_repo_id, small_bcs_id, large_repo_id, large_bcs_id) VALUES ($OVR_REPOID, X'$bcs', $FBS_REPOID, X'$bcs')"; done
 
 2. Move files on top of the intermediate DAG
   $ cd "$TESTTMP/fbs-hg-cnt"

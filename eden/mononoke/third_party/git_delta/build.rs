@@ -6,7 +6,12 @@
  */
 
  fn main() {
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    // Find zlib.h when libz-sys builds zlib instead of using an installed one.
+    if let Ok(includes) = std::env::var("DEP_Z_INCLUDE") {
+        build.includes(includes.split(','));
+    }
+    build
         .files(&[
             "ffi/bridge.c",
             "original_sources/diff-delta.c",

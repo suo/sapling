@@ -5,6 +5,7 @@
 # GNU General Public License version 2.
 
 import argparse
+import importlib.util
 import json
 import os
 import subprocess
@@ -16,19 +17,9 @@ from pathlib import Path
 from sys import platform
 
 
-THRIFT_SERVICE_TEST_DIRS = {
-    "bookmark_service",
-    "diff_service",
-    "land_scs",
-    "land_service",
-    "scs",
-}
-
-
 class TestGroup(Enum):
     PASSING = "passing"
     TIMING_OUT = "timing_out"
-    REQUIRING_SERVICES = "requiring_services"
     FLAKY = "flaky"
     BROKEN = "broken"
     ALL = "all"
@@ -167,13 +158,7 @@ def prepare_manifest_deps(install_dir, mononoke_repo_root):
 
 def get_test_groups():
     test_groups = {
-        TestGroup.TIMING_OUT: {
-            "server/test-commitcloud-upload.t",
-            "server/test-pushrebase-allow-casefolding.t",
-            "server/test-pushrebase-ensure-ancestors-of.t",
-            "server/test-pushrebase-git-mapping.t",
-            "server/test-pushrebase-globalrevs.t",
-        },
+        TestGroup.TIMING_OUT: set(),
         TestGroup.FLAKY: {
             # abort: server responded 500 Internal Server Error for https://localhost:$LOCAL_PORT/edenapi/large_repo/commit/translate_id: {"message":"internal error: Validation of submodule expansion failed:
             "cross_repo/test-cross-repo-initial-import-gitsubmodules-expand-recursive.t",
@@ -185,6 +170,9 @@ def get_test_groups():
             "megarepo/test-megarepo-catchup.t",
             # flaky internally and externally
             "mononoke_re_cas/test-mononoke-cas-sync-job-merge-commit-sync.t",
+            # acl-parent-trees cuts times to the second, and the test assumes its
+            # bookmark moves and the scans it starts "now" fall in different seconds
+            "mononoke_re_cas/test-mononoke-cas-upload-restricted-path-roots.t",
             # intermittenly outputs: 0000000000000000000000000000000000000000 for
             # hg debugsh -c 'ui.write("%s\n" % s.node.hex(repo["."].filectx("was_a_lively_fellow").getnodeinfo()[2]))'
             "server/test-pushrebase.t",
@@ -194,22 +182,45 @@ def get_test_groups():
         TestGroup.BROKEN: {
             # no live config reload in OSS
             "cross_repo/test-cross-repo-commit-sync-live-via-extra.t",
-            # output differs in what looks like harmless way
-            "cross_repo/test-cross-repo-initial-import-and-merge-into-existing-megarepo.t",
-            # Differs on diff -w
-            "mononoke_git_server/test-mononoke-git-server-filemode-delta-cycle.t",
-            # Differs on diff at end
-            "mononoke_git_server/test-mononoke-git-server-pull-with-tag.t",
-            # Differs on jq count output
-            "mononoke_git_server/test-mononoke-git-server-push-with-fb-product-log.t",
-            # differs on: warning: remote HEAD refers to nonexistent ref, unable to checkout
-            "mononoke_git_server/test-mononoke-git-server-clone-with-invalid-head.t",
-            # tags are missing in OSS run: - tags/first_tag|032CD4DCE0406F1C1DD1362B6C3C9F9BDFA82F2FC5615E237A890BE4FE08B044
-            "mononoke_git_server/test-mononoke-git-server-push-with-tags.t",
-            # gives: Blob is missing: hgaugmentedmanifest.sha1.317229df66cfb6504b14a0818288e8a9b236a688"
-            "mononoke_re_cas/test-mononoke-cas-sync-job-random.t",
+            # shadow traffic is only forwarded by fbcode builds
+            "edenapi/test-edenapi-shadow-traffic.t",
+            "mononoke_git_server/test-mononoke-git-server-shadow-traffic.t",
+            # Memory profiling not available in OSS builds
+            "mononoke_git_server/test-mononoke-git-server-flamegraph.t",
+            # the LFS server answers 401 to a request without an X-Client-Info
+            # header, and stock git-lfs sends none while the clone checks out
+            "git_lfs/test-git-lfs-derive-and-clone.t",
+            "git_lfs/test-git-lfs-limit-filesize-hook.t",
+            # the fetch after the push gets the old ref: the server waits for its
+            # bookmark cache only when the client sends
+            # x-git-read-after-write-consistency, which stock git does not
+            "mononoke_git_server/test-mononoke-git-server-clone-bundle-uri.t",
+            # expect the hashes of amended commits that carry a predecessor
+            # header, which only the Meta-built git writes (library.sh asks for
+            # it when META_GIT_CLIENT is set)
+            "mononoke_git_server/test-mononoke-git-server-block-accidental-new-bookmark-creation.t",
+            "mononoke_git_server/test-mononoke-git-server-block-unclean-merge-commits-hook.t",
+            "mononoke_git_server/test-mononoke-git-server-missing-lfsconfig-hook.t",
+            # need the Meta-built git: mgit has no META_GIT_EXEC_PATH
+            "mononoke_git_server/test-mononoke-git-server-push-predecessor-amend.t",
+            "mononoke_git_server/test-mononoke-git-server-push-predecessor-cherry-pick.t",
+            "mononoke_git_server/test-mononoke-git-server-push-predecessor-combined.t",
+            "mononoke_git_server/test-mononoke-git-server-push-predecessor-rebase.t",
+            # needs the gclone tool: GCLONE is not set
+            "mononoke_git_server/test-mononoke-git-server-with-gclone.t",
+            # the sync job resumes TLS sessions, and the server fails those
+            # handshakes: it verifies client certificates without setting a
+            # session id context (ssl_get_prev_session: session id context uninitialized)
+            "modern_sync/test-modern-sync-fail.t",
+            "modern_sync/test-modern-sync-flattened.t",
+            "modern_sync/test-modern-sync-one.t",
         },
     }
+
+    if importlib.util.find_spec("_sqlite3") is None:
+        # its helper script imports sqlite3, which a Python built without the
+        # SQLite headers (as getdeps builds it from source) does not have
+        test_groups[TestGroup.BROKEN].add("gitimport/test-gitimport-persistent.t")
 
     if platform == "darwin":
         test_groups[TestGroup.BROKEN].update(
@@ -236,13 +247,7 @@ def get_test_groups():
         f"The test groups contain not existing tests: {sorted(not_existing)} in {search_from}"
     )
 
-    rest_groups = all_tests - manual_groups
-    # Tests of the Thrift services and their clients do not run here yet: the
-    # getdeps build has not been shown to produce those binaries.
-    test_groups[TestGroup.REQUIRING_SERVICES] = requiring_services = {
-        t for t in rest_groups if t.split("/")[0] in THRIFT_SERVICE_TEST_DIRS
-    }
-    test_groups[TestGroup.PASSING] = rest_groups - requiring_services
+    test_groups[TestGroup.PASSING] = all_tests - manual_groups
 
     return test_groups
 

@@ -5,7 +5,6 @@
  * GNU General Public License version 2.
  */
 
-use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -13,7 +12,9 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+#[cfg(fbcode_build)]
 use git_source_of_truth::SqlGitSourceOfTruthConfigBuilder;
+#[cfg(fbcode_build)]
 use sql_construct::SqlConstruct;
 
 use crate::commands::passthrough;
@@ -79,13 +80,7 @@ fn create(deployment: &LocalDeployment, name: &str, git: bool, id: Option<i32>) 
     config::validate(&manifest, &[])?;
     config::write_json_atomic(&deployment.deployment_path(), &manifest)?;
     if git {
-        let setup = record_mononoke_as_source_of_truth(
-            &config::sqlite_db_path(&deployment.dir),
-            repo_id,
-            name,
-        )
-        .and_then(|()| create_head_symref(deployment, name));
-        if let Err(err) = setup {
+        if let Err(err) = set_up_git_repo(deployment, repo_id, name) {
             // Unregister the repo so it can be created again. A
             // source-of-truth row left behind is replaced then.
             let undo = config::write_json_atomic(&deployment.deployment_path(), &previous_manifest)
@@ -102,10 +97,45 @@ fn create(deployment: &LocalDeployment, name: &str, git: bool, id: Option<i32>) 
     Ok(repo_id)
 }
 
+/// What a git repo needs besides config: Mononoke as its source of truth
+/// (the git server refuses pushes otherwise) and a `HEAD` symref.
+#[cfg(fbcode_build)]
+fn set_up_git_repo(deployment: &LocalDeployment, repo_id: i32, name: &str) -> Result<()> {
+    record_mononoke_as_source_of_truth(&config::sqlite_db_path(&deployment.dir), repo_id, name)?;
+    create_head_symref(deployment, name)
+}
+
+/// What a git repo needs besides config: Mononoke as its source of truth
+/// (the git server refuses pushes otherwise) and a `HEAD` symref at
+/// `heads/main`, so a plain git clone checks it out. The admin tool writes
+/// both through the repo's stores, wherever the metadata lives.
+#[cfg(not(fbcode_build))]
+fn set_up_git_repo(deployment: &LocalDeployment, _repo_id: i32, name: &str) -> Result<()> {
+    // A row an earlier repo of this name left behind is replaced, unless it
+    // closed that repo to pushes: the admin tool then says what to do.
+    let args = ["bootstrap-repo", "-R", name, "--replace-stale-rows"].map(str::to_owned);
+    let output = passthrough::tool_command(deployment, Binary::Admin, &args)
+        .with_context(|| format!("a git repo needs the admin tool to set up {name}"))?
+        .output()
+        .context("running admin bootstrap-repo")?;
+    if !output.status.success() {
+        bail!(
+            "setting up the HEAD symref and the git source of truth for {name} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// Record Mononoke as the source of truth for a git repo: the git server
 /// refuses pushes to a repo without that row. The name is stored as bytes,
 /// as the server looks it up.
-fn record_mononoke_as_source_of_truth(db: &Path, repo_id: i32, name: &str) -> Result<()> {
+#[cfg(fbcode_build)]
+fn record_mononoke_as_source_of_truth(
+    db: &std::path::Path,
+    repo_id: i32,
+    name: &str,
+) -> Result<()> {
     let conn =
         rusqlite::Connection::open(db).with_context(|| format!("opening {}", db.display()))?;
     // A running server may hold the database.
@@ -124,6 +154,7 @@ fn record_mononoke_as_source_of_truth(db: &Path, repo_id: i32, name: &str) -> Re
 /// Point the repo's `HEAD` at `heads/main`, so a plain git clone checks it
 /// out. Needs the admin tool; a deployment without one (a test that does
 /// not stage it) gets a note instead.
+#[cfg(fbcode_build)]
 fn create_head_symref(deployment: &LocalDeployment, name: &str) -> Result<()> {
     if deployment.binary(Binary::Admin).is_err() {
         eprintln!(
@@ -193,6 +224,7 @@ fn wait_until_served(deployment: &LocalDeployment, repo: &str, services: &[Servi
 mod tests {
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -204,6 +236,7 @@ mod tests {
     use crate::deployment::DeploymentState;
     use crate::deployment::find_deployment;
 
+    #[cfg(fbcode_build)]
     #[test]
     fn git_repos_get_mononoke_as_their_source_of_truth() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -265,6 +298,10 @@ mod tests {
             oss: false,
             dev: false,
             mode: None,
+            blobstore_url: None,
+            blobstore_endpoint: None,
+            blobstore_region: None,
+            blobstore_anonymous: false,
         })
         .expect("init");
         deployment_dir
@@ -296,6 +333,27 @@ mod tests {
 
         write_admin(dir.path(), "exit 0");
         create(&deployment, "gitrepo", true, None).expect("created once the admin tool works");
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[test]
+    fn only_git_repos_are_set_up_through_the_admin_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let calls = dir.path().join("admin-calls");
+        // Monolode's config flags come before the command.
+        let script = format!(
+            r#"echo "$@" | sed 's/.* bootstrap-repo/bootstrap-repo/' >> {}"#,
+            calls.display()
+        );
+        let deployment =
+            find_deployment(Some(init_test_deployment(dir.path(), &script))).expect("deployment");
+        create(&deployment, "repo", false, None).expect("hg repo");
+        assert!(!calls.exists(), "an hg repo needs nothing besides config");
+        create(&deployment, "gitrepo", true, None).expect("git repo");
+        assert_eq!(
+            std::fs::read_to_string(&calls).expect("admin calls"),
+            "bootstrap-repo -R gitrepo --replace-stale-rows\n"
+        );
     }
 
     #[test]

@@ -1,0 +1,89 @@
+{
+  "database": {
+    "bookmarksName": "mononoke_bookmarks",
+    "host": "10.20.0.3",
+    "name": "mononoke",
+    "port": 3306,
+    "secretName": "mononoke-database",
+    "tlsMode": "required"
+  },
+  "extraValues": {
+    "securityPolicy": "",
+    "sslPolicy": ""
+  },
+  "image": {
+    "repository": "us-central1-docker.pkg.dev/example-project/mononoke/mononoke"
+  },
+  "ingress": {
+    "annotations": {},
+    "enabled": false,
+    "hosts": {
+      "gitServer": "git.scm.example.com",
+      "lfsServer": "lfs.scm.example.com",
+      "mononoke": "sl.scm.example.com"
+    }
+  },
+  "migrations": {
+    "secretName": "mononoke-database-admin"
+  },
+  "networkPolicy": {
+    "egress": {
+      "database": [
+        {
+          "ipBlock": {
+            "cidr": "10.20.0.3/32"
+          }
+        }
+      ]
+    },
+    "ingressFrom": [
+      {
+        "ipBlock": {
+          "cidr": "0.0.0.0/0"
+        }
+      }
+    ]
+  },
+  "serviceAccount": {
+    "annotations": {
+      "iam.gke.io/gcp-service-account": "mononoke@example-project.iam.gserviceaccount.com"
+    },
+    "name": "mononoke"
+  },
+  "services": {
+    "gitServer": {
+      "service": {
+        "annotations": {
+          "cloud.google.com/l4-rbs": "enabled",
+          "networking.gke.io/load-balancer-ip-addresses": "mononoke-gitserver"
+        },
+        "externalTrafficPolicy": "Local",
+        "type": "LoadBalancer"
+      }
+    },
+    "lfsServer": {
+      "publicUrl": "https://lfs.scm.example.com/",
+      "service": {
+        "annotations": {
+          "cloud.google.com/l4-rbs": "enabled",
+          "networking.gke.io/load-balancer-ip-addresses": "mononoke-lfsserver"
+        },
+        "externalTrafficPolicy": "Local",
+        "type": "LoadBalancer"
+      }
+    },
+    "mononoke": {
+      "service": {
+        "annotations": {
+          "cloud.google.com/l4-rbs": "enabled",
+          "networking.gke.io/load-balancer-ip-addresses": "mononoke-mononoke"
+        },
+        "externalTrafficPolicy": "Local",
+        "type": "LoadBalancer"
+      }
+    }
+  },
+  "tls": {
+    "mode": "server"
+  }
+}

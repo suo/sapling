@@ -55,6 +55,66 @@ const RETRY_ATTEMPTS: usize = 2;
 /// without running a query, and a list longer than `MAX_UNION_LIST_LEN` (1000) is rejected
 /// before running one. SQLite caps compound `SELECT`s, so there the copies run in
 /// statements of at most 100.
+/// Stock MySQL rejects `x IN ()`. Answer for it when the statement cannot
+/// touch a row with one of its lists empty (see `oss::empty_list`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! _answer_for_empty_list_on_stock_mysql {
+    ($is_stock_mysql:expr, $sql:expr, ($( $lname:ident )*), $answer:expr) => {
+        #[cfg(not(fbcode_build))]
+        {
+            let empty: &[&str] = &[$( if $lname.is_empty() { stringify!($lname) } else { "" } ),*];
+            if $is_stock_mysql
+                && $crate::_macro_internal::empty_lists_mean_no_rows($sql, empty)
+            {
+                return $answer;
+            }
+        }
+    };
+}
+
+/// In an `INSERT IGNORE`, stock MySQL stores a value that is too long for
+/// its column cut short. Fail instead (see `oss::widths`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! _check_widths_on_stock_mysql {
+    (rows, $is_stock_mysql:expr, $sql:expr, $values:expr, ($( $vname:ident )*)) => {
+        #[cfg(not(fbcode_build))]
+        {
+            if $is_stock_mysql {
+                static LIMITS: std::sync::OnceLock<$crate::_macro_internal::ColumnLimits> =
+                    std::sync::OnceLock::new();
+                let limits = LIMITS
+                    .get_or_init(|| $crate::_macro_internal::ColumnLimits::of_rows($sql));
+                if limits.any() {
+                    for ($( $vname, )*) in $values.iter() {
+                        let mut position = 0;
+                        $(
+                            limits.check(position, $vname)?;
+                            position += 1;
+                        )*
+                        let _ = position;
+                    }
+                }
+            }
+        }
+    };
+    (parameters, $is_stock_mysql:expr, $sql:expr, ($( $pname:ident )*)) => {
+        #[cfg(not(fbcode_build))]
+        {
+            if $is_stock_mysql {
+                static LIMITS: std::sync::OnceLock<$crate::_macro_internal::ColumnLimits> =
+                    std::sync::OnceLock::new();
+                let limits = LIMITS
+                    .get_or_init(|| $crate::_macro_internal::ColumnLimits::of_parameters($sql));
+                if limits.any() {
+                    $( limits.check_parameter(stringify!($pname), $pname)?; )*
+                }
+            }
+        }
+    };
+}
+
 #[macro_export]
 macro_rules! mononoke_queries {
     () => {};
@@ -805,6 +865,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<(Vec<($( $rtype, )*)>, Option<QueryTelemetry>)> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok((Vec::new(), None))
+                    );
                     let query_name = stringify!($name);
                     let shard_name = connection.shard_name();
                     // Check if any parameter is a RepositoryId and pass it to telemetry
@@ -856,6 +922,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<(Transaction, Vec<($( $rtype, )*)>)> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok((transaction, Vec::new()))
+                    );
                     let query_name = stringify!($name);
                     let query_repo_ids = $crate::extract_repo_ids_from_queries!($($pname: $ptype; )*);
                     $crate::read_query_with_transaction!(
@@ -1015,6 +1087,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<Vec<($( $rtype, )*)>> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok(Vec::new())
+                    );
                     // Prepare cache data
                     let mut hasher = XxHash3_128::with_seed(0);
                     $(
@@ -1090,6 +1168,12 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<(Transaction, Vec<($( $rtype, )*)>)> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok((transaction, Vec::new()))
+                    );
                     let query_name = stringify!($name);
                     let query_repo_ids = $crate::extract_repo_ids_from_queries!($($pname: $ptype; )*);
                     $crate::read_query_with_transaction!(
@@ -1156,6 +1240,13 @@ macro_rules! mononoke_queries {
                     values: &[($( & $vtype, )*)],
                     $( $pname: &$ptype ),*
                 ) -> Result<WriteResult> {
+                    $crate::_check_widths_on_stock_mysql!(
+                        rows,
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        values,
+                        ($( $vname )*)
+                    );
                     let query_name = stringify!($name);
                     let cri = sql_query_tel.client_request_info();
                     // Convert ClientRequestInfo to string if present
@@ -1175,7 +1266,7 @@ macro_rules! mononoke_queries {
                         .collect();
 
 
-                    let (fut_stats, (write_res, attempt)) = query_with_retry_no_cache(
+                    let write = query_with_retry_no_cache(
                         |_attempt| [<$name Impl>]::commented_query(
                             connection.sql_connection(),
                             cri_str.as_deref(),
@@ -1187,9 +1278,11 @@ macro_rules! mononoke_queries {
                         &sql_query_tel,
                         granularity,
                         &repo_ids,
-                    )
-                    .try_timed()
-                    .await?;
+                    );
+                    // A write is retried only when that cannot apply it twice.
+                    #[cfg(not(fbcode_build))]
+                    let write = $crate::_macro_internal::as_write(write);
+                    let (fut_stats, (write_res, attempt)) = write.try_timed().await?;
 
                     let opt_tel = write_res.query_telemetry().clone();
 
@@ -1214,6 +1307,13 @@ macro_rules! mononoke_queries {
                     values: &[($( & $vtype, )*)],
                     $( $pname: & $ptype ),*
                 ) -> Result<(Transaction, WriteResult)> {
+                    $crate::_check_widths_on_stock_mysql!(
+                        rows,
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        values,
+                        ($( $vname )*)
+                    );
                     let query_name = stringify!($name);
 
                     let Transaction {
@@ -1333,6 +1433,18 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<WriteResult> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok(WriteResult::new(None, 0, None))
+                    );
+                    $crate::_check_widths_on_stock_mysql!(
+                        parameters,
+                        connection.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $pname )*)
+                    );
                     let query_name = stringify!($name);
                     let cri = sql_query_tel.client_request_info();
                     // Convert ClientRequestInfo to string if present
@@ -1344,7 +1456,7 @@ macro_rules! mononoke_queries {
                     // Check if any parameter is a RepositoryId and pass it to telemetry
                     let repo_ids = $crate::extract_repo_ids_from_queries!($($pname: $ptype; )*);
 
-                    let (fut_stats, (write_res, attempt)) = query_with_retry_no_cache(
+                    let write = query_with_retry_no_cache(
                         |_attempt| [<$name Impl>]::commented_query(
                             connection.sql_connection(),
                             cri_str.as_deref(),
@@ -1356,9 +1468,11 @@ macro_rules! mononoke_queries {
                         &sql_query_tel,
                         granularity,
                         &repo_ids,
-                    )
-                    .try_timed()
-                    .await?;
+                    );
+                    // A write is retried only when that cannot apply it twice.
+                    #[cfg(not(fbcode_build))]
+                    let write = $crate::_macro_internal::as_write(write);
+                    let (fut_stats, (write_res, attempt)) = write.try_timed().await?;
                     let opt_tel = write_res.query_telemetry().clone();
 
                     log_query_telemetry(
@@ -1383,6 +1497,18 @@ macro_rules! mononoke_queries {
                     $( $pname: &$ptype, )*
                     $( $lname: &[ $ltype ], )*
                 ) -> Result<(Transaction, WriteResult)> {
+                    $crate::_answer_for_empty_list_on_stock_mysql!(
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $lname )*),
+                        Ok((transaction, WriteResult::new(None, 0, None)))
+                    );
+                    $crate::_check_widths_on_stock_mysql!(
+                        parameters,
+                        transaction.is_stock_mysql(),
+                        $mysql_q,
+                        ($( $pname )*)
+                    );
                     let query_name = stringify!($name);
 
                     let Transaction {
@@ -1564,8 +1690,9 @@ pub fn should_retry_mysql_query(err: &anyhow::Error) -> bool {
 }
 
 #[cfg(not(fbcode_build))]
-pub fn should_retry_mysql_query(_err: &anyhow::Error) -> bool {
-    false
+/// Classifies the errors returned by MySQL as retryable or not.
+pub fn should_retry_mysql_query(err: &anyhow::Error) -> bool {
+    crate::oss::should_retry(err)
 }
 
 #[cfg(fbcode_build)]
@@ -1587,8 +1714,10 @@ pub fn is_lock_wait_timeout(err: &anyhow::Error) -> bool {
 }
 
 #[cfg(not(fbcode_build))]
-pub fn is_lock_wait_timeout(_err: &anyhow::Error) -> bool {
-    false
+/// Whether MySQL gave up waiting for a row lock (errno 1205). Not generally
+/// retryable: only retry a transaction that is safe to repeat.
+pub fn is_lock_wait_timeout(err: &anyhow::Error) -> bool {
+    crate::oss::is_lock_wait_timeout(err)
 }
 
 type Key = u128;
@@ -1690,6 +1819,9 @@ where
     T: Send + 'static,
     Fut: Future<Output = Result<T>>,
 {
+    // On stock MySQL, getting a connection and the answer have a limit.
+    #[cfg(not(fbcode_build))]
+    let do_query = |attempt| crate::oss::statement(shard_name, do_query(attempt));
     if justknobs::eval("scm/mononoke:sql_disable_auto_retries", None, None) {
         return Ok((do_query(0).await?, 0));
     }

@@ -33,6 +33,12 @@ async fn single_repo_keeps_tickets_until_mrls_name_mode_is_activated(
     let ctx = CoreContext::test_mock(fb);
     for (multi_enabled, multi_by_name) in [(false, false), (true, false), (false, true)] {
         let store = SqlBookmarksBuilder::with_sqlite_in_memory()?.with_repo_id(REPO_ZERO);
+        // Ids repeat within a repository in this mode, which the MySQL schema
+        // refuses (see mysql-bookmarks.sql and tests/mysql_concurrency.rs).
+        #[cfg(all(not(fbcode_build), mononoke_test_mysql))]
+        if store.write_connection().is_stock_mysql() {
+            return Ok(());
+        }
         let knobs = JustKnobsInMemory::new(HashMap::from([
             (
                 "scm/mononoke_bookmark_log_migration:bookmark_log_guard_enabled".to_owned(),

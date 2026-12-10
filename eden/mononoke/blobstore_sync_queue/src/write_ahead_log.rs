@@ -480,6 +480,15 @@ impl SqlShardedConstruct for SqlBlobstoreWalBuilder {
                 conn.set_isolation_level(Some(IsolationLevel::ReadCommitted));
             }
         }
+        #[cfg(not(fbcode_build))]
+        {
+            for conn in read_master_connections
+                .iter_mut()
+                .chain(write_connections.iter_mut())
+            {
+                *conn = sql_ext::oss_mysql::with_read_committed(conn.clone());
+            }
+        }
         let write_connections = Arc::new(write_connections);
 
         let conn_idx = rand::random_range(0..read_master_connections.len());

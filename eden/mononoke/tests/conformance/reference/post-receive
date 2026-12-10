@@ -1,0 +1,27 @@
+#!/bin/sh
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# Does nothing unless the reference server was started with a fault that
+# makes it lose data after reporting success.
+faults=",$(cat /etc/ref-faults 2>/dev/null),"
+updates=$(cat)
+case "$faults" in *,drop-ref,*)
+    # Silently drop the last ref of a push that created several.
+    if [ "$(printf '%s\n' "$updates" | wc -l)" -gt 1 ]; then
+        git update-ref -d "$(printf '%s\n' "$updates" | tail -n 1 | cut -d' ' -f3)"
+    fi ;;
+esac
+case "$faults" in *,lose-push,*)
+    # Silently undo every third update of an existing branch.
+    printf '%s\n' "$updates" | while read -r old new ref; do
+        case "$ref" in refs/heads/*) ;; *) continue ;; esac
+        case "$old" in *[!0]*) ;; *) continue ;; esac
+        n=$(( $(cat lose-push.count 2>/dev/null || echo 0) + 1 ))
+        echo "$n" > lose-push.count
+        [ $((n % 3)) -eq 0 ] && git update-ref "$ref" "$old"
+    done ;;
+esac
+exit 0

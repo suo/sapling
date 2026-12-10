@@ -1,0 +1,50 @@
+{{- /* `helm test`: every enabled server answers on its Service. */}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "mononoke.fullname" . }}-test-health
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    {{- toYaml .Values.common.podSecurityContext | nindent 4 }}
+  containers:
+    - name: health
+      image: {{ include "mononoke.toolsImage" . }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      securityContext:
+        {{- toYaml .Values.common.securityContext | nindent 8 }}
+      command: ["python3", "-c"]
+      args:
+        - |
+          import socket, ssl, sys, urllib.request
+          failed = False
+          for name, url, http in [
+          {{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
+          {{- $svc := index $.Values.services $name }}
+          {{- if $svc.enabled }}
+              ({{ $kind.component | quote }}, "https://{{ include "mononoke.fullname" $ }}-{{ $kind.component }}:{{ $svc.service.port }}/health_check", {{ ternary "True" "False" (ne (include "mononoke.httpProbe" $) "") }}),
+          {{- end }}
+          {{- end }}
+          ]:
+              try:
+                  if http:
+                      # The certificate is for the public name, not the Service's.
+                      context = ssl._create_unverified_context()
+                      body = urllib.request.urlopen(url, timeout=10, context=context).read()
+                      ok = body.strip() == b"I_AM_ALIVE"
+                  else:
+                      host, port = url.split("/")[2].split(":")
+                      socket.create_connection((host, int(port)), timeout=10).close()
+                      ok, body = True, b"(connected)"
+              except Exception as e:
+                  ok, body = False, repr(e).encode()
+              print(name, url, "ok" if ok else "FAILED", body.decode(errors="replace"))
+              failed = failed or not ok
+          sys.exit(1 if failed else 0)

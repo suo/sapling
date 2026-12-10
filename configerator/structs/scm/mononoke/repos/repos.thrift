@@ -1240,6 +1240,34 @@ struct RawBlobstoreAwsS3 {
   // blobstore.
   5: optional i32 num_concurrent_operations;
 }
+// A blobstore kept in an object store that is selected by URL. It checks
+// the store when it is opened and fails if the bucket cannot be listed.
+// It has no blob expiry (an ephemeral blobstore on it needs
+// bubble_deletion_mode = MARK_AND_DELETE, and the bucket must not delete
+// objects by age) and no links (it cannot be packed).
+@rust.Exhaustive
+struct RawBlobstoreObjectStore {
+  // Where the blobs live: gs://bucket/prefix, s3://bucket/prefix,
+  // file:///directory (single machine, for tests) or memory://name (tests).
+  // Bucket and prefix are made of letters, digits, '.', '_' and '-'. The
+  // prefix must not continue the prefix of another blobstore in the bucket.
+  1: string url;
+  // http:// or https:// URL to use instead of the store's default endpoint,
+  // for emulators and compatible services.
+  2: optional string endpoint;
+  // Region of the bucket, for s3:// stores.
+  3: optional string region;
+  // Send unsigned requests and do not look for credentials.
+  4: optional bool anonymous;
+  // Limit on the number of requests in flight. 100 if unset.
+  5: optional i32 num_concurrent_operations;
+  // Time allowed for one attempt of one request; 60 seconds if unset. An
+  // upload gets one more second per MiB, and a download may take longer as
+  // long as data keeps arriving.
+  6: optional i64 request_timeout_ms;
+  // How many times a request that failed transiently is retried. 3 if unset.
+  7: optional i32 max_retries;
+}
 
 // Configuration for a single blobstore. These are intended to be defined in a
 // separate blobstore.toml config file, and then referenced by name from a
@@ -1261,6 +1289,7 @@ union RawBlobstoreConfig {
   // 11: deleted
   12: RawBlobstoreMultiplexedWal multiplexed_wal;
   13: RawBlobstoreAwsS3 aws_s3;
+  14: RawBlobstoreObjectStore object_store;
 }
 
 // A write-only blobstore is one that is not read from in normal operation.

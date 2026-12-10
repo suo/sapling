@@ -590,20 +590,28 @@ EOF
 
 function qualify_backsync_cursor_at_fixture_checkpoint {
   local source_repo_id=$1 target_repo_id=$2 source_bookmark=$3 target_bookmark=$4
-  local source_commit=$5 target_commit=$6 initialized
-  initialized=$(sqlite3 "$TESTTMP/monsql/sqlite_dbs" "
-    INSERT INTO mutable_counters (repo_id, name, value)
-    SELECT $target_repo_id, 'backsync_by_bookmark_v1_${source_repo_id}_branch_${source_bookmark}', l.id
+  local source_commit=$5 target_commit=$6 counter log_id current
+  counter="backsync_by_bookmark_v1_${source_repo_id}_branch_${source_bookmark}"
+  # SQL that both SQLite and MySQL accept: the log entry that put the source
+  # bookmark at the checkpoint, then the cursor moved forward to it.
+  log_id=$(sqlite3 "$TESTTMP/monsql/sqlite_dbs" "
+    SELECT l.id
     FROM bookmarks_update_log l
     JOIN bookmarks source ON source.repo_id = l.repo_id AND source.name = l.name AND source.category = l.category AND source.log_id = l.id
-    JOIN bookmarks target ON target.repo_id = $target_repo_id AND CAST(target.name AS TEXT) = '$target_bookmark' AND target.category = source.category
-    WHERE l.repo_id = $source_repo_id AND CAST(l.name AS TEXT) = '$source_bookmark' AND CAST(l.category AS TEXT) = 'branch'
+    JOIN bookmarks target ON target.repo_id = $target_repo_id AND CAST(target.name AS CHAR) = '$target_bookmark' AND target.category = source.category
+    WHERE l.repo_id = $source_repo_id AND CAST(l.name AS CHAR) = '$source_bookmark' AND CAST(l.category AS CHAR) = 'branch'
       AND source.changeset_id = X'$source_commit' AND l.to_changeset_id = X'$source_commit' AND target.changeset_id = X'$target_commit'
       AND (EXISTS (SELECT 1 FROM synced_commit_mapping m WHERE m.large_repo_id = $source_repo_id AND m.small_repo_id = $target_repo_id AND m.large_bcs_id = X'$source_commit' AND m.small_bcs_id = X'$target_commit')
-        OR EXISTS (SELECT 1 FROM synced_working_copy_equivalence e WHERE e.large_repo_id = $source_repo_id AND e.small_repo_id = $target_repo_id AND e.large_bcs_id = X'$source_commit' AND e.small_bcs_id = X'$target_commit'))
-    ON CONFLICT(repo_id, name) DO UPDATE SET value = excluded.value WHERE mutable_counters.value <= excluded.value;
-    SELECT changes();")
-  [[ "$initialized" == 1 ]] || { echo "fixture's declared bookmark checkpoint did not qualify an exact cursor" >&2; return 1; }
+        OR EXISTS (SELECT 1 FROM synced_working_copy_equivalence e WHERE e.large_repo_id = $source_repo_id AND e.small_repo_id = $target_repo_id AND e.large_bcs_id = X'$source_commit' AND e.small_bcs_id = X'$target_commit'))")
+  current=$(sqlite3 "$TESTTMP/monsql/sqlite_dbs" "SELECT value FROM mutable_counters WHERE repo_id = $target_repo_id AND name = '$counter'")
+  if [[ "$log_id" =~ ^[0-9]+$ && -z "$current" ]]; then
+    sqlite3 "$TESTTMP/monsql/sqlite_dbs" "INSERT INTO mutable_counters (repo_id, name, value) VALUES ($target_repo_id, '$counter', $log_id)"
+  elif [[ "$log_id" =~ ^[0-9]+$ && "$current" -le "$log_id" ]]; then
+    sqlite3 "$TESTTMP/monsql/sqlite_dbs" "UPDATE mutable_counters SET value = $log_id WHERE repo_id = $target_repo_id AND name = '$counter'"
+  else
+    echo "fixture's declared bookmark checkpoint did not qualify an exact cursor" >&2
+    return 1
+  fi
 }
 
 function start_large_small_repo {

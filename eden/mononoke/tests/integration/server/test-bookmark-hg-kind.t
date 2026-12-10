@@ -31,7 +31,7 @@ setup repo-push, repo-pull
   $ hg clone -q mono:repo repo-push --noupdate
   $ hg clone -q mono:repo repo-pull --noupdate
 
-  $ sqlite3 "$TESTTMP/monsql/sqlite_dbs" 'SELECT name, hg_kind FROM bookmarks;'
+  $ sqlite3 "$TESTTMP/monsql/sqlite_dbs" 'SELECT name, hg_kind FROM bookmarks ORDER BY name;'
   master_bookmark|pull_default
 start mononoke
 
@@ -55,7 +55,7 @@ create new bookmarks, then update their properties
   $ sqlite3 "$TESTTMP/monsql/sqlite_dbs" "UPDATE bookmarks SET hg_kind = CAST('scratch' AS BLOB) WHERE CAST(name AS TEXT) LIKE 'scratch';"
   $ sqlite3 "$TESTTMP/monsql/sqlite_dbs" "UPDATE bookmarks SET hg_kind = CAST('publishing' AS BLOB) WHERE CAST(name AS TEXT) LIKE 'not_pull_default';"
   $ flush_mononoke_bookmarks
-  $ sqlite3 "$TESTTMP/monsql/sqlite_dbs" 'SELECT name, hg_kind FROM bookmarks;'
+  $ sqlite3 "$TESTTMP/monsql/sqlite_dbs" 'SELECT name, hg_kind FROM bookmarks ORDER BY name;'
   master_bookmark|pull_default
   not_pull_default|publishing
   scratch|scratch

@@ -127,8 +127,19 @@ fn log_file(deployment: &LocalDeployment, service: Service) -> PathBuf {
     deployment.dir.join("logs").join(format!("{service}.log"))
 }
 
+const METRICS_ADDR_EXT: &str = "metrics_addr";
+
 pub(crate) fn read_addr(deployment: &LocalDeployment, service: Service) -> Option<String> {
-    std::fs::read_to_string(run_file(deployment, service, "addr"))
+    read_addr_file(deployment, service, "addr")
+}
+
+/// Where the service serves `/metrics`, `/healthz` and `/readyz`, if it does.
+pub(crate) fn read_metrics_addr(deployment: &LocalDeployment, service: Service) -> Option<String> {
+    read_addr_file(deployment, service, METRICS_ADDR_EXT)
+}
+
+fn read_addr_file(deployment: &LocalDeployment, service: Service, ext: &str) -> Option<String> {
+    std::fs::read_to_string(run_file(deployment, service, ext))
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -222,6 +233,25 @@ fn boh_opt_out_args() -> Vec<String> {
     Vec::new()
 }
 
+/// The metrics and health listener of open-source servers, on a loopback
+/// port the server picks and records in `run/<service>.metrics_addr`.
+#[cfg(not(fbcode_build))]
+fn metrics_args(deployment: &LocalDeployment, service: Service) -> Vec<String> {
+    vec![
+        "--metrics-host-port".to_string(),
+        "127.0.0.1:0".to_string(),
+        "--metrics-bound-address-file".to_string(),
+        run_file(deployment, service, METRICS_ADDR_EXT)
+            .display()
+            .to_string(),
+    ]
+}
+
+#[cfg(fbcode_build)]
+fn metrics_args(_deployment: &LocalDeployment, _service: Service) -> Vec<String> {
+    Vec::new()
+}
+
 /// TLS flags for a server that terminates HTTPS itself (SLAPI, git).
 fn tls_args(certs: &Path) -> Vec<String> {
     [
@@ -273,6 +303,7 @@ pub(crate) fn spawn_service(
         .args(["--runtime-threads", "6"])
         .arg("--bound-address-file")
         .arg(run_file(deployment, service, "addr"))
+        .args(metrics_args(deployment, service))
         .env("GLOG_minloglevel", "5");
     match service {
         Service::Slapi => {
@@ -562,7 +593,7 @@ pub(crate) fn tail(path: &Path, lines: usize) -> String {
 
 /// Remove a service's pid and address files.
 fn clear_run_files(deployment: &LocalDeployment, service: Service) {
-    for ext in ["pid", "addr"] {
+    for ext in ["pid", "addr", METRICS_ADDR_EXT] {
         std::fs::remove_file(run_file(deployment, service, ext)).ok();
     }
 }

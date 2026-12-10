@@ -47,6 +47,7 @@ mononoke_configs = { version = "0.1.0", path = "../../common/mononoke_configs" }
 mononoke_macros = { version = "0.1.0", path = "../../common/mononoke_macros" }
 mononoke_repos = { version = "0.1.0", path = "../../common/mononoke_repos" }
 mononoke_types = { version = "0.1.0", path = "../../mononoke_types" }
+ops_listener = { version = "0.1.0", path = "../ops_listener" }
 permission_checker = { version = "0.1.0", path = "../../common/permission_checker" }
 redactedblobstore = { version = "0.1.0", path = "../../blobstore/redactedblobstore" }
 regex = "1.13.1"
@@ -63,6 +64,7 @@ services = { version = "0.1.0", git = "https://github.com/facebookexperimental/r
 shutdown_timeout = { version = "0.1.0", path = "shutdown_timeout" }
 sql_ext = { version = "0.1.0", path = "../../common/rust/sql_ext" }
 stats = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
+stats_prometheus = { version = "0.1.0", path = "../../common/stats_prometheus" }
 strum = { version = "0.28.0", features = ["derive"] }
 tls = { version = "0.1.0", path = "tls" }
 tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }

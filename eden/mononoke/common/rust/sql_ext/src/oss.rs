@@ -5,6 +5,18 @@
  * GNU General Public License version 2.
  */
 
+mod empty_list;
+mod errors;
+#[cfg(test)]
+mod live_tests;
+mod mysql;
+mod schema_check;
+mod secrets;
+#[cfg(any(test, mononoke_test_mysql))]
+#[cfg_attr(not(mononoke_test_mysql), allow(dead_code))]
+mod test_db;
+mod widths;
+
 use std::time::Duration;
 
 use anyhow::Error;
@@ -12,6 +24,23 @@ use anyhow::Result;
 use async_trait::async_trait;
 use fbinit::FacebookInit;
 
+pub use self::empty_list::empty_lists_mean_no_rows;
+pub use self::errors::ConnectorError;
+pub use self::errors::MysqlErrorKind;
+pub use self::errors::as_write;
+pub use self::errors::classify;
+pub use self::errors::is_lock_wait_timeout;
+pub use self::errors::should_retry;
+pub use self::mysql::backoff_after_contention;
+pub use self::mysql::check_schema;
+pub use self::mysql::create_oss_mysql_connections;
+pub use self::mysql::database_name;
+pub use self::mysql::note_query_error;
+pub use self::mysql::statement;
+pub use self::mysql::with_read_committed;
+#[cfg(mononoke_test_mysql)]
+pub use self::test_db::test_mysql_connections;
+pub use self::widths::ColumnLimits;
 use crate::facebook::*;
 use crate::replication::ReplicaLag;
 use crate::replication::ReplicaLagMonitor;
@@ -58,19 +87,6 @@ pub fn create_mysql_connections_unsharded(
     _label: String,
     _tier: String,
     _readonly: bool,
-) -> Result<SqlConnections, Error> {
-    fb_unimplemented!()
-}
-
-#[cfg(fbcode_build)]
-pub fn create_oss_mysql_connections_unsharded(
-    _fb: FacebookInit,
-    _host: String,
-    _port: i16,
-    _user: String,
-    _secret_name: String,
-    _database: String,
-    _label: String,
 ) -> Result<SqlConnections, Error> {
     fb_unimplemented!()
 }

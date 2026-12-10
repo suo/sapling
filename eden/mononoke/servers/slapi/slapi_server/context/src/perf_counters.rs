@@ -126,6 +126,9 @@ define_perf_counters! {
         S3BlobRetries,
         S3BlobSumDelay,
         S3AccessWait,
+        ObjectStoreBlobRetries,
+        ObjectStoreBlobSumDelay,
+        ObjectStoreAccessWait,
     }
 }
 
@@ -242,7 +245,10 @@ impl PerfCounterType {
             | ManifoldBlobConflicts
             | S3BlobRetries
             | S3BlobSumDelay
-            | S3AccessWait => PerfCounterTypeUpdateFunc::Add,
+            | S3AccessWait
+            | ObjectStoreBlobRetries
+            | ObjectStoreBlobSumDelay
+            | ObjectStoreAccessWait => PerfCounterTypeUpdateFunc::Add,
             BlobGetsMaxLatency
             | BlobGetsNotFoundMaxLatency
             | BlobPresenceChecksMaxLatency

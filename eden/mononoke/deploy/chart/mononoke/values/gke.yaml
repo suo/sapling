@@ -1,0 +1,149 @@
+# Google Kubernetes Engine. What is specific to one environment (project,
+# addresses, names, the load balancer's kind) comes from Terraform: pass
+# the gcp module's helm_values output after this file.
+#
+#   terraform -chdir=../terraform/gcp output -json helm_values > tf.values.json
+#   helm upgrade --install mononoke . -n mononoke \
+#       -f values/gke.yaml -f tf.values.json -f bundle.values.json
+#
+# With the module's load_balancer = "application", the clients' TLS ends at
+# an external Application Load Balancer, created by the GKE Ingress
+# controller, with a Google-managed certificate; it connects to the servers
+# over TLS again, without verifying the certificate in tls.secretName. With
+# "network", a passthrough load balancer per server hands connections to
+# the servers, whose certificate must then be one clients trust.
+
+tls:
+  # Any certificate will do behind the application load balancer.
+  secretName: mononoke-backend-tls
+  clientCertificates: false
+
+# Token login: `kubectl create secret generic mononoke-auth
+# --from-file=tokens.json` (the operator README shows how to make a token).
+auth:
+  tokenSecretName: mononoke-auth
+
+migrations:
+  mode: hook
+  # The credentials of the user that owns the schema, from Terraform's
+  # database_admin_password_command. The servers' user is made with them.
+  secretName: mononoke-database-admin
+
+networkPolicy:
+  # Managed Prometheus scrapes from its own namespace, named differently on
+  # Autopilot clusters.
+  metricsFrom:
+    - namespaceSelector:
+        matchExpressions:
+          - key: kubernetes.io/metadata.name
+            operator: In
+            values: [gmp-system, gke-gmp-system]
+  egress:
+    # Also the node-local DNS cache, where the cluster runs one.
+    dns:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+      - ipBlock:
+          cidr: 169.254.20.10/32
+    # Workload Identity: the pods get their cloud credentials from the
+    # metadata server on the node.
+    extra:
+      - to:
+          - ipBlock:
+              cidr: 169.254.169.252/32
+        ports:
+          - port: 988
+            protocol: TCP
+      - to:
+          - ipBlock:
+              cidr: 169.254.169.254/32
+        ports:
+          - port: 80
+            protocol: TCP
+
+ingress:
+  className: ""
+  annotations:
+    kubernetes.io/ingress.class: gce
+    kubernetes.io/ingress.allow-http: "false"
+    networking.gke.io/v1beta1.FrontendConfig: mononoke
+    # From Terraform (helm_values):
+    #   kubernetes.io/ingress.global-static-ip-name
+    #   ingress.gcp.kubernetes.io/pre-shared-cert
+
+common:
+  # stdout and stderr go to Cloud Logging through the node's logging agent;
+  # nothing to configure here.
+  podAnnotations: {}
+  # As long as connectionDraining below: the load balancer may send requests
+  # to a pod for that long after it is told to stop.
+  preStopSleepSeconds: 60
+
+extraObjects:
+  # The scrape configuration for Google Cloud Managed Service for
+  # Prometheus, which the cluster runs.
+  - |
+    apiVersion: monitoring.googleapis.com/v1
+    kind: PodMonitoring
+    metadata:
+      name: {{ include "mononoke.fullname" . }}
+      labels:
+        {{- include "mononoke.labels" . | nindent 4 }}
+    spec:
+      selector:
+        matchLabels:
+          app.kubernetes.io/name: {{ include "mononoke.name" . }}
+          app.kubernetes.io/instance: {{ .Release.Name }}
+      endpoints:
+        - port: metrics
+          path: {{ .Values.metrics.path }}
+          interval: 30s
+  # The application load balancer's view of each server, named by the
+  # Services' annotations (from Terraform): a health check on the path the
+  # servers answer, over TLS; a response timeout long enough for a clone;
+  # time for requests in flight when a pod leaves; and the request limit.
+  - |
+    {{- if .Values.ingress.enabled }}
+    {{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
+    {{- $svc := index $.Values.services $name }}
+    {{- if $svc.enabled }}
+    ---
+    apiVersion: cloud.google.com/v1
+    kind: BackendConfig
+    metadata:
+      name: mononoke-{{ $kind.component }}
+      labels:
+        {{- include "mononoke.labels" $ | nindent 4 }}
+    spec:
+      timeoutSec: 3600
+      connectionDraining:
+        drainingTimeoutSec: 60
+      healthCheck:
+        type: HTTPS
+        requestPath: /health_check
+        port: {{ $svc.port }}
+        checkIntervalSec: 10
+        timeoutSec: 5
+      {{- with $.Values.extraValues.securityPolicy }}
+      securityPolicy:
+        name: {{ . }}
+      {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+  # What the load balancer accepts from clients: the TLS policy.
+  - |
+    {{- if and .Values.ingress.enabled .Values.extraValues.sslPolicy }}
+    apiVersion: networking.gke.io/v1beta1
+    kind: FrontendConfig
+    metadata:
+      name: mononoke
+      labels:
+        {{- include "mononoke.labels" . | nindent 4 }}
+    spec:
+      sslPolicy: {{ .Values.extraValues.sslPolicy }}
+    {{- end }}

@@ -33,6 +33,7 @@ members = [
   "blobstore/memblob",
   "blobstore/multiplexedblob",
   "blobstore/multiplexedblob_wal",
+  "blobstore/objectstoreblob",
   "blobstore/packblob",
   "blobstore/packblob/if",
   "blobstore/packblob/if/clients",
@@ -67,6 +68,7 @@ members = [
   "cmdlib/mononoke_app",
   "cmdlib/mononoke_app/shutdown_timeout",
   "cmdlib/mononoke_app/tls",
+  "cmdlib/ops_listener",
   "cmdlib/scrubbing",
   "cmdlib/sharding",
   "cmdlib/sharding_ext",
@@ -110,6 +112,7 @@ members = [
   "common/rendezvous",
   "common/running",
   "common/rust/artillery_http_ext",
+  "common/rust/cachelib_local",
   "common/rust/caching_ext",
   "common/rust/justknobs_ext",
   "common/rust/request_context_ext",
@@ -120,6 +123,7 @@ members = [
   "common/scuba_ext",
   "common/session_id",
   "common/sql_construct",
+  "common/stats_prometheus",
   "common/three_way_merge",
   "common/thrift_convert",
   "common/thrift_convert/proc_macros",
@@ -129,6 +133,7 @@ members = [
   "common/thrift_convert/tests/if/services",
   "common/time_measuring",
   "common/time_window_counter",
+  "common/token_auth",
   "common/topo_sort",
   "common/type_map",
   "common/uniqueheap",
@@ -451,4 +456,4 @@ resolver = "3"
 license = "GPLv2+"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)"]}
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)", "cfg(mononoke_test_mysql)"]}

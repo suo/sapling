@@ -1,0 +1,3 @@
+#!/bin/sh
+# Render or validate a config bundle: see render_config.py.
+exec python3 /usr/local/share/mononoke/src/eden/mononoke/deploy/config/render_config.py "$@"

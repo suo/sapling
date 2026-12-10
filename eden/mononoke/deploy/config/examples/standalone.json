@@ -1,0 +1,23 @@
+{
+  "deployment": "standalone",
+  "development": true,
+  "repos": [
+    {"name": "app", "id": 1, "scheme": "git"},
+    {"name": "tools/build", "id": 2, "scheme": "sapling"}
+  ],
+  "storage": {
+    "blobstore": {"blob_files": {"path": "/var/lib/mononoke/blobs"}},
+    "mutable_blobstore": {"blob_files": {"path": "/var/lib/mononoke/mutable_blobs"}},
+    "metadata": {"local": {"local_db_path": "/var/lib/mononoke/sqlite"}}
+  },
+  "acls": {
+    "repos": {
+      "default": {
+        "actions": {
+          "read": ["USER:alice", "USER:bob"],
+          "write": ["USER:alice"]
+        }
+      }
+    }
+  }
+}

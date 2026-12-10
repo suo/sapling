@@ -276,10 +276,10 @@ is correct even though the file came from the second parent and was renamed.
   test #1 *:Z    :(^2)[branch]3-3:      :4:4: four (glob)
 
   $ scsc blame --repo repo -i "$COMMIT_Z" --path /
-  *eden/mononoke/clients/scsc/__scsc__/scsc: error: SourceControlService::commit_path_blame failed with request_error(RequestError): RequestError: Blame is not available for directories: MPath("") (glob)
+  *scsc: error: SourceControlService::commit_path_blame failed with request_error(RequestError): RequestError: Blame is not available for directories: MPath("") (glob)
   [1]
 
   $ scsc blame --repo repo -i "$COMMIT_Z" --path foo
-  *eden/mononoke/clients/scsc/__scsc__/scsc: error: SourceControlService::commit_path_blame failed with request_error(RequestError): RequestError: Blame is not available for directories: MPath("foo") (glob)
+  *scsc: error: SourceControlService::commit_path_blame failed with request_error(RequestError): RequestError: Blame is not available for directories: MPath("foo") (glob)
   [1]
 

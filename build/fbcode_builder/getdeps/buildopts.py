@@ -483,7 +483,7 @@ class BuildOptions:
                 add_path_entry(env, "C_INCLUDE_PATH", ncursesincludedir, append=append)
                 add_flag(env, "CPPFLAGS", f"-I{includedir}", append=append)
                 add_flag(env, "CPPFLAGS", f"-I{ncursesincludedir}", append=append)
-            elif "/bz2-" in d:
+            elif "/bz2-" in d or "/zlib-" in d:
                 add_flag(env, "CPPFLAGS", f"-I{includedir}", append=append)
             # For non-pkgconfig projects Cabal has no way to find the includes or
             # libraries, so we provide a set of extra Cabal flags in the env
@@ -529,7 +529,7 @@ class BuildOptions:
                     # module detection for python is old fashioned and needs flags
                     if "/ncurses-" in d:
                         add_flag(env, "LDFLAGS", f"-L{libdir}", append=append)
-                    elif "/bz2-" in d:
+                    elif "/bz2-" in d or "/zlib-" in d:
                         add_flag(env, "LDFLAGS", f"-L{libdir}", append=append)
                     if add_library_path:
                         add_path_entry(env, "LIBRARY_PATH", libdir, append=append)

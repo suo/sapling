@@ -1,0 +1,92 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# Expected failures of Mononoke deployments. This is the one reviewed list
+# of known conformance gaps; every change to it needs review.
+#
+#   [[expected_failure]]
+#   scenario = "git.clone.partial"   # exact scenario name (see `run list`)
+#   client   = "git-old"             # a client name, or "*" for all
+#   reason   = "why it fails"
+#   owner    = "who is fixing it"
+#   expires  = 2027-01-31            # the run fails once this date has passed
+#   match    = "regex"               # optional: the failure message must match
+#
+# An entry turns that failure into an expected one. If the scenario passes,
+# the report says so and the entry should be removed. A run fails when an
+# entry has expired, names something that does not exist, or (with `match`)
+# the scenario fails in a different way than recorded.
+
+[[expected_failure]]
+scenario = "git.protocol.v0-fetch"
+client = "*"
+reason = "git_server answers every ref advertisement with protocol v2, so a client that did not ask for v2 sees no refs"
+owner = "suo"
+expires = 2027-03-01
+match = "answered v2 to a v0 client"
+
+[[expected_failure]]
+scenario = "git.protocol.v1-fetch"
+client = "*"
+reason = "git_server answers every ref advertisement with protocol v2, also to a client that asked for v1"
+owner = "suo"
+expires = 2027-03-01
+match = "answered v2 to a v1 client"
+
+[[expected_failure]]
+scenario = "git.http.2-clone"
+client = "*"
+reason = "git_server does not offer HTTP/2; clients are served over HTTP/1.1"
+owner = "suo"
+expires = 2027-03-01
+match = "answered over HTTP/1.1"
+
+[[expected_failure]]
+scenario = "git.http.2-push"
+client = "*"
+reason = "git_server does not offer HTTP/2; clients are served over HTTP/1.1"
+owner = "suo"
+expires = 2027-03-01
+match = "answered over HTTP/1.1"
+
+[[expected_failure]]
+scenario = "git.pack.large-http2"
+client = "*"
+reason = "git_server does not offer HTTP/2; clients are served over HTTP/1.1"
+owner = "suo"
+expires = 2027-03-01
+match = "answered over HTTP/1.1"
+
+[[expected_failure]]
+scenario = "roundtrip.refs-unicode"
+client = "*"
+reason = "ref names outside ASCII are not supported: the server refuses those refs, so the corpus cannot be pushed"
+owner = "suo"
+expires = 2027-03-01
+match = "non-ascii bookmark name"
+
+[[expected_failure]]
+scenario = "roundtrip.raw"
+client = "*"
+reason = "an annotated tag of a blob is accepted and advertised but cannot be fetched back"
+owner = "suo"
+expires = 2027-03-01
+match = "did not send all necessary objects"
+
+[[expected_failure]]
+scenario = "roundtrip.full"
+client = "*"
+reason = "contains the shapes of roundtrip.refs-unicode and roundtrip.raw; the refused ref names fail its push"
+owner = "suo"
+expires = 2027-03-01
+match = "non-ascii bookmark name"
+
+[[expected_failure]]
+scenario = "security.authz.no-access"
+client = "*"
+reason = "a push by a user with no access to the repo is refused with HTTP 500, not 403 or 404"
+owner = "suo"
+expires = 2027-03-01
+match = "expected 403 or 404 for a user without access, got HTTP 500"

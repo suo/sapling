@@ -1,0 +1,10 @@
+{
+  "comment": [
+    "Config schema that a server change adds and this tree does not have yet.",
+    "render_config.py lays it over repos.thrift so that config for it can be rendered",
+    "and checked before the change lands. An entry that repos.thrift has gained is",
+    "ignored. Nothing is pending now: the object store blobstore is in repos.thrift."
+  ],
+  "structs": {},
+  "fields": {}
+}

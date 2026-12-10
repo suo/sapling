@@ -270,6 +270,9 @@ fn populate_scuba(scuba: &mut MononokeScubaSampleBuilder, state: &mut State) {
     if let Some(uri) = Uri::try_borrow_from(state) {
         scuba.add(HttpScubaKey::HttpPath, uri.path());
         if let Some(query) = uri.query() {
+            // Open-source builds write samples to a file or to stdout.
+            #[cfg(not(fbcode_build))]
+            let query = crate::redact::redact_query(query).into_owned();
             scuba.add(HttpScubaKey::HttpQuery, query);
         }
     }

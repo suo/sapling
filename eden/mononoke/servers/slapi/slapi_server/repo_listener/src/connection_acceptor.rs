@@ -66,6 +66,7 @@ use sshrelay::SshEncoder;
 use sshrelay::SshMsg;
 use sshrelay::Stdio;
 use stats::prelude::*;
+use token_auth::TokenAuth;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
@@ -133,6 +134,7 @@ pub async fn connection_acceptor(
     acl_provider: &dyn AclProvider,
     readonly: bool,
     mtls_disabled: bool,
+    token_auth: Option<TokenAuth>,
 ) -> Result<()> {
     let enable_http_control_api = common_config.enable_http_control_api;
 
@@ -183,6 +185,7 @@ pub async fn connection_acceptor(
         common_config,
         readonly,
         mtls_disabled,
+        token_auth,
     });
 
     loop {
@@ -238,6 +241,8 @@ pub struct Acceptor<R> {
     pub common_config: CommonConfig,
     pub readonly: bool,
     pub mtls_disabled: bool,
+    /// Token login, when the server is run with it.
+    pub token_auth: Option<TokenAuth>,
 }
 
 /// Details for a socket we've just opened.

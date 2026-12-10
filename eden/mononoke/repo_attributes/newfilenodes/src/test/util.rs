@@ -21,6 +21,17 @@ use crate::reader::FilenodesReader;
 use crate::writer::FilenodesWriter;
 
 pub fn build_shard() -> Result<Connection, Error> {
+    // Test builds made with `--cfg mononoke_test_mysql` can use a MySQL
+    // server instead (see `sql_ext::oss_mysql`).
+    #[cfg(all(not(fbcode_build), mononoke_test_mysql))]
+    {
+        if let Some(connections) = sql_ext::oss_mysql::test_mysql_connections(
+            NewFilenodesBuilder::LABEL,
+            NewFilenodesBuilder::CREATION_QUERY,
+        )? {
+            return Ok(connections.write_connection);
+        }
+    }
     let con = SqliteConnection::open_in_memory()?;
     con.execute_batch(NewFilenodesBuilder::CREATION_QUERY)?;
     Connection::with_sqlite(con)

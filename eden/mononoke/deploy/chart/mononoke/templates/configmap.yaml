@@ -1,0 +1,30 @@
+{{- include "mononoke.validate" . }}
+# Named by the digest of its content and never changed: an upgrade or a
+# rollback makes another one, and running pods keep the files they started
+# with. Kept when the release no longer names it, for the pods of the
+# previous rollout; the operator README says how to prune.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mononoke.configMapName" . }}
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    app.kubernetes.io/component: config
+  annotations:
+    helm.sh/resource-policy: keep
+immutable: true
+data:
+  {{- range $path := keys .Values.configBundle.files | sortAlpha }}
+  {{ include "mononoke.configKey" $path | quote }}: {{ index $.Values.configBundle.files $path | quote }}
+  {{- end }}
+{{- if .Values.auth.oidc }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mononoke.fullname" . }}-auth
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+data:
+  oidc.json: {{ toJson .Values.auth.oidc | quote }}
+{{- end }}

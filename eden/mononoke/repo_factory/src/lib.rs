@@ -29,14 +29,17 @@ use anyhow::anyhow;
 use async_once_cell::AsyncOnceCell;
 use blobstore::Blobstore;
 use blobstore::BlobstoreEnumerableWithExpiry;
+use blobstore::BlobstoreEnumerableWithUnlink;
 pub use blobstore_factory::BlobstoreOptions;
 use blobstore_factory::ComponentSamplingHandler;
 use blobstore_factory::MetadataSqlFactory;
 pub use blobstore_factory::ReadOnlyStorage;
 use blobstore_factory::ScrubHandler;
+use blobstore_factory::blobstore_offers_expiry;
 use blobstore_factory::default_scrub_handler;
 use blobstore_factory::make_blobstore;
 use blobstore_factory::make_blobstore_enumerable_with_expiry;
+use blobstore_factory::make_blobstore_enumerable_with_unlink;
 use bonsai_blob_mapping::ArcBonsaiBlobMapping;
 use bonsai_blob_mapping::BonsaiBlobMapping;
 use bonsai_blob_mapping::SqlBonsaiBlobMapping;
@@ -550,6 +553,19 @@ impl RepoFactory {
         config: &BlobConfig,
     ) -> Result<Arc<dyn BlobstoreEnumerableWithExpiry>> {
         make_blobstore_enumerable_with_expiry(
+            self.env.fb,
+            config.clone(),
+            &self.env.blobstore_options,
+        )
+        .watched()
+        .await
+    }
+
+    async fn blobstore_enumerable_with_unlink(
+        &self,
+        config: &BlobConfig,
+    ) -> Result<Arc<dyn BlobstoreEnumerableWithUnlink>> {
+        make_blobstore_enumerable_with_unlink(
             self.env.fb,
             config.clone(),
             &self.env.blobstore_options,
@@ -1420,8 +1436,15 @@ impl RepoFactory {
         repo_identity: &ArcRepoIdentity,
         repo_config: &ArcRepoConfig,
     ) -> Result<ArcMutableRepoBlobstore> {
+        #[cfg(fbcode_build)]
         let blobstore = self
             .blobstore(&repo_config.storage_config.mutable_blobstore)
+            .await?;
+        // These blobs are overwritten under the same key, and the cache of
+        // an open source build is never told.
+        #[cfg(not(fbcode_build))]
+        let blobstore = self
+            .blobstore_no_cache(&repo_config.storage_config.mutable_blobstore)
             .await?;
         Ok(Arc::new(
             self.mutable_repo_blobstore_from_blobstore(repo_identity, &blobstore)
@@ -1456,22 +1479,39 @@ impl RepoFactory {
         repo_config: &ArcRepoConfig,
     ) -> Result<ArcRepoEphemeralStore> {
         if let Some(ephemeral_config) = &repo_config.storage_config.ephemeral_blobstore {
-            let blobstore = self
-                .blobstore_enumerable_with_expiry(&ephemeral_config.blobstore)
-                .await?;
-            let ephemeral_blobstore = RepoEphemeralStoreBuilder::with_database_config(
-                self.env.fb,
-                &ephemeral_config.metadata,
-                &self.env.mysql_options,
-                self.env.readonly_storage.0,
-            )?
-            .build_with_expiry(
-                repo_identity.id(),
-                blobstore,
-                ephemeral_config.initial_bubble_lifespan,
-                ephemeral_config.bubble_expiration_grace,
-                ephemeral_config.bubble_deletion_mode,
-            );
+            let builder = |this: &Self| {
+                RepoEphemeralStoreBuilder::with_database_config(
+                    this.env.fb,
+                    &ephemeral_config.metadata,
+                    &this.env.mysql_options,
+                    this.env.readonly_storage.0,
+                )
+            };
+            let ephemeral_blobstore = if blobstore_offers_expiry(&ephemeral_config.blobstore) {
+                let blobstore = self
+                    .blobstore_enumerable_with_expiry(&ephemeral_config.blobstore)
+                    .await?;
+                builder(self)?.build_with_expiry(
+                    repo_identity.id(),
+                    blobstore,
+                    ephemeral_config.initial_bubble_lifespan,
+                    ephemeral_config.bubble_expiration_grace,
+                    ephemeral_config.bubble_deletion_mode,
+                )
+            } else {
+                // The blobstore cannot expire blobs: requests to do so are
+                // refused rather than accepted and ignored.
+                let blobstore = self
+                    .blobstore_enumerable_with_unlink(&ephemeral_config.blobstore)
+                    .await?;
+                builder(self)?.build(
+                    repo_identity.id(),
+                    blobstore,
+                    ephemeral_config.initial_bubble_lifespan,
+                    ephemeral_config.bubble_expiration_grace,
+                    ephemeral_config.bubble_deletion_mode,
+                )
+            };
             Ok(Arc::new(ephemeral_blobstore))
         } else {
             Ok(Arc::new(RepoEphemeralStore::disabled(repo_identity.id())))

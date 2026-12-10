@@ -1,0 +1,2 @@
+aws_db_instance.this
+aws_s3_bucket.blobs

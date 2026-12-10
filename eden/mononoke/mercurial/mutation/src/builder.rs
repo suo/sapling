@@ -46,6 +46,8 @@ impl SqlConstruct for SqlHgMutationStoreBuilder {
         {
             conn.set_isolation_level(Some(IsolationLevel::ReadCommitted));
         }
+        #[cfg(not(fbcode_build))]
+        let write_connection = sql_ext::oss_mysql::with_read_committed(write_connection);
         Self {
             connections: SqlConnections {
                 read_connection,

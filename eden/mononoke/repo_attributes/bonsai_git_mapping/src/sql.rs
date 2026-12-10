@@ -394,6 +394,14 @@ fn filter_fetched_ids(
     }
 }
 
+/// The most ids one query names. A statement takes a bounded number of
+/// variables in the databases open source builds use (32766 in SQLite), and
+/// a clone asks for every commit of a repo at once.
+#[cfg(not(fbcode_build))]
+const MAX_IDS_PER_QUERY: usize = 10_000;
+#[cfg(fbcode_build)]
+const MAX_IDS_PER_QUERY: usize = usize::MAX;
+
 async fn select_mapping(
     ctx: &CoreContext,
     connection: &RendezVousConnection,
@@ -414,9 +422,18 @@ async fn select_mapping(
                     let telemetry = ctx.sql_query_telemetry().clone();
                     move |bcs_ids: HashSet<ChangesetId>| async move {
                         let bcs_ids = bcs_ids.into_iter().collect::<Vec<_>>();
-                        let res =
-                            SelectMappingByBonsai::query(&conn, telemetry, &repo_id, &bcs_ids[..])
-                                .await?;
+                        let mut res = Vec::with_capacity(bcs_ids.len());
+                        for bcs_ids in bcs_ids.chunks(MAX_IDS_PER_QUERY) {
+                            res.extend(
+                                SelectMappingByBonsai::query(
+                                    &conn,
+                                    telemetry.clone(),
+                                    &repo_id,
+                                    bcs_ids,
+                                )
+                                .await?,
+                            );
+                        }
                         Ok(res
                             .into_iter()
                             .map(|(git_sha1, bcs_id)| (bcs_id, git_sha1))
@@ -438,13 +455,18 @@ async fn select_mapping(
                     let telemetry = ctx.sql_query_telemetry().clone();
                     move |git_shas: HashSet<GitSha1>| async move {
                         let git_shas = git_shas.into_iter().collect::<Vec<_>>();
-                        let res = SelectMappingByGitSha1::query(
-                            &conn,
-                            telemetry,
-                            &repo_id,
-                            &git_shas[..],
-                        )
-                        .await?;
+                        let mut res = Vec::with_capacity(git_shas.len());
+                        for git_shas in git_shas.chunks(MAX_IDS_PER_QUERY) {
+                            res.extend(
+                                SelectMappingByGitSha1::query(
+                                    &conn,
+                                    telemetry.clone(),
+                                    &repo_id,
+                                    git_shas,
+                                )
+                                .await?,
+                            );
+                        }
                         Ok(res.into_iter().collect())
                     }
                 })

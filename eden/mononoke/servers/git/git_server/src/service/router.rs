@@ -48,6 +48,17 @@ define_stats! {
     container_memory: dynamic_singleton_counter("{}", (counter_name: String)),
 }
 
+/// Log a failed request through the process log. The text can come from
+/// the request, so it is written as one quoted, escaped line.
+fn log_handler_error(err: &HttpError) {
+    let text = format!("{:#}", err.error);
+    if err.status_code.is_server_error() {
+        tracing::error!("Encountered error {}: {:?}", err.status_code.as_u16(), text);
+    } else {
+        tracing::info!("Encountered error {}: {:?}", err.status_code.as_u16(), text);
+    }
+}
+
 fn capability_advertisement_handler(mut state: State) -> Pin<Box<HandlerFuture>> {
     async move {
         let (future_stats, res) = read::capability_advertisement(&mut state).timed().await;
@@ -55,7 +66,7 @@ fn capability_advertisement_handler(mut state: State) -> Pin<Box<HandlerFuture>>
         match res {
             Ok(res) => Ok((state, res)),
             Err(err) => {
-                println!("Encountered error {err:?}");
+                log_handler_error(&err);
                 build_error_response(err, state, &GitErrorFormatter)
             }
         }
@@ -70,7 +81,7 @@ fn upload_pack_handler(mut state: State) -> Pin<Box<HandlerFuture>> {
         match res {
             Ok(res) => Ok((state, res)),
             Err(err) => {
-                println!("Encountered error {err:?}");
+                log_handler_error(&err);
                 build_error_response(err, state, &GitErrorFormatter)
             }
         }
@@ -85,7 +96,7 @@ fn receive_pack_handler(mut state: State) -> Pin<Box<HandlerFuture>> {
         match res {
             Ok(res) => Ok((state, res)),
             Err(err) => {
-                println!("Encountered error {err:?}");
+                log_handler_error(&err);
                 build_error_response(err, state, &GitErrorFormatter)
             }
         }
@@ -100,7 +111,7 @@ fn clone_bundle_handler(mut state: State) -> Pin<Box<HandlerFuture>> {
         match res {
             Ok(res) => Ok((state, res)),
             Err(err) => {
-                println!("Encountered error {err:?}");
+                log_handler_error(&err);
                 build_error_response(err, state, &GitErrorFormatter)
             }
         }

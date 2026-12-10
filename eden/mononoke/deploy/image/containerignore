@@ -1,0 +1,11 @@
+.git
+**/target
+**/node_modules
+**/__pycache__
+addons
+website
+**/.terraform
+# Terraform state and variables name, or hold, what must not be in an image.
+**/*.tfstate*
+**/*.tfvars
+**/backend.hcl

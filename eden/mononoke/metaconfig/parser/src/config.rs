@@ -969,6 +969,8 @@ mod test {
     use metaconfig_types::MetadataLoggerConfig;
     use metaconfig_types::MultiplexId;
     use metaconfig_types::MultiplexedStoreType;
+    use metaconfig_types::OssRemoteDatabaseConfig;
+    use metaconfig_types::OssRemoteMetadataDatabaseConfig;
     use metaconfig_types::P4ServerConfig;
     use metaconfig_types::P4SourceConfig;
     use metaconfig_types::PushParams;
@@ -2533,6 +2535,66 @@ mod test {
     }
 
     #[mononoke::test]
+    fn test_oss_remote_storage() {
+        // The shape the integration test harness writes for a stock MySQL server.
+        const STORAGE: &str = r#"
+        [mysql_store.metadata.oss_remote]
+        primary = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        filenodes = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        mutation = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        sparse_profiles = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        derived_data_mapping = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        bookmarks = { host = "db.example", port = 3306, database = "mononoke_bookmarks", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+
+        [mysql_store.blobstore.blob_files]
+        path = "/tmp/foo"
+
+        [mysql_store.mutable_blobstore.blob_files]
+        path = "/tmp/foo"
+        "#;
+
+        const REPO: &str = r#"
+        storage_config = "mysql_store"
+        "#;
+
+        const REPO_DEF: &str = r#"
+            repo_id = 123
+            repo_config = "test"
+            repo_name = "test"
+        "#;
+
+        let paths = btreemap! {
+            "common/storage.toml" => STORAGE,
+            "repos/test/server.toml" => REPO,
+            "repo_definitions/test/server.toml" => REPO_DEF,
+        };
+        let res = load_test_configs(&paths).expect("Read configs failed");
+
+        let db = |database: &str| OssRemoteDatabaseConfig {
+            host: "db.example".into(),
+            port: 3306,
+            database: database.into(),
+            user_secret: "file:///secrets/user".into(),
+            password_secret: "file:///secrets/password".into(),
+        };
+        assert_eq!(
+            res.repos["test"].config.storage_config.metadata,
+            MetadataDatabaseConfig::OssRemote(OssRemoteMetadataDatabaseConfig {
+                production: db("mononoke"),
+                commit_graph: db("mononoke"),
+                bookmarks: db("mononoke_bookmarks"),
+                bonsai_hg_mapping: db("mononoke"),
+                filenodes: db("mononoke"),
+                mutation: db("mononoke"),
+                sparse_profiles: db("mononoke"),
+                bonsai_blob_mapping: None,
+                deletion_log: None,
+                commit_derived_data_mapping: Some(db("mononoke")),
+            })
+        );
+    }
+
+    #[mononoke::test]
     fn test_repo_storage_definitions_are_refused() {
         const STORAGE: &str = r#"
         [multiplex_store.metadata.remote]
@@ -2714,6 +2776,126 @@ mod test {
             );
         } else {
             panic!("Multiplexed config is not a multiplexed blobstore");
+        }
+    }
+
+    #[mononoke::test]
+    fn test_object_store_blobstore() {
+        const STORAGE: &str = r#"
+        [object_storage.metadata.local]
+        local_db_path = "/tmp/test"
+
+        [object_storage.blobstore.object_store]
+        url = "gs://bucket/prefix"
+        num_concurrent_operations = 64
+        request_timeout_ms = 30000
+        max_retries = 5
+
+        [object_storage.mutable_blobstore.object_store]
+        url = "s3://bucket/mutable"
+        endpoint = "http://localhost:9000"
+        region = "us-east-1"
+        anonymous = true
+        "#;
+
+        const REPO: &str = r#"
+        storage_config = "object_storage"
+        "#;
+
+        const REPO_DEF: &str = r#"
+        repo_id = 123
+        repo_name = "test"
+        repo_config = "test"
+        "#;
+
+        const COMMON: &str = r#"
+        [redaction_config]
+        blobstore = "object_storage"
+        redaction_sets_location = "loc"
+
+        [internal_identity]
+        identity_type = "SERVICE_IDENTITY"
+        identity_data = "internal"
+        "#;
+
+        let paths = btreemap! {
+            "common/storage.toml" => STORAGE,
+            "common/common.toml" => COMMON,
+            "repos/test/server.toml" => REPO,
+            "repo_definitions/test/server.toml" => REPO_DEF,
+        };
+        let res = load_test_configs(&paths).expect("Read configs failed");
+        let storage = &res.repos["test"].config.storage_config;
+
+        assert_eq!(
+            storage.blobstore,
+            BlobConfig::ObjectStore {
+                url: "gs://bucket/prefix".to_string(),
+                endpoint: None,
+                region: None,
+                anonymous: false,
+                num_concurrent_operations: Some(64),
+                request_timeout: Some(Duration::from_secs(30)),
+                max_retries: Some(5),
+            }
+        );
+        assert!(!storage.blobstore.is_local());
+        assert_eq!(
+            storage.mutable_blobstore,
+            BlobConfig::ObjectStore {
+                url: "s3://bucket/mutable".to_string(),
+                endpoint: Some("http://localhost:9000".to_string()),
+                region: Some("us-east-1".to_string()),
+                anonymous: true,
+                num_concurrent_operations: None,
+                request_timeout: None,
+                max_retries: None,
+            }
+        );
+        assert!(
+            BlobConfig::ObjectStore {
+                url: "file:///tmp/blobs".to_string(),
+                endpoint: None,
+                region: None,
+                anonymous: false,
+                num_concurrent_operations: None,
+                request_timeout: None,
+                max_retries: None,
+            }
+            .is_local()
+        );
+
+        // Limits that cannot work are refused when the config is read.
+        for (setting, replacement, message) in [
+            (
+                "request_timeout_ms = 30000",
+                "request_timeout_ms = 0",
+                "request_timeout_ms",
+            ),
+            (
+                "request_timeout_ms = 30000",
+                "request_timeout_ms = -5",
+                "request_timeout_ms",
+            ),
+            (
+                "num_concurrent_operations = 64",
+                "num_concurrent_operations = 0",
+                "num_concurrent_operations",
+            ),
+        ] {
+            let storage = STORAGE.replace(setting, replacement);
+            let paths = btreemap! {
+                "common/storage.toml" => storage.as_str(),
+                "common/common.toml" => COMMON,
+                "repos/test/server.toml" => REPO,
+                "repo_definitions/test/server.toml" => REPO_DEF,
+            };
+            let error = load_test_configs(&paths).expect_err("a bad limit was accepted");
+            let expected = format!("object_store {message} must be larger than zero");
+            assert!(
+                format!("{error:#}").contains(&expected),
+                "{replacement}: {error:#}"
+            );
         }
     }
 

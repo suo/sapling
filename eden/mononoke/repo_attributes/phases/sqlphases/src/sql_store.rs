@@ -338,3 +338,20 @@ mononoke_queries! {
                 AND phase = 'Public'"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use mononoke_macros::mononoke;
+    use mononoke_types_mocks::changesetid::ONES_CSID;
+
+    use super::*;
+
+    // A cached phase carries no repository: only the key keeps two apart.
+    #[mononoke::test]
+    fn cache_keys_are_per_repository() {
+        assert_ne!(
+            get_cache_key(RepositoryId::new(0), &ONES_CSID),
+            get_cache_key(RepositoryId::new(1), &ONES_CSID),
+        );
+    }
+}

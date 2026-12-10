@@ -100,7 +100,10 @@ fn log_request_tracing(state: &mut State, entry: LogEntry) -> Option<()> {
     if uri.path() == "/proxygen/health_check" {
         return None;
     }
+    #[cfg(fbcode_build)]
     let uri = uri.to_string();
+    #[cfg(not(fbcode_build))]
+    let uri = crate::redact::redact_uri(uri);
 
     let load = *RequestLoad::borrow_from(state);
     let method = Method::borrow_from(state).clone();
@@ -171,6 +174,8 @@ fn log_request_tracing(state: &mut State, entry: LogEntry) -> Option<()> {
 fn log_request_test_friendly(state: &mut State, entry: LogEntry) -> Option<()> {
     let method = Method::try_borrow_from(state)?;
     let uri = Uri::try_borrow_from(state)?;
+    #[cfg(not(fbcode_build))]
+    let uri = crate::redact::redact_uri(uri);
 
     match entry {
         LogEntry::RequestIn => {

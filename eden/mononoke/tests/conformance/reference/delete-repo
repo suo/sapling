@@ -1,0 +1,10 @@
+#!/bin/sh
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+set -eu
+name="${1:?usage: delete-repo NAME}"
+case "$name" in *[!A-Za-z0-9._-]*) echo "delete-repo: bad name: $name" >&2; exit 2 ;; esac
+rm -rf "/srv/git/$name.git"

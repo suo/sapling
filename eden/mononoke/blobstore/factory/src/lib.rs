@@ -39,6 +39,7 @@ pub use throttledblob::ThrottleOptions;
 pub use crate::args::BlobstoreArgDefaults;
 pub use crate::args::BlobstoreArgs;
 pub use crate::blobstore::BlobstoreOptions;
+pub use crate::blobstore::blobstore_offers_expiry;
 pub use crate::blobstore::make_blobstore;
 pub use crate::blobstore::make_blobstore_enumerable_with_expiry;
 pub use crate::blobstore::make_blobstore_enumerable_with_unlink;

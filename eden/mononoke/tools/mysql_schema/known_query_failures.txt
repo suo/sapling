@@ -1,0 +1,3 @@
+# Queries whose MySQL text stock MySQL 8.4 rejects, as `<file>:<query> <errno>`.
+# check_queries.py fails on any reject not listed here. Keep this empty: give
+# the open-source build a statement stock MySQL accepts instead.

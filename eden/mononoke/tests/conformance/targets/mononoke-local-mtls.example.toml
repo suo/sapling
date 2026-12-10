@@ -1,0 +1,36 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# A local deployment started with `monolode` (eden/mononoke/tools/monolode),
+# which authenticates clients with TLS client certificates.
+# Replace DEPLOYMENT with the deployment directory and the ports with those
+# printed by `monolode port slapi` and `monolode port git`.
+name = "mononoke-local"
+description = "local monolode deployment, client certificates"
+
+[git]
+urls = ["https://localhost:GIT_PORT/repos/git/ro/{repo}.git"]
+
+[sapling]
+slapi_url = "https://localhost:SLAPI_PORT/edenapi/"
+repo_url = "mononoke://localhost:SLAPI_PORT/{repo}"
+
+[tls]
+ca_file = "DEPLOYMENT/certs/root-ca.crt"
+
+[auth]
+scheme = "mtls"
+
+[users.writer]
+cert = "DEPLOYMENT/certs/client0.crt"
+key = "DEPLOYMENT/certs/client0.key"
+
+[repos]
+# {kind} is "git" or "sapling".
+create = "cd DEPLOYMENT && bin/monolode create-repo {repo} $([ {kind} = git ] && echo --git || echo --hg)"
+
+[hooks]
+disrupt = "cd DEPLOYMENT && bin/monolode restart git"
+rolling_restart = "cd DEPLOYMENT && bin/monolode restart"
