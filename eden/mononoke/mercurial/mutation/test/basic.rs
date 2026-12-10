@@ -472,3 +472,54 @@ async fn first_entry_for_a_successor_wins(fb: FacebookInit) -> Result<()> {
     );
     Ok(())
 }
+
+/// An operation or user name longer than its column is refused, not stored
+/// cut short. MySQL only: SQLite columns have no length.
+#[cfg(all(not(fbcode_build), mononoke_test_mysql))]
+#[mononoke::fbinit_test]
+async fn values_too_long_for_their_columns(fb: FacebookInit) -> Result<()> {
+    let ctx = CoreContext::test_mock(fb);
+    let store = SqlHgMutationStoreBuilder::with_sqlite_in_memory()?.with_repo_id(REPO_ZERO);
+    let entry = |n: u64, op: String, user: String| {
+        HgMutationEntry::new(
+            make_hg_cs_id(n),
+            vec![make_hg_cs_id(n + 100)],
+            vec![],
+            op,
+            user,
+            0,
+            0,
+            vec![],
+        )
+    };
+    let add = |entry: HgMutationEntry| {
+        let (ctx, store) = (&ctx, &store);
+        async move {
+            let successor = *entry.successor();
+            let res = store.add_entries(ctx, hashset![successor], vec![entry]).await;
+            let stored = store.all_predecessors(ctx, hashset![successor]).await?;
+            anyhow::Ok((res, stored.len()))
+        }
+    };
+
+    let (res, stored) = add(entry(1, "o".repeat(40), "user".to_string())).await?;
+    let Err(err) = res else {
+        // Not a MySQL server: nothing to check.
+        assert_eq!(stored, 1);
+        return Ok(());
+    };
+    assert!(
+        format!("{err:#}").contains("40 characters does not fit column `op` of `hg_mutation_info`"),
+        "{err:#}"
+    );
+    assert_eq!(stored, 0);
+
+    let (res, stored) = add(entry(2, "amend".to_string(), "u".repeat(600))).await?;
+    assert!(format!("{:#}", res.unwrap_err()).contains("does not fit column `user`"));
+    assert_eq!(stored, 0);
+
+    let (res, stored) = add(entry(3, "o".repeat(32), "u".repeat(512))).await?;
+    res?;
+    assert_eq!(stored, 1);
+    Ok(())
+}
