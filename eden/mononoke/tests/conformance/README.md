@@ -22,7 +22,7 @@ engine with the same command line, via `--engine`).
 ```sh
 ./run images                       # build the client images and prove they work
 ./run list                         # what would run
-./run run --target my-target.toml  # run; reports land in conformance-out/
+./run run --target my-target.toml --out /tmp/conformance-out
 ```
 
 To try it without a Mononoke server, use the reference server (stock git
@@ -30,13 +30,15 @@ over smart HTTP; see below):
 
 ```sh
 ./run reference up --state /tmp/ref           # starts it, writes /tmp/ref/target.toml
-./run run --target /tmp/ref/target.toml
+./run run --target /tmp/ref/target.toml --out /tmp/ref/out
 ./run reference down --state /tmp/ref
 ```
 
-Output and state directories must be outside any git or Sapling
-repository (pass `--out`); the harness refuses to start otherwise, so that
-no client can mistake an enclosing checkout for its own.
+Reports, logs and client work directories go under `--out` (default:
+`conformance-out/` in the current directory). Output and state
+directories must be outside any git or Sapling repository; the harness
+refuses to start otherwise, so that no client can mistake an enclosing
+checkout for its own.
 
 Useful `run` options: `--only GLOB` / `--exclude GLOB` to select scenarios,
 `--client NAME` to select clients, `--strict` to make skipped scenarios
