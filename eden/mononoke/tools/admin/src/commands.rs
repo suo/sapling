@@ -50,6 +50,8 @@ mononoke_app::subcommands! {
     mod git_bundle;
     mod git_content_ref;
     mod git_objects;
+    #[cfg(not(fbcode_build))]
+    mod git_source_of_truth;
     mod git_cgdm_components;
     mod git_cgdm_updater;
     mod git_symref;
