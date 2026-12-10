@@ -83,6 +83,12 @@ pub mod _macro_internal {
     pub use crate::SqlConnections;
     pub use crate::Transaction;
     pub use crate::hasher::XxHash3_128;
+    #[cfg(not(fbcode_build))]
+    pub use crate::oss::ColumnLimits;
+    #[cfg(not(fbcode_build))]
+    pub use crate::oss::as_write;
+    #[cfg(not(fbcode_build))]
+    pub use crate::oss::empty_lists_mean_no_rows;
     pub use crate::mononoke_queries::CacheData;
     pub use crate::mononoke_queries::CachedQueryResult;
     pub use crate::mononoke_queries::query_with_consistency_no_cache;
@@ -295,6 +301,21 @@ pub mod facebook {
     }
 }
 
+/// Connections to a stock MySQL server, for the open-source build.
+#[cfg(not(fbcode_build))]
+pub mod oss_mysql {
+    pub use crate::oss::ConnectorError;
+    pub use crate::oss::MysqlErrorKind;
+    pub use crate::oss::backoff_after_contention;
+    pub use crate::oss::check_schema;
+    pub use crate::oss::classify;
+    pub use crate::oss::create_oss_mysql_connections;
+    pub use crate::oss::database_name;
+    #[cfg(mononoke_test_mysql)]
+    pub use crate::oss::test_mysql_connections;
+    pub use crate::oss::with_read_committed;
+}
+
 /// Wrapper over the SQL connection, needed for telemetry
 #[derive(Clone, Debug)]
 pub struct Connection {
@@ -311,7 +332,11 @@ impl From<Connection> for SqlConnection {
 
 impl Connection {
     pub async fn start_transaction(&self, sql_query_tel: SqlQueryTelemetry) -> Result<Transaction> {
+        #[cfg(fbcode_build)]
         let sql_txn = self.inner.start_transaction().await?;
+        // Waiting for a connection and connecting have a limit on stock MySQL.
+        #[cfg(not(fbcode_build))]
+        let sql_txn = oss::statement(&self.shard_name, self.inner.start_transaction()).await?;
         let txn_telemetry = Default::default();
         Ok(Transaction::new(
             sql_txn,
@@ -424,7 +449,7 @@ impl From<Vec1<SqlConnections>> for SqlShardedConnections {
     }
 }
 
-#[derive(Debug, Derivative)]
+#[derive(Clone, Debug, Derivative)]
 #[derivative(Default)]
 pub struct ConsistentReadOptions {
     /// Maximum number of retry attempts.

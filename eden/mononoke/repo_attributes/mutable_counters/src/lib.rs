@@ -88,6 +88,21 @@ pub trait MutableCounters {
     async fn get_all_counters(&self, ctx: &CoreContext) -> Result<Vec<(String, i64)>>;
 }
 
+#[cfg(not(fbcode_build))]
+mononoke_queries! {
+    // Holds the row as the update would, until the transaction ends.
+    read LockCounterAtValue(repo_id: RepositoryId, name: &str, value: i64) -> (i64) {
+        mysql(
+            "SELECT value FROM mutable_counters
+            WHERE repo_id = {repo_id} AND name = {name} AND value = {value} FOR UPDATE"
+        )
+        sqlite(
+            "SELECT value FROM mutable_counters
+            WHERE repo_id = {repo_id} AND name = CAST({name} AS TEXT) AND value = {value}"
+        )
+    }
+}
+
 mononoke_queries! {
     write SetCounter(
         repo_id: RepositoryId, name: &str, value: i64
@@ -325,6 +340,18 @@ impl SqlMutableCounters {
         validate_counter_name(name)?;
         ctx.perf_counters()
             .increment_counter(PerfCounterType::SqlWrites);
+        // MySQL counts rows that changed, so an update to the value the
+        // counter already has would look like a failed compare-and-swap.
+        #[cfg(not(fbcode_build))]
+        if prev_value == Some(value) && txn.is_stock_mysql() {
+            let (txn, rows) =
+                LockCounterAtValue::query_with_transaction(txn, &repo_id, &name, &value).await?;
+            return Ok(if rows.is_empty() {
+                TransactionResult::Failed
+            } else {
+                TransactionResult::Succeeded(txn)
+            });
+        }
         let (txn, result) = if let Some(prev_value) = prev_value {
             SetCounterConditionally::query_with_transaction(
                 txn,

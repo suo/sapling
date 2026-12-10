@@ -86,6 +86,13 @@ async fn test_add_and_delete(fb: FacebookInit) -> Result<(), Error> {
         .await?;
     assert_eq!(result, Some(entry.clone()));
 
+    // Deleting nothing deletes nothing.
+    symrefs.delete_symrefs(&ctx, vec![]).await?;
+    let result = symrefs
+        .get_ref_by_symref(&ctx, entry.symref_name.clone())
+        .await?;
+    assert_eq!(result, Some(entry.clone()));
+
     symrefs
         .delete_symrefs(&ctx, vec![entry.symref_name.clone()])
         .await?;

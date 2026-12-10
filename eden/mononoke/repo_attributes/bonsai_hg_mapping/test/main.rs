@@ -405,6 +405,45 @@ async fn caching<M: BonsaiHgMapping + 'static>(fb: FacebookInit, mapping: M) {
     assert_eq!(gets.load(Ordering::Relaxed), 2);
 }
 
+/// A pull or clone asks for the ids of every commit it transfers at once.
+#[mononoke::fbinit_test]
+async fn test_get_100000_ids(fb: FacebookInit) -> Result<(), Error> {
+    let ctx = CoreContext::test_mock(fb);
+    let mapping = SqlBonsaiHgMappingBuilder::with_sqlite_in_memory()?
+        .build(REPO_ZERO, RendezVousOptions::for_test());
+    let bcs_id = |n: u32| {
+        let mut bytes = [0xbc; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        mononoke_types::ChangesetId::from_bytes(bytes).unwrap()
+    };
+    let hg_cs_id = |n: u32| {
+        let mut bytes = [0x49; 20];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        HgChangesetId::from_bytes(&bytes).unwrap()
+    };
+    let stored = [7, 50_000, 99_999];
+    for n in stored {
+        let entry = BonsaiHgMappingEntry {
+            hg_cs_id: hg_cs_id(n),
+            bcs_id: bcs_id(n),
+        };
+        assert!(mapping.add(&ctx, entry).await?);
+    }
+
+    let by_bonsai = mapping
+        .get(&ctx, BonsaiOrHgChangesetIds::Bonsai((0..100_000).map(bcs_id).collect()))
+        .await?;
+    let by_hg = mapping
+        .get(&ctx, BonsaiOrHgChangesetIds::Hg((0..100_000).map(hg_cs_id).collect()))
+        .await?;
+    for found in [by_bonsai, by_hg] {
+        let mut found: Vec<_> = found.into_iter().map(|entry| entry.bcs_id).collect();
+        found.sort();
+        assert_eq!(found, stored.map(bcs_id).to_vec());
+    }
+    Ok(())
+}
+
 #[mononoke::fbinit_test]
 async fn test_add_and_get(fb: FacebookInit) {
     add_and_get(

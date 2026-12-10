@@ -3,13 +3,16 @@
 # This software may be used and distributed according to the terms of the
 # GNU General Public License version 2.
 
+import hashlib
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import time
 import tomllib
-from typing import BinaryIO, List, Union
+from typing import BinaryIO, Dict, List, Optional, Union
 from urllib.parse import quote, unquote
 
 from ..sh.bufio import BufIO
@@ -120,9 +123,65 @@ def setup_monolode(t: TestTmp):
     for name, value in git_env.items():
         t.setenv(name, value)
 
+    # Metadata in a stock MySQL server: see `oss_mysql_metadata`.
+    use_mysql = bool(os.environ.get("MONONOKE_TEST_MYSQL_HOST"))
+
+    def use_mysql_metadata(
+        argv: List[str], out: bytes, stderr: BinaryIO, env: Env
+    ) -> int:
+        """What a Monolode command that just succeeded leaves to do for the
+        deployment to keep its metadata in MySQL."""
+        if argv[:1] == ["init"]:
+            # Monolode writes a deployment with SQLite metadata.
+            with open(deployment / "monolode.json") as f:
+                name = json.load(f)["deployment"]
+            manifest = deployment / "config" / "deployments" / f"{name}.json"
+            metadata = oss_mysql_metadata(stderr, env)
+            if metadata is None:
+                return 1
+            with open(manifest) as f:
+                config = json.load(f)
+            for storage in config["storage"].values():
+                storage["metadata"] = {"oss_remote": metadata}
+            with open(manifest, "w") as f:
+                json.dump(config, f, indent=2)
+        elif argv[:1] == ["create-repo"] and "--git" in argv:
+            # Monolode records Mononoke as the source of truth for a git repo
+            # in the SQLite file; the servers look in MySQL.
+            created = re.search(rb"created repo (\S+) \(id (\d+)\)", out)
+            sql = env.getenv("MONONOKE_TEST_MYSQL_SQL")
+            if not created or not sql:
+                stderr.write(b"Error: cannot record the git source of truth in MySQL\n")
+                return 1
+            name, repo_id = created.group(1).decode(), int(created.group(2))
+            statement = (
+                "REPLACE INTO git_repositories_source_of_truth"
+                " (repo_id, repo_name, source_of_truth)"
+                f" VALUES ({repo_id}, X'{name.encode().hex()}', 'mononoke')"
+            )
+            cmd = shlex.split(sql) + [*oss_mysql_databases(env), "--sql", statement]
+            result = subprocess.run(cmd, capture_output=True)
+            if result.returncode != 0:
+                stderr.write(result.stdout + result.stderr)
+                return 1
+        return 0
+
     def run(
         subcommand: List[str],
         args: List[str],
+        stdin: BinaryIO,
+        stdout: BinaryIO,
+        stderr: BinaryIO,
+        env: Env,
+    ) -> tuple[int, bytes]:
+        # For a tool, `--` hands the rest to it untouched, so a tool option
+        # never reaches Monolode's own parser.
+        dashes = ["--"] if subcommand[0] in ("admin", "testtool", "scsc") else []
+        argv = [subcommand[0], *dashes, *subcommand[1:], *args]
+        return execute(argv, stdin, stdout, stderr, env)
+
+    def execute(
+        argv: List[str],
         stdin: BinaryIO,
         stdout: BinaryIO,
         stderr: BinaryIO,
@@ -133,11 +192,8 @@ def setup_monolode(t: TestTmp):
         # runner's, so monolode can still find sl and git.
         procenv["PATH"] = os.pathsep.join([procenv.get("PATH", ""), runner_path])
         merged = stderr is stdout
-        # For a tool, `--` hands the rest to it untouched, so a tool option
-        # never reaches Monolode's own parser.
-        dashes = ["--"] if subcommand[0] in ("admin", "testtool", "scsc") else []
         proc = subprocess.run(
-            [monolode, subcommand[0], *dashes, *subcommand[1:], *args],
+            [monolode, *argv],
             input=stdin.read(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merged else subprocess.PIPE,
@@ -147,6 +203,8 @@ def setup_monolode(t: TestTmp):
         if not merged and proc.stderr:
             stderr.write(proc.stderr)
         stdout.write(proc.stdout)
+        if proc.returncode == 0 and use_mysql:
+            return use_mysql_metadata(argv, proc.stdout, stderr, env), proc.stdout
         return proc.returncode, proc.stdout
 
     def scsc(
@@ -223,6 +281,20 @@ url=https://localhost:{port}/edenapi/
     for command in [scsc, testtool, admin, testtool_drawdag, monolode_newserver]:
         t.command(command)
 
+    if use_mysql:
+
+        def _monolode(
+            args: List[str],
+            stdin: BinaryIO,
+            stdout: BinaryIO,
+            stderr: BinaryIO,
+            env: Env,
+        ) -> int:
+            return execute(args, stdin, stdout, stderr, env)[0]
+
+        _monolode.__name__ = "monolode"
+        t.command(_monolode)
+
 
 def setupmatching(t: TestTmp):
     localip = t.getenv("LOCALIP", "127.0.0.1")
@@ -252,6 +324,18 @@ def setupmatching(t: TestTmp):
     ]
 
 
+OSS_MYSQL_ENVS = [
+    "MONONOKE_TEST_MYSQL_HOST",
+    "MONONOKE_TEST_MYSQL_PORT",
+    "MONONOKE_TEST_MYSQL_USER_SECRET",
+    "MONONOKE_TEST_MYSQL_PASSWORD_SECRET",
+    "MONONOKE_TEST_MYSQL_DATABASE",
+    "MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE",
+    "MONONOKE_TEST_MYSQL_MIGRATE",
+    "MONONOKE_TEST_MYSQL_SQL",
+]
+
+
 def pipedown_envvars(t: TestTmp):
     # These env vars are set up at the TARGET level, and need to be piped down
     # to be used later on various places in Mononoke .t tests
@@ -269,6 +353,10 @@ def pipedown_envvars(t: TestTmp):
     for m in monoenvs:
         if em := os.environ.get(m):
             t.setenv(m, em)
+    # Metadata in a stock MySQL server: see `oss_mysql_db_config`.
+    for name, value in os.environ.items():
+        if name in OSS_MYSQL_ENVS or name.startswith("MONONOKE_MYSQL_"):
+            t.setenv(name, value)
 
 
 def setupfuncs(t: TestTmp):
@@ -294,6 +382,10 @@ def setupfuncs(t: TestTmp):
     t.command(blobstore_db_config)
     t.command(setup_environment_variables)
     t.command(render_mononoke_config)
+    if os.environ.get("MONONOKE_TEST_MYSQL_HOST") and os.environ.get(
+        "MONONOKE_TEST_MYSQL_SQL"
+    ):
+        t.command(sqlite3)
 
 
 def mononoke(args: List[str], stderr: BinaryIO, fs: ShellFS, env: Env) -> int:
@@ -1840,6 +1932,154 @@ local_db_path = "{test_tmp}/monsql"
 """
 
 
+def oss_mysql_databases(env: Env) -> tuple[str, str]:
+    """The test's MySQL databases: the one of the `bookmarks` config key last.
+
+    library.sh derives the same default names.
+    """
+    database = env.getenv("MONONOKE_TEST_MYSQL_DATABASE")
+    if not database:
+        digest = hashlib.sha1(env.getenv("TESTTMP", "").encode()).hexdigest()[:16]
+        database = f"mononoke_test_{digest}"
+    bookmarks_database = env.getenv(
+        "MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE", f"{database}_bookmarks"
+    )
+    return database, bookmarks_database
+
+
+def sqlite3(
+    args: List[str], stdin: BinaryIO, stdout: BinaryIO, stderr: BinaryIO, env: Env
+) -> int:
+    """`sqlite3`, with SQL for the metadata file sent to MySQL (run_sql.py).
+
+    Tables that are not metadata (the ephemeral store, the async request
+    queue) are still in the file, as are any that MySQL does not have.
+    """
+    procenv = env.getexportedenv()
+    path = os.pathsep.join([procenv.get("PATH", ""), os.environ.get("PATH", "")])
+    real = [shutil.which("sqlite3", path=path) or "sqlite3", *args]
+    sql = stdin.read()
+
+    def run(cmd: List[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            cmd, input=sql, capture_output=True, env=procenv, cwd=env.fs.cwd()
+        )
+
+    testtmp = env.getenv("TESTTMP", "")
+    metadata = [
+        os.path.join(testtmp, "monsql", "sqlite_dbs"),
+        os.path.join(testtmp, "deployment", "data", "sqlite", "sqlite_dbs"),
+    ]
+    statements = args[1].encode() if len(args) > 1 else sql
+    in_file = re.search(rb"ephemeral_bubble|long_running_request_", statements)
+    database = os.path.normpath(os.path.join(env.fs.cwd(), args[0])) if args else ""
+    if database in metadata and not in_file:
+        cmd = shlex.split(env.getenv("MONONOKE_TEST_MYSQL_SQL"))
+        # Another database has an unrelated `bookmarks` table.
+        cmd += reversed(oss_mysql_databases(env))
+        if len(args) > 1:
+            cmd += ["--sql", args[1]]
+        proc = run(cmd)
+        if proc.returncode == 3:
+            proc = run(real)
+    else:
+        proc = run(real)
+    stdout.write(proc.stdout)
+    stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def oss_mysql_metadata(stderr: BinaryIO, env: Env) -> Optional[Dict[str, Dict]]:
+    """The `oss_remote` metadata config for a stock MySQL server, selected by
+    the environment; None, with a message on stderr, when it cannot be used.
+
+    MONONOKE_TEST_MYSQL_HOST            server to use; this enables the config
+    MONONOKE_TEST_MYSQL_PORT            default 3306
+    MONONOKE_TEST_MYSQL_USER_SECRET     file:///path reference to the user name
+    MONONOKE_TEST_MYSQL_PASSWORD_SECRET file:///path reference to the password
+    MONONOKE_TEST_MYSQL_DATABASE        database for everything but bookmarks;
+                                        default: a name derived from $TESTTMP
+    MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE
+                                        database of the `bookmarks` config key;
+                                        default: <database>_bookmarks
+    MONONOKE_TEST_MYSQL_MIGRATE         command line of migrate.py with its
+                                        connection options; when set, it is run
+                                        to create both databases and apply the
+                                        schema, so that each test gets its own
+    MONONOKE_TEST_MYSQL_SQL             command line of run_sql.py with its
+                                        connection options; when set, tests'
+                                        `sqlite3` calls on the metadata file
+                                        run against MySQL instead
+    """
+    host = env.getenv("MONONOKE_TEST_MYSQL_HOST")
+    port = env.getenv("MONONOKE_TEST_MYSQL_PORT", "3306")
+    user_secret = env.getenv("MONONOKE_TEST_MYSQL_USER_SECRET")
+    password_secret = env.getenv("MONONOKE_TEST_MYSQL_PASSWORD_SECRET")
+    if not user_secret or not password_secret:
+        stderr.write(
+            b"Error: MONONOKE_TEST_MYSQL_USER_SECRET and MONONOKE_TEST_MYSQL_PASSWORD_SECRET"
+            b" must be set with MONONOKE_TEST_MYSQL_HOST\n"
+        )
+        return None
+
+    database, bookmarks_database = oss_mysql_databases(env)
+
+    migrate = env.getenv("MONONOKE_TEST_MYSQL_MIGRATE")
+    # Once per test: configs are rendered several times.
+    migrated = os.path.join(env.getenv("TESTTMP", ""), f".{database}.migrated")
+    if migrate and not os.path.exists(migrated):
+        groups = [
+            "production",
+            "commit_graph",
+            "bonsai_hg_mapping",
+            "commit_derived_data_mapping",
+        ]
+        cmd = shlex.split(migrate) + ["apply", "--create-databases"]
+        cmd += [f"{group}={database}" for group in groups]
+        cmd.append(f"bookmarks={bookmarks_database}")
+        result = subprocess.run(cmd, capture_output=True)
+        if result.returncode != 0:
+            stderr.write(b"Error: applying the MySQL schema failed:\n")
+            stderr.write(result.stdout + result.stderr)
+            return None
+        open(migrated, "w").close()
+
+    def db(name: str) -> Dict:
+        return {
+            "host": host,
+            "port": int(port),
+            "database": name,
+            "user_secret": user_secret,
+            "password_secret": password_secret,
+        }
+
+    keys = [
+        "primary",
+        "production",
+        "commit_graph",
+        "bonsai_hg_mapping",
+        "filenodes",
+        "mutation",
+        "sparse_profiles",
+        "derived_data_mapping",
+    ]
+    metadata = {key: db(database) for key in keys}
+    metadata["bookmarks"] = db(bookmarks_database)
+    return metadata
+
+
+def oss_mysql_db_config(blobstore_name: str, stderr: BinaryIO, env: Env) -> str:
+    """`oss_mysql_metadata` as a section of the storage config."""
+    metadata = oss_mysql_metadata(stderr, env)
+    if metadata is None:
+        return ""
+    lines = [f"[{blobstore_name}.metadata.oss_remote]"]
+    for key, db in metadata.items():
+        fields = ", ".join(f"{name} = {json.dumps(value)}" for name, value in db.items())
+        lines.append(f"{key} = {{ {fields} }}")
+    return "\n".join(lines) + "\n"
+
+
 def db_config(args: List[str], stderr: BinaryIO, env: Env) -> str:
     if len(args) < 1:
         stderr.write(b"Error: No blobstore name provided to db_config\n")
@@ -1860,6 +2100,8 @@ restricted_paths = {{ db_address = "{db_shard_name}" }}
 repo_manifest_mapping = {{ db_address = "{db_shard_name}" }}
 derived_data_mapping = {{ unsharded = {{ db_address = "{db_shard_name}" }} }}
 """
+    elif env.getenv("MONONOKE_TEST_MYSQL_HOST"):
+        return oss_mysql_db_config(blobstore_name, stderr, env)
     else:
         return f"""[{blobstore_name}.metadata.local]
 local_db_path = "{test_tmp}/monsql"

@@ -544,15 +544,6 @@ mononoke_queries! {
         "{insert_or_ignore} INTO mutable_renames_paths (path_hash, path) VALUES {values}"
     }
 
-    write DeleteRenames(values: (
-        repo_id: RepositoryId,
-        dst_cs_id: ChangesetId,
-        dst_path_hash: Vec<u8>,
-    )) {
-        none,
-        "DELETE FROM mutable_renames WHERE (repo_id, dst_cs_id, dst_path_hash) IN (VALUES {values})"
-    }
-
     write DeletePaths(>list path_hashes: &Vec<u8>) {
         none,
         "DELETE FROM mutable_renames_paths WHERE path_hash IN {path_hashes}"
@@ -636,5 +627,31 @@ mononoke_queries! {
             dst_path_hash IN {path_hashes}
             OR src_path_hash IN {path_hashes}
         "
+    }
+}
+
+#[cfg(fbcode_build)]
+mononoke_queries! {
+    write DeleteRenames(values: (
+        repo_id: RepositoryId,
+        dst_cs_id: ChangesetId,
+        dst_path_hash: Vec<u8>,
+    )) {
+        none,
+        "DELETE FROM mutable_renames WHERE (repo_id, dst_cs_id, dst_path_hash) IN (VALUES {values})"
+    }
+}
+
+// Stock MySQL writes a list of rows without `VALUES`.
+#[cfg(not(fbcode_build))]
+mononoke_queries! {
+    write DeleteRenames(values: (
+        repo_id: RepositoryId,
+        dst_cs_id: ChangesetId,
+        dst_path_hash: Vec<u8>,
+    )) {
+        none,
+        mysql("DELETE FROM mutable_renames WHERE (repo_id, dst_cs_id, dst_path_hash) IN ({values})")
+        sqlite("DELETE FROM mutable_renames WHERE (repo_id, dst_cs_id, dst_path_hash) IN (VALUES {values})")
     }
 }

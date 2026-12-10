@@ -12,6 +12,7 @@ mod log_allocation;
 mod log_lock;
 mod migration_controls;
 mod migration_primitives;
+mod mysql_concurrency;
 mod partial_retirement;
 
 use std::collections::HashMap;
@@ -1032,6 +1033,50 @@ async fn test_delete_incorrect_hash(fb: FacebookInit) {
     txn.delete(&key_1, TWOS_CSID, BookmarkUpdateReason::TestMove)
         .unwrap();
     assert!(txn.commit().await.unwrap().is_none());
+}
+
+#[mononoke::fbinit_test]
+async fn test_list_with_no_kinds_or_categories(fb: FacebookInit) {
+    let ctx = CoreContext::test_mock(fb);
+    let bookmarks = SqlBookmarksBuilder::with_sqlite_in_memory()
+        .unwrap()
+        .with_repo_id(REPO_ZERO);
+    let mut txn = bookmarks.create_transaction(ctx.clone());
+    txn.create(
+        &create_bookmark_name("book"),
+        ONES_CSID,
+        BookmarkUpdateReason::TestMove,
+    )
+    .unwrap();
+    assert!(txn.commit().await.unwrap().is_some());
+
+    // Nothing is of none of the kinds, or in none of the categories.
+    let none_of = [
+        (BookmarkCategory::ALL, &[][..]),
+        (&[][..], BookmarkKind::ALL),
+        (&[][..], &[][..]),
+    ];
+    for (categories, kinds) in none_of {
+        for pagination in [
+            BookmarkPagination::FromStart,
+            BookmarkPagination::After(create_bookmark_name("a").into_name()),
+        ] {
+            let listed = bookmarks
+                .list(
+                    ctx.clone(),
+                    Freshness::MostRecent,
+                    &BookmarkPrefix::empty(),
+                    categories,
+                    kinds,
+                    &pagination,
+                    u64::MAX,
+                )
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(listed, vec![]);
+        }
+    }
 }
 
 #[mononoke::fbinit_test]

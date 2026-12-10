@@ -28,8 +28,8 @@ Check that SQL writes are blocked by readonly storage
   Error: While executing InsertBookmarksImpl query
   
   Caused by:
-      0: attempt to write a readonly database
-      1: Error code 8: attempt to write a readonly database
+      0: (attempt to write a readonly database|Server error: .*Cannot execute statement in a READ ONLY transaction.*) (re)
+      1: (Error code 8: attempt to write a readonly database|ERROR 1792 .*Cannot execute statement in a READ ONLY transaction.*) (re)
   [1]
 
 Check that the bookmark was not created

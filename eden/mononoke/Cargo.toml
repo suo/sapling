@@ -451,4 +451,4 @@ resolver = "3"
 license = "GPLv2+"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)"]}
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)", "cfg(mononoke_test_mysql)"]}
