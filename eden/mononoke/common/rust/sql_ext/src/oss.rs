@@ -10,6 +10,8 @@ mod errors;
 mod live_tests;
 mod mysql;
 mod secrets;
+#[cfg(any(test, mononoke_test_mysql))]
+#[cfg_attr(not(mononoke_test_mysql), allow(dead_code))]
 mod test_db;
 
 use std::time::Duration;
@@ -25,6 +27,7 @@ pub use self::errors::is_lock_wait_timeout;
 pub use self::errors::should_retry;
 pub use self::mysql::create_oss_mysql_connections;
 pub use self::mysql::with_read_committed;
+#[cfg(mononoke_test_mysql)]
 pub use self::test_db::test_mysql_connections;
 use crate::facebook::*;
 use crate::replication::ReplicaLag;

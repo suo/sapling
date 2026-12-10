@@ -34,8 +34,9 @@ pub trait SqlConstruct: Sized + Send + Sync + 'static {
 
     /// Construct an instance from an in-memory SQLite instance
     fn with_sqlite_in_memory() -> Result<Self> {
-        // Tests can be pointed at a MySQL server instead (see `sql_ext::oss_mysql`).
-        #[cfg(not(fbcode_build))]
+        // Test builds made with `--cfg mononoke_test_mysql` can use a MySQL
+        // server instead (see `sql_ext::oss_mysql`).
+        #[cfg(all(not(fbcode_build), mononoke_test_mysql))]
         {
             if let Some(connections) =
                 sql_ext::oss_mysql::test_mysql_connections(Self::LABEL, Self::CREATION_QUERY)?

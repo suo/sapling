@@ -6,10 +6,6 @@
 
 # Library routines and initial setup for Mononoke-related tests.
 
-# This redirects in-memory SQLite stores in Rust unit tests to MySQL. It must
-# not reach the binaries, which use such stores for scratch data.
-unset MONONOKE_TEST_MYSQL_SCHEMA_DIR
-
 # This runs the Python version of functions on debugruntest. It's also
 # capable of importing the env vars that would be modified if the function
 # was written in Bash.

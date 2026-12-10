@@ -7,8 +7,9 @@
 """Prepare the MySQL schemas that Rust unit tests create their databases from.
 
 A store's tests build it with `with_sqlite_in_memory()`, which only knows the
-store's SQLite schema (`CREATION_QUERY`). With `MONONOKE_TEST_MYSQL_SCHEMA_DIR`
-set, that call looks in that directory for a file named after a hash of that
+store's SQLite schema (`CREATION_QUERY`). In a test build made with
+`--cfg mononoke_test_mysql`, and with `MONONOKE_TEST_MYSQL_SCHEMA_DIR` set,
+that call looks in that directory for a file named after a hash of that
 SQLite schema and creates a MySQL database from it. This script
 writes those files: one per `CREATION_QUERY` in the tree, holding the
 statements of the matching mysql-*.sql files.
@@ -17,6 +18,7 @@ statements of the matching mysql-*.sql files.
 
 Then, for example:
 
+    export RUSTFLAGS="--cfg mononoke_test_mysql"
     export MONONOKE_TEST_MYSQL_HOST=127.0.0.1
     export MONONOKE_TEST_MYSQL_USER_SECRET=file:///path/to/user
     export MONONOKE_TEST_MYSQL_PASSWORD_SECRET=file:///path/to/password

@@ -97,14 +97,18 @@ Unit tests of the SQL-backed stores, with every store getting a fresh
 database (dropped by you afterwards: `mononoke_test_%`):
 
     ./prepare_test_schemas.py /tmp/mononoke-test-schemas
+    export RUSTFLAGS="--cfg mononoke_test_mysql"
     export MONONOKE_TEST_MYSQL_HOST=127.0.0.1
     export MONONOKE_TEST_MYSQL_USER_SECRET=file:///path/to/user
     export MONONOKE_TEST_MYSQL_PASSWORD_SECRET=file:///path/to/password
     export MONONOKE_TEST_MYSQL_SCHEMA_DIR=/tmp/mononoke-test-schemas
     cargo test -p dbbookmarks -p sql_commit_graph_storage ...
 
-`MONONOKE_TEST_MYSQL_SCHEMA_DIR` is the switch: without it the tests use
-SQLite. Stores whose tests open SQLite themselves are not redirected.
+The redirection is compiled only into builds made with that `RUSTFLAGS`
+setting, so that no environment variable can move the stores of a server
+binary. In such a build `MONONOKE_TEST_MYSQL_SCHEMA_DIR` is the switch:
+without it the tests use SQLite. Stores whose tests open SQLite themselves
+are not redirected.
 
 The host, port and secret variables (not the schema directory) also make the
 integration test harness write an `oss_remote` metadata config. With

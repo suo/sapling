@@ -301,6 +301,7 @@ pub mod oss_mysql {
     pub use crate::oss::MysqlErrorKind;
     pub use crate::oss::classify;
     pub use crate::oss::create_oss_mysql_connections;
+    #[cfg(mononoke_test_mysql)]
     pub use crate::oss::test_mysql_connections;
     pub use crate::oss::with_read_committed;
 }

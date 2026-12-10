@@ -242,8 +242,8 @@ async fn test_set_counters_empty_is_noop(fb: FacebookInit) -> Result<()> {
 }
 
 /// The path a server takes with an `oss_remote` metadata config. Needs a
-/// MySQL server: does nothing unless tests are pointed at one.
-#[cfg(not(fbcode_build))]
+/// MySQL server: built only for test runs against one.
+#[cfg(all(not(fbcode_build), mononoke_test_mysql))]
 #[mononoke::fbinit_test]
 async fn test_oss_remote_metadata_config(fb: FacebookInit) -> Result<()> {
     use metaconfig_types::MetadataDatabaseConfig;

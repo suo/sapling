@@ -288,9 +288,6 @@ def pipedown_envvars(t: TestTmp):
     for name, value in os.environ.items():
         if name in OSS_MYSQL_ENVS or name.startswith("MONONOKE_MYSQL_"):
             t.setenv(name, value)
-    # This one redirects in-memory SQLite stores in Rust unit tests. It must
-    # not reach the binaries, which use such stores for scratch data.
-    t.setenv("MONONOKE_TEST_MYSQL_SCHEMA_DIR", "")
 
 
 def setupfuncs(t: TestTmp):

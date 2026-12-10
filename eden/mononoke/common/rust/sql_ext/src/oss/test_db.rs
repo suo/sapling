@@ -8,8 +8,9 @@
 //! Run the unit tests of SQL-backed stores against a real MySQL server.
 //!
 //! Tests build their stores with `SqlConstruct::with_sqlite_in_memory()`.
-//! When `MONONOKE_TEST_MYSQL_SCHEMA_DIR` is set, that call gives each store a
-//! fresh MySQL database instead:
+//! In a build made with `RUSTFLAGS="--cfg mononoke_test_mysql"`, and with
+//! `MONONOKE_TEST_MYSQL_SCHEMA_DIR` set, that call gives each store a fresh
+//! MySQL database instead:
 //!
 //! | Variable | Meaning |
 //! |---|---|
@@ -23,10 +24,9 @@
 //! store without an entry there keeps using SQLite. Databases are not dropped
 //! when a test ends; drop `mononoke_test_%` after a run.
 //!
-//! Servers and tools also create in-memory SQLite stores, for scratch data.
-//! Never set the schema directory for them: the integration test harness
-//! takes the other variables to point a server at MySQL, and leaves this one
-//! out.
+//! Servers and tools also create in-memory SQLite stores, for scratch data,
+//! which is why this exists only behind a build flag that no binary is built
+//! with.
 
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -40,8 +40,9 @@ use mysql_async::prelude::Queryable;
 
 use super::mysql::PoolKey;
 use super::mysql::build_opts;
-use super::mysql::connections_for;
+use super::mysql::pool_for;
 use super::mysql::settings;
+use super::mysql::wrap;
 use super::secrets::read_secret;
 use crate::SqlConnections;
 
@@ -155,7 +156,8 @@ pub fn test_mysql_connections(
         "mononoke test mysql: `{label}` uses database `{}`",
         key.database
     );
-    Ok(Some(connections_for(settings()?, &key)?))
+    let (connection, _created) = pool_for(settings()?, &key)?;
+    Ok(Some(SqlConnections::new_single(wrap(connection, &key))))
 }
 
 #[cfg(test)]

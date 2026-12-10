@@ -305,7 +305,7 @@ pub(crate) fn pool_for(settings: &Settings, key: &PoolKey) -> Result<(OssConnect
     Ok((connection, true))
 }
 
-fn wrap(connection: OssConnection, key: &PoolKey) -> Connection {
+pub(crate) fn wrap(connection: OssConnection, key: &PoolKey) -> Connection {
     Connection {
         inner: SqlConnection::OssMysql(connection),
         shard_name: key.database.clone(),
@@ -333,13 +333,6 @@ async fn check_connection(
             key.describe()
         )),
     }
-}
-
-/// Connections for a store that reaches `key` without checking that the
-/// server answers.
-pub(crate) fn connections_for(settings: &Settings, key: &PoolKey) -> Result<SqlConnections> {
-    let (connection, _created) = pool_for(settings, key)?;
-    Ok(SqlConnections::new_single(wrap(connection, key)))
 }
 
 /// Connect to a database on a stock MySQL server.
