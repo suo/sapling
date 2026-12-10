@@ -1420,8 +1420,15 @@ impl RepoFactory {
         repo_identity: &ArcRepoIdentity,
         repo_config: &ArcRepoConfig,
     ) -> Result<ArcMutableRepoBlobstore> {
+        #[cfg(fbcode_build)]
         let blobstore = self
             .blobstore(&repo_config.storage_config.mutable_blobstore)
+            .await?;
+        // These blobs are overwritten under the same key, and the cache of
+        // an open source build is never told.
+        #[cfg(not(fbcode_build))]
+        let blobstore = self
+            .blobstore_no_cache(&repo_config.storage_config.mutable_blobstore)
             .await?;
         Ok(Arc::new(
             self.mutable_repo_blobstore_from_blobstore(repo_identity, &blobstore)
