@@ -157,3 +157,41 @@ async fn test_overwrite(fb: FacebookInit) -> Result<(), Error> {
     assert_eq!(Some(second_entry), res);
     Ok(())
 }
+
+#[mononoke::fbinit_test]
+async fn cache_keys_are_per_repository(fb: FacebookInit) -> Result<(), Error> {
+    use caching_ext::KeyedEntityStore;
+
+    let ctx = CoreContext::test_mock(fb);
+    let renames = |repo_id| -> Result<MutableRenames, Error> {
+        Ok(MutableRenames::new_test(
+            RepositoryId::new(repo_id),
+            SqlMutableRenamesStore::with_sqlite_in_memory()?,
+        ))
+    };
+    let (one, two) = (renames(1)?, renames(2)?);
+    let handlers = |renames: &MutableRenames| renames.cache_handlers.clone().unwrap();
+    let (one_handlers, two_handlers) = (handlers(&one), handlers(&two));
+
+    for path in [MPath::ROOT, MPath::new("dir/file")?] {
+        let rename = RenameKey::new(ONES_CSID, path.clone());
+        assert_ne!(
+            one_handlers.get_rename(&one, &ctx).get_cache_key(&rename),
+            two_handlers.get_rename(&two, &ctx).get_cache_key(&rename),
+        );
+        let cs_ids = GetCsIdsKey::new(path);
+        assert_ne!(
+            one_handlers
+                .get_cs_ids_with_rename(&one, &ctx)
+                .get_cache_key(&cs_ids),
+            two_handlers
+                .get_cs_ids_with_rename(&two, &ctx)
+                .get_cache_key(&cs_ids),
+        );
+    }
+    assert_ne!(
+        one_handlers.has_rename(&one, &ctx).get_cache_key(&ONES_CSID),
+        two_handlers.has_rename(&two, &ctx).get_cache_key(&ONES_CSID),
+    );
+    Ok(())
+}

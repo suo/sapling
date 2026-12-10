@@ -1287,6 +1287,25 @@ mod coalescing {
         })
     }
 
+    /// More heads than one lookup takes: every one of them is looked up.
+    #[mononoke::fbinit_test]
+    async fn heads_are_looked_up_in_chunks(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let repo: TestRepo = test_repo_factory::build_empty(fb).await?;
+        let s = stack(&ctx, &repo, vec![], 1100, "s").await?;
+        let manager = repo.repo_derived_data().manager();
+        let derive = |heads: Vec<ChangesetId>| {
+            manager.derive_heads::<ChangesetInfo>(ctx.clone(), heads, None, None)
+        };
+        // Derived: some heads of each chunk.
+        let some: Vec<ChangesetId> = s.iter().copied().step_by(7).collect();
+        let last = some.len() * 7 - 6;
+        assert_eq!(derive(some).await?, last as u64);
+        assert_eq!(derive(s.clone()).await?, (s.len() - last) as u64);
+        assert_eq!(derive(s.clone()).await?, 0);
+        Ok(())
+    }
+
     /// The lookup of the requested heads gives what one-by-one lookups give.
     #[mononoke::fbinit_test]
     async fn heads_lookup_inputs(fb: FacebookInit) -> Result<()> {

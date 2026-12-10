@@ -21,6 +21,17 @@
 //!
 //! Not cached: bookmarks, Git symbolic refs when their knob says so, the
 //! mutable blobstore, the preloaded commit graph and other reloaded blobs.
+//! The redaction lists are cached: a list is stored under its hash.
+//!
+//! Sizes: eight pools get a twentieth of the cache each, four more a
+//! twentieth or 32 MiB if that is less, and the blobs the rest: 40 % of a
+//! 0.5 GiB cache, 47.5 % of 1 GiB, 59 % of 20 GiB. Four of the eight
+//! (filenodes, their history, mutation history, the Bonsai-Mercurial
+//! mapping) hold something only for Sapling repositories. Each pool has a
+//! size flag (`--filenodes-cache-size` and so on, in bytes).
+//!
+//! The size is of the bytes asked of the allocator: keys, values, and 200
+//! bytes an entry. What the allocator rounds up comes on top.
 //!
 //! "Normal operation" excludes repairs that change or remove what a key
 //! holds: rederiving data in place, unlinking or overwriting a blob,

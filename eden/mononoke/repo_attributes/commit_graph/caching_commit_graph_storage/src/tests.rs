@@ -183,3 +183,22 @@ pub async fn test_prefetch_many_edges_uncached_only_leaves_cached_edges_alone(
 
     Ok(())
 }
+
+#[mononoke::test]
+fn cache_keys_are_per_repository() {
+    let storage = |repo_id| {
+        CachingCommitGraphStorage::mocked(Arc::new(
+            SqlCommitGraphStorageBuilder::with_sqlite_in_memory()
+                .unwrap()
+                .build(
+                    RendezVousOptions::for_test(),
+                    Arc::new(repo_identity::RepoIdentity::new(
+                        mononoke_types::RepositoryId::new(repo_id),
+                        "test_repo".to_string(),
+                    )),
+                ),
+        ))
+    };
+    let cs_id = name_cs_id("A");
+    assert_ne!(storage(1).cache_key(&cs_id), storage(2).cache_key(&cs_id));
+}
