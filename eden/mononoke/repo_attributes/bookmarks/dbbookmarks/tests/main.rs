@@ -12,6 +12,7 @@ mod log_allocation;
 mod log_lock;
 mod migration_controls;
 mod migration_primitives;
+mod mysql_concurrency;
 mod partial_retirement;
 
 use std::collections::HashMap;
