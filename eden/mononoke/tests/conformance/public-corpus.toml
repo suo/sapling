@@ -1,0 +1,28 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# Public repositories for larger round trips, pinned by object ID so a run
+# means the same thing every time. Not used unless a run passes
+# --public-corpus; each entry becomes the scenario roundtrip.public.<name>.
+#
+# `refs` maps the ref to create on the target to the object it must point
+# at: a commit, or a tag object for an annotated tag.
+
+[[repository]]
+name = "libgit2-test"
+url = "https://github.com/libgit2/TestGitRepository"
+[repository.refs]
+"refs/heads/main" = "49322bb17d3acc9146f98c97d078513228bbf3c0"
+"refs/heads/first-merge" = "0966a434eb1a025db6b71485ab63a3bfbea520b6"
+"refs/heads/no-parent" = "42e4e7c5e507e113ebbb7801b16b52cf867b7ce1"
+"refs/tags/annotated_tag" = "d96c4e80345534eccee5ac7b07fc7603b56124cb"
+
+# About 75,000 commits and a pack of roughly 250 MiB.
+[[repository]]
+name = "git"
+url = "https://github.com/git/git"
+[repository.refs]
+"refs/heads/main" = "777489f9e09c8d0dd6b12f9d90de6376330577a2"
+"refs/tags/v2.47.0" = "4ec4435df758668055cc904ef64c275bc8d1089b"

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# create-repo NAME: an empty repository whose HEAD is refs/heads/main.
+set -eu
+name="${1:?usage: create-repo NAME}"
+case "$name" in *[!A-Za-z0-9._-]*) echo "create-repo: bad name: $name" >&2; exit 2 ;; esac
+dir="/srv/git/$name.git"
+if [ -e "$dir" ]; then echo "create-repo: $name already exists" >&2; exit 1; fi
+as_www() { runuser -u www-data -- "$@"; }
+as_www git init --quiet --bare --initial-branch=main "$dir"
+as_www git -C "$dir" config http.receivepack true
+as_www git -C "$dir" config uploadpack.allowAnySHA1InWant true
+case ",$(cat /etc/ref-faults)," in
+    *,no-filter,*) ;;
+    *) as_www git -C "$dir" config uploadpack.allowFilter true ;;
+esac
+as_www cp /usr/local/bin/post-receive "$dir/hooks/post-receive"

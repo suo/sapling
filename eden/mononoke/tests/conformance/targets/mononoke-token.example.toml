@@ -1,0 +1,85 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# A deployment with token login, behind a load balancer: the shape of a
+# Kubernetes or cloud deployment. Only this file differs between them.
+# Host names and the commands under [repos] and [hooks] are placeholders
+# for whatever the deployment provides.
+name = "mononoke-staging"
+description = "token login behind a load balancer"
+
+[git]
+# Two entry points to the same deployment (two replicas, zones or load
+# balancers) let the concurrency scenario push through both.
+urls = [
+    "https://git-a.example.com/repos/git/ro/{repo}.git",
+    "https://git-b.example.com/repos/git/ro/{repo}.git",
+]
+# Where a plain HTTP listener exists, it must refuse to serve.
+plain_http_urls = ["http://git-a.example.com/repos/git/ro/{repo}.git"]
+
+[lfs]
+enabled = true
+# git-lfs has to be pointed at the LFS server; leave `url` out only where
+# discovery through <repo url>/info/lfs works.
+url = "https://lfs.example.com/{repo}"
+
+[sapling]
+slapi_url = "https://slapi.example.com/edenapi/"
+
+[tls]
+# Leave out when the certificate chains to a public CA.
+# ca_file = "ca.crt"
+
+[auth]
+# How git presents the token: "basic" (token as password, after a 401
+# challenge) or "bearer" (Authorization header on every request).
+scheme = "basic"
+# How sl presents it, when different; it always travels in a header.
+sapling_scheme = "bearer"
+challenge = "Basic"
+
+# Tokens come from files or the environment, never from this file.
+[users.writer]
+username = "conformance-writer"
+token_env = "CONFORMANCE_WRITER_TOKEN"
+
+[users.reader]            # may read, must not write
+username = "conformance-reader"
+token_env = "CONFORMANCE_READER_TOKEN"
+
+[users.noaccess]          # valid login without access to the test repos
+username = "conformance-outsider"
+token_env = "CONFORMANCE_OUTSIDER_TOKEN"
+
+[users.expired]           # a token that was valid and has expired
+username = "conformance-writer"
+token_file = "expired.token"
+
+[repos]
+# Either a hook that creates an empty repository readable by `reader` and
+# writable by `writer`...
+create = "kubectl exec deploy/mononoke-admin -- create-test-repo {repo} --kind {kind}"
+delete = "kubectl exec deploy/mononoke-admin -- delete-test-repo {repo}"
+# ...or repositories created beforehand, each used once per run:
+# git = ["conformance-1", "conformance-2", "conformance-3", "conformance-4"]
+# sapling = ["conformance-sl-1"]
+
+[hooks]
+# Kill one serving instance; one command, or one per [git] url.
+disrupt = "kubectl delete pod -l app=mononoke-git --field-selector=status.phase=Running --wait=false | head -n 1"
+rolling_restart = "kubectl rollout restart deploy/mononoke-git && kubectl rollout status deploy/mononoke-git"
+server_version = "kubectl get deploy/mononoke-git -o jsonpath='{.spec.template.spec.containers[0].image}'"
+
+[resilience]
+# Behind a load balancer a rolling restart must not fail any clone.
+max_clone_failure_fraction = 0.0
+recovery_timeout_s = 300
+
+[security]
+# Headers the deployment's own proxy uses to forward identities, if any.
+# identity_headers = { "X-Example-User" = "{username}" }
+# Health checks have to work without credentials.
+open_urls = ["https://git-a.example.com/health_check"]

@@ -1,0 +1,28 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# The released `sl` binary, unmodified, from the public Sapling releases.
+ARG BASE
+FROM ${BASE} AS fetch
+ARG SAPLING_VERSION
+ARG SAPLING_SHA256
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+# "+" in the version is "%2B" in the release URL.
+RUN v="$(printf %s "${SAPLING_VERSION}" | sed 's/+/%2B/g')" \
+ && curl -fsSL -o /tmp/sapling.tar.xz \
+      "https://github.com/meta/sapling/releases/download/${v}/sapling-${v}-linux-x64.tar.xz" \
+ && echo "${SAPLING_SHA256}  /tmp/sapling.tar.xz" | sha256sum -c - \
+ && mkdir -p /opt/sapling && tar -xJf /tmp/sapling.tar.xz -C /opt/sapling
+
+FROM ${BASE}
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl openssl procps \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=fetch /opt/sapling /opt/sapling
+RUN ln -s /opt/sapling/sl /usr/local/bin/sl
+ENV LC_ALL=C.UTF-8
+CMD ["sleep", "infinity"]
