@@ -51,8 +51,10 @@ MONOLODE_ENVVARS = [
 
 # Set by the network-isolated test wrapper so that Configerator reads fail
 # fast instead of waiting for a proxy the namespace lacks. A test's
-# environment does not inherit it, so pass it on.
-PASSTHROUGH_ENVVARS = ["CONFIGERATOR_PRETEND_NOT_PROD"]
+# environment does not inherit it, so pass it on. The same goes for the
+# library path of a getdeps build, where `hg` links a libpython that is not
+# on the default loader path.
+PASSTHROUGH_ENVVARS = ["CONFIGERATOR_PRETEND_NOT_PROD", "LD_LIBRARY_PATH"]
 
 
 def setup_monolode(t: TestTmp):
