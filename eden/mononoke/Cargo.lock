@@ -13589,11 +13589,14 @@ dependencies = [
  "blobstore",
  "bytes",
  "context",
+ "fbinit",
+ "fbinit-tokio",
  "futures 0.3.34",
  "mononoke_macros",
  "opendal",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

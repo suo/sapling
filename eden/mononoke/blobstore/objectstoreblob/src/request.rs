@@ -20,8 +20,10 @@ use anyhow::Result;
 use anyhow::anyhow;
 use mononoke_macros::mononoke;
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use crate::client::ClientError;
+use crate::client::FailureKind;
 use crate::client::ObjectClient;
 use crate::location::ObjectStoreOptions;
 
@@ -36,10 +38,24 @@ pub(crate) trait Observer: Clone + Send + 'static {
     fn retrying(&self, delay: Duration);
 }
 
+/// How one kind of request is attempted.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Policy {
+    /// Longest one attempt may take once it has a permit. `None` for a
+    /// request that watches its own progress.
+    pub timeout: Option<Duration>,
+    /// Whether an attempt that got no answer in time may be sent again. The
+    /// store can still act on such an attempt later, so this is false for
+    /// requests that must not be applied after a newer one.
+    pub retry_timeouts: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct Requester {
     client: ObjectClient,
-    semaphore: Option<Arc<Semaphore>>,
+    semaphore: Arc<Semaphore>,
+    permits: usize,
+    queue_timeout: Duration,
     request_timeout: Duration,
     max_retries: u32,
 }
@@ -55,16 +71,32 @@ fn retry_delay(retries: u32) -> Duration {
     ceiling / 2 + ceiling.mul_f64(random as f64 / 2000.0)
 }
 
+/// Stops the task when dropped: a caller that goes away takes its request,
+/// and the permit the request holds, with it.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Requester {
     pub fn new(client: ObjectClient, options: &ObjectStoreOptions) -> Self {
+        let permits = options.num_concurrent_operations();
         Self {
             client,
-            semaphore: options
-                .num_concurrent_operations
-                .map(|permits| Arc::new(Semaphore::new(permits.max(1)))),
+            semaphore: Arc::new(Semaphore::new(permits)),
+            permits,
+            queue_timeout: options.queue_timeout(),
             request_timeout: options.request_timeout(),
             max_retries: options.max_retries(),
         }
+    }
+
+    /// The configured time for one attempt, before any allowance for size.
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// Run `request` until it succeeds, fails in a way that will not go away,
@@ -75,6 +107,7 @@ impl Requester {
         observer: &impl Observer,
         what: &str,
         key: &str,
+        policy: Policy,
         request: F,
     ) -> Result<T>
     where
@@ -84,12 +117,17 @@ impl Requester {
     {
         let mut retries = 0;
         loop {
-            let attempt = self.attempt(observer.clone(), request(self.client.clone()));
+            let attempt = self.attempt(observer.clone(), policy, request(self.client.clone()));
             let failure = match attempt.await {
                 Ok(value) => return Ok(value),
                 Err(failure) => failure,
             };
-            if !failure.retryable || retries >= self.max_retries {
+            let retryable = match failure.kind {
+                FailureKind::Permanent => false,
+                FailureKind::Transient => true,
+                FailureKind::TimedOut => policy.retry_timeouts,
+            };
+            if !retryable || retries >= self.max_retries {
                 return Err(failure.error.context(format!(
                     "{what} of {key} failed after {} attempt(s)",
                     retries + 1
@@ -104,41 +142,56 @@ impl Requester {
 
     /// One attempt, in a task of its own: a permit is then never held by a
     /// future that its caller has stopped polling.
-    async fn attempt<T, Fut>(&self, observer: impl Observer, request: Fut) -> Result<T, ClientError>
+    async fn attempt<T, Fut>(
+        &self,
+        observer: impl Observer,
+        policy: Policy,
+        request: Fut,
+    ) -> Result<T, ClientError>
     where
         T: Send + 'static,
         Fut: Future<Output = Result<T, ClientError>> + Send + 'static,
     {
         let semaphore = self.semaphore.clone();
-        let request_timeout = self.request_timeout;
+        let (permits, queue_timeout) = (self.permits, self.queue_timeout);
         let task = async move {
-            let _permit = match semaphore {
-                Some(semaphore) => {
-                    let start = Instant::now();
-                    let permit = semaphore
-                        .acquire_owned()
-                        .await
-                        .map_err(|closed| ClientError {
-                            retryable: false,
-                            error: Error::from(closed),
-                        })?;
-                    observer.waited_for_permit(start.elapsed());
-                    Some(permit)
+            let start = Instant::now();
+            let _permit = match tokio::time::timeout(queue_timeout, semaphore.acquire_owned()).await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(closed)) => {
+                    return Err(ClientError {
+                        kind: FailureKind::Permanent,
+                        error: Error::from(closed),
+                    });
                 }
-                None => None,
+                // The store is not keeping up; sending more would not help.
+                Err(_) => {
+                    return Err(ClientError {
+                        kind: FailureKind::Permanent,
+                        error: anyhow!(
+                            "none of the {permits} request slots became free within {queue_timeout:?}"
+                        ),
+                    });
+                }
             };
-            match tokio::time::timeout(request_timeout, request).await {
+            observer.waited_for_permit(start.elapsed());
+            let Some(limit) = policy.timeout else {
+                return request.await;
+            };
+            match tokio::time::timeout(limit, request).await {
                 Ok(result) => result,
                 Err(_) => Err(ClientError {
-                    retryable: true,
-                    error: anyhow!("no response within {request_timeout:?}"),
+                    kind: FailureKind::TimedOut,
+                    error: anyhow!("no response within {limit:?}"),
                 }),
             }
         };
-        match mononoke::spawn_task(task).await {
+        let mut task = AbortOnDrop(mononoke::spawn_task(task));
+        match (&mut task.0).await {
             Ok(result) => result,
             Err(join_error) => Err(ClientError {
-                retryable: false,
+                kind: FailureKind::Permanent,
                 error: Error::from(join_error),
             }),
         }
@@ -148,6 +201,7 @@ impl Requester {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -172,14 +226,24 @@ mod tests {
         }
     }
 
+    const READ: Policy = Policy {
+        timeout: Some(Duration::from_secs(5)),
+        retry_timeouts: true,
+    };
+
+    const OVERWRITE: Policy = Policy {
+        timeout: Some(Duration::from_secs(5)),
+        retry_timeouts: false,
+    };
+
     fn requester(options: ObjectStoreOptions) -> Requester {
         let client = ObjectClient::new(&Location::parse("memory://").unwrap(), &options).unwrap();
         Requester::new(client, &options)
     }
 
-    fn failure(retryable: bool) -> ClientError {
+    fn failure(kind: FailureKind) -> ClientError {
         ClientError {
-            retryable,
+            kind,
             error: anyhow!("scripted failure"),
         }
     }
@@ -191,11 +255,11 @@ mod tests {
         let recorder = Recorder::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let value = requester
-            .run(&recorder, "get", "key", |_client| {
+            .run(&recorder, "get", "key", READ, |_client| {
                 let calls = calls.clone();
                 async move {
                     if calls.fetch_add(1, Ordering::SeqCst) < 2 {
-                        Err(failure(true))
+                        Err(failure(FailureKind::Transient))
                     } else {
                         Ok(7)
                     }
@@ -221,11 +285,11 @@ mod tests {
         let recorder = Recorder::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let result: Result<()> = requester
-            .run(&recorder, "put", "some.key", |_client| {
+            .run(&recorder, "put", "some.key", READ, |_client| {
                 let calls = calls.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Err(failure(true))
+                    Err(failure(FailureKind::Transient))
                 }
             })
             .await;
@@ -245,11 +309,11 @@ mod tests {
         let recorder = Recorder::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let result: Result<()> = requester
-            .run(&recorder, "get", "key", |_client| {
+            .run(&recorder, "get", "key", READ, |_client| {
                 let calls = calls.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Err(failure(false))
+                    Err(failure(FailureKind::Permanent))
                 }
             })
             .await;
@@ -258,18 +322,16 @@ mod tests {
         assert!(recorder.retries.lock().unwrap().is_empty());
     }
 
-    #[mononoke::test]
-    async fn a_silent_store_times_out_and_is_retried() {
+    /// How many times a request that never answers is sent under `policy`.
+    async fn attempts_of_a_silent_request(policy: Policy) -> (usize, String) {
         tokio::time::pause();
         let requester = requester(ObjectStoreOptions {
-            request_timeout: Some(Duration::from_secs(5)),
             max_retries: Some(1),
             ..Default::default()
         });
-        let recorder = Recorder::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let result: Result<()> = requester
-            .run(&recorder, "get", "key", |_client| {
+            .run(&Recorder::default(), "request", "key", policy, |_client| {
                 let calls = calls.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -277,9 +339,72 @@ mod tests {
                 }
             })
             .await;
-        let message = format!("{:#}", result.unwrap_err());
+        (
+            calls.load(Ordering::SeqCst),
+            format!("{:#}", result.unwrap_err()),
+        )
+    }
+
+    #[mononoke::test]
+    async fn a_silent_store_times_out_and_is_retried() {
+        let (calls, message) = attempts_of_a_silent_request(READ).await;
+        assert_eq!(calls, 2);
         assert!(message.contains("no response within 5s"), "{message}");
+    }
+
+    #[mononoke::test]
+    async fn a_timed_out_overwrite_is_not_sent_again() {
+        let (calls, message) = attempts_of_a_silent_request(OVERWRITE).await;
+        assert_eq!(calls, 1);
+        assert!(
+            message.contains("failed after 1 attempt(s)") && message.contains("no response"),
+            "{message}"
+        );
+    }
+
+    #[mononoke::test]
+    async fn an_overwrite_is_retried_after_a_transient_failure() -> Result<()> {
+        tokio::time::pause();
+        let requester = requester(ObjectStoreOptions::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        requester
+            .run(&Recorder::default(), "put", "key", OVERWRITE, |_client| {
+                let calls = calls.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(failure(FailureKind::Transient))
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+            .await?;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[mononoke::test]
+    async fn a_request_without_a_time_limit_is_left_to_run() -> Result<()> {
+        tokio::time::pause();
+        let requester = requester(ObjectStoreOptions::default());
+        let unlimited = Policy {
+            timeout: None,
+            retry_timeouts: true,
+        };
+        let value = requester
+            .run(
+                &Recorder::default(),
+                "get",
+                "key",
+                unlimited,
+                |_client| async move {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    Ok(1)
+                },
+            )
+            .await?;
+        assert_eq!(value, 1);
+        Ok(())
     }
 
     #[mononoke::test]
@@ -292,7 +417,7 @@ mod tests {
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let requests = (0..20).map(|_| {
-            requester.run(&recorder, "get", "key", |_client| {
+            requester.run(&recorder, "get", "key", READ, |_client| {
                 let running = running.clone();
                 let peak = peak.clone();
                 async move {
@@ -307,6 +432,119 @@ mod tests {
         futures::future::try_join_all(requests).await?;
         assert_eq!(peak.load(Ordering::SeqCst), 3);
         assert_eq!(recorder.waits.load(Ordering::SeqCst), 20);
+        Ok(())
+    }
+
+    #[mononoke::test]
+    async fn concurrency_is_limited_by_default() {
+        let requester = requester(ObjectStoreOptions::default());
+        assert_eq!(
+            requester.semaphore.available_permits(),
+            ObjectStoreOptions::DEFAULT_CONCURRENT_OPERATIONS
+        );
+    }
+
+    /// Sets a flag when the request it belongs to is dropped unfinished.
+    struct DroppedFlag(Arc<AtomicBool>);
+
+    impl Drop for DroppedFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[mononoke::test]
+    async fn a_request_dropped_by_its_caller_is_stopped_and_frees_its_slot() -> Result<()> {
+        let requester = requester(ObjectStoreOptions {
+            num_concurrent_operations: Some(1),
+            request_timeout: Some(Duration::from_secs(3600)),
+            ..Default::default()
+        });
+        let recorder = Recorder::default();
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let slow = Policy {
+            timeout: Some(Duration::from_secs(3600)),
+            retry_timeouts: true,
+        };
+
+        let stuck = requester.run(&recorder, "put", "stuck", slow, |_client| {
+            let started = started.clone();
+            let flag = DroppedFlag(dropped.clone());
+            async move {
+                started.store(true, Ordering::SeqCst);
+                futures::future::pending::<()>().await;
+                drop(flag);
+                Ok(())
+            }
+        });
+        // The caller gives up after the request has taken the only slot.
+        let gave_up = tokio::time::timeout(Duration::from_millis(100), stuck).await;
+        assert!(gave_up.is_err());
+        assert!(started.load(Ordering::SeqCst));
+
+        let begin = Instant::now();
+        requester
+            .run(&recorder, "get", "next", READ, |_client| async { Ok(()) })
+            .await?;
+        assert!(
+            begin.elapsed() < Duration::from_secs(2),
+            "the next request waited {:?} for the abandoned one",
+            begin.elapsed()
+        );
+        assert!(dropped.load(Ordering::SeqCst), "the request kept running");
+        Ok(())
+    }
+
+    #[mononoke::test]
+    async fn the_wait_for_a_slot_is_bounded() -> Result<()> {
+        tokio::time::pause();
+        let requester = requester(ObjectStoreOptions {
+            num_concurrent_operations: Some(1),
+            queue_timeout: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let recorder = Recorder::default();
+        let unlimited = Policy {
+            timeout: None,
+            retry_timeouts: true,
+        };
+        let holder = {
+            let requester = requester.clone();
+            let recorder = recorder.clone();
+            mononoke::spawn_task(async move {
+                requester
+                    .run(&recorder, "get", "holder", unlimited, |_client| async {
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        while requester.semaphore.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let waiting: Result<()> = requester
+            .run(&recorder, "get", "waiting", READ, |_client| {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .await;
+        let message = format!("{:#}", waiting.unwrap_err());
+        assert!(
+            message.contains("none of the 1 request slots became free within 30s"),
+            "{message}"
+        );
+        // It never ran and was not retried.
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(recorder.retries.lock().unwrap().is_empty());
+
+        holder.await??;
         Ok(())
     }
 

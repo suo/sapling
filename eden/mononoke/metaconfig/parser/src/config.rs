@@ -2802,6 +2802,39 @@ mod test {
             }
             .is_local()
         );
+
+        // Limits that cannot work are refused when the config is read.
+        for (setting, replacement, message) in [
+            (
+                "request_timeout_ms = 30000",
+                "request_timeout_ms = 0",
+                "request_timeout_ms",
+            ),
+            (
+                "request_timeout_ms = 30000",
+                "request_timeout_ms = -5",
+                "request_timeout_ms",
+            ),
+            (
+                "num_concurrent_operations = 64",
+                "num_concurrent_operations = 0",
+                "num_concurrent_operations",
+            ),
+        ] {
+            let storage = STORAGE.replace(setting, replacement);
+            let paths = btreemap! {
+                "common/storage.toml" => storage.as_str(),
+                "common/common.toml" => COMMON,
+                "repos/test/server.toml" => REPO,
+                "repo_definitions/test/server.toml" => REPO_DEF,
+            };
+            let error = load_test_configs(&paths).expect_err("a bad limit was accepted");
+            let expected = format!("object_store {message} must be larger than zero");
+            assert!(
+                format!("{error:#}").contains(&expected),
+                "{replacement}: {error:#}"
+            );
+        }
     }
 
     #[mononoke::test]

@@ -11,8 +11,31 @@
 //! with upper-case hex digits. The keys `.` and `..` are written as `%2E` and
 //! `%2E%2E` so that no name is a relative path segment. The mapping is
 //! one-to-one, and names never contain `/`.
+//!
+//! Names beginning with `%check.` belong to no key: the blobstore uses them
+//! for the scratch objects of its start-up check.
 
 use std::fmt::Write;
+use std::hash::BuildHasher;
+use std::hash::RandomState;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+/// Prefix of scratch object names. `%c` is not an escape, so no key encodes
+/// to a name that starts like this.
+pub(crate) const SCRATCH_PREFIX: &str = "%check.";
+
+/// A scratch object name that no other process or call will pick.
+pub(crate) fn scratch_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since_epoch| since_epoch.as_nanos());
+    let random = RandomState::new().hash_one(nanos);
+    format!(
+        "{SCRATCH_PREFIX}{}.{nanos}.{random:016x}",
+        std::process::id()
+    )
+}
 
 fn is_plain(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
@@ -91,6 +114,20 @@ mod tests {
     use mononoke_macros::mononoke;
 
     use super::*;
+
+    #[mononoke::test]
+    fn scratch_names_belong_to_no_key() {
+        let (one, two) = (scratch_name(), scratch_name());
+        assert_ne!(one, two);
+        for name in [one.as_str(), two.as_str(), SCRATCH_PREFIX] {
+            assert!(name.starts_with(SCRATCH_PREFIX));
+            assert_eq!(decode_key(name), None, "{name}");
+            assert!(!name.contains('/'));
+        }
+        // A key that looks like a scratch name is stored under another name.
+        assert_ne!(encode_key(&one), one);
+        assert_eq!(decode_key(&encode_key(&one)), Some(one));
+    }
 
     #[mononoke::test]
     fn plain_keys_are_unchanged() {

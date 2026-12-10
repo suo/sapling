@@ -9,8 +9,10 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -30,16 +32,25 @@ use blobstore::PutBehaviour;
 use bytes::Bytes;
 use context::CoreContext;
 use context::PerfCounterType;
+use tokio::sync::OnceCell;
 
 use crate::client::ObjectClient;
 use crate::client::PutOutcome;
 use crate::enumerate::Enumeration;
 use crate::key::decode_key;
 use crate::key::encode_key;
+use crate::key::scratch_name;
 use crate::location::Location;
 use crate::location::ObjectStoreOptions;
 use crate::request::Observer;
+use crate::request::Policy;
 use crate::request::Requester;
+
+const MIB: u64 = 1024 * 1024;
+
+/// How long an answer from the store vouches for the bucket or directory
+/// being there. An "absent" is only passed on while this holds.
+const CONFIRMATION_TTL: Duration = Duration::from_secs(30);
 
 /// Records waits and retries in the request's perf counters.
 #[derive(Clone)]
@@ -63,6 +74,16 @@ impl Observer for PerfObserver {
     }
 }
 
+/// For requests made on the store's own account, outside any caller's.
+#[derive(Clone)]
+struct Unobserved;
+
+impl Observer for Unobserved {
+    fn waited_for_permit(&self, _wait: Duration) {}
+
+    fn retrying(&self, _delay: Duration) {}
+}
+
 /// A blobstore that keeps each blob as one object in an object store, a
 /// local directory or process memory, chosen by URL. See the crate docs.
 pub struct ObjectStoreBlob {
@@ -70,6 +91,12 @@ pub struct ObjectStoreBlob {
     requester: Requester,
     put_behaviour: PutBehaviour,
     list_page_size: usize,
+    created: Instant,
+    /// Milliseconds after `created`, plus one, at which the store last
+    /// showed that the bucket or directory exists. Zero if it never has.
+    confirmed: AtomicU64,
+    /// Set once the store has been seen to honour create-if-absent.
+    create_if_absent_checked: OnceCell<()>,
 }
 
 impl fmt::Display for ObjectStoreBlob {
@@ -95,26 +122,232 @@ fn name_of(key: &str) -> Result<String> {
 }
 
 impl ObjectStoreBlob {
+    /// Check the configuration and prepare the store without contacting it.
+    /// What [`ObjectStoreBlob::open`] checks at once is then checked before
+    /// the first "absent" answer and before the first write.
     pub fn new(
         url: &str,
         options: ObjectStoreOptions,
         put_behaviour: PutBehaviour,
     ) -> Result<CountedBlobstore<Self>> {
+        Ok(Self::prepare(url, options, put_behaviour)?.counted())
+    }
+
+    /// Prepare the store and check it now, so that a wrong bucket, endpoint
+    /// or credential stops the process at start-up instead of making every
+    /// blob look absent. With `writable`, also write a scratch object to
+    /// check that the store honours create-if-absent; without, that check
+    /// waits for the first write, so a read-only process writes nothing.
+    pub async fn open(
+        url: &str,
+        options: ObjectStoreOptions,
+        put_behaviour: PutBehaviour,
+        writable: bool,
+    ) -> Result<CountedBlobstore<Self>> {
+        let store = Self::prepare(url, options, put_behaviour)?;
+        store.confirm_store(&Unobserved).await?;
+        if writable {
+            store.check_create_if_absent(&Unobserved).await?;
+        }
+        Ok(store.counted())
+    }
+
+    fn prepare(
+        url: &str,
+        options: ObjectStoreOptions,
+        put_behaviour: PutBehaviour,
+    ) -> Result<Self> {
         let location = Location::parse(url)?;
+        options
+            .validate(&location)
+            .with_context(|| format!("in the options of object store {location}"))?;
         let client = ObjectClient::new(&location, &options)
-            .with_context(|| format!("opening object store {url}"))?;
-        let counter_name = format!("objectstore.{}", location.counter_name());
-        let blobstore = Self {
+            .with_context(|| format!("opening object store {location}"))?;
+        Ok(Self {
             location,
             requester: Requester::new(client, &options),
             put_behaviour,
             list_page_size: options.list_page_size(),
-        };
-        Ok(CountedBlobstore::new(counter_name, blobstore))
+            created: Instant::now(),
+            confirmed: AtomicU64::new(0),
+            create_if_absent_checked: OnceCell::new(),
+        })
+    }
+
+    fn counted(self) -> CountedBlobstore<Self> {
+        let name = format!("objectstore.{}", self.location.counter_name());
+        CountedBlobstore::new(name, self)
     }
 
     pub fn location(&self) -> &Location {
         &self.location
+    }
+
+    /// For requests that are safe to send again whatever became of them.
+    fn read_policy(&self) -> Policy {
+        Policy {
+            timeout: Some(self.requester.request_timeout()),
+            retry_timeouts: true,
+        }
+    }
+
+    /// An upload gets one more second per MiB. A write that replaces or
+    /// removes an object is not sent again after a timeout: the first copy
+    /// may still arrive, and could then undo something newer.
+    fn write_policy(&self, len: usize, create_only: bool) -> Policy {
+        let allowance = Duration::from_secs(len as u64 / MIB);
+        Policy {
+            timeout: Some(self.requester.request_timeout() + allowance),
+            retry_timeouts: create_only,
+        }
+    }
+
+    /// The store has just shown that the bucket or directory exists.
+    fn note_confirmed(&self) {
+        let now = u64::try_from(self.created.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        self.confirmed.store(now + 1, Ordering::Relaxed);
+    }
+
+    /// Make sure the bucket or directory is there before an "absent" is
+    /// believed: stores answer "no such object" for objects of a bucket that
+    /// does not exist too.
+    async fn confirm_store(&self, observer: &impl Observer) -> Result<()> {
+        let confirmed = self.confirmed.load(Ordering::Relaxed);
+        let now = self.created.elapsed().as_millis();
+        if confirmed > 0 && now < u128::from(confirmed - 1) + CONFIRMATION_TTL.as_millis() {
+            return Ok(());
+        }
+        let label = self.location.to_string();
+        self.requester
+            .run(observer, "check", &label, self.read_policy(), |client| {
+                async move { client.check_reachable().await }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "object store {label} cannot be listed: check that the bucket or directory exists and that this process may list it"
+                )
+            })?;
+        self.note_confirmed();
+        Ok(())
+    }
+
+    /// Before the first write, see the store refuse to create an object
+    /// that exists. A service that ignores the condition would let
+    /// concurrent `IfAbsent` writers overwrite each other.
+    async fn check_create_if_absent(&self, observer: &impl Observer) -> Result<()> {
+        self.create_if_absent_checked
+            .get_or_try_init(|| self.create_if_absent_self_test(observer))
+            .await?;
+        Ok(())
+    }
+
+    async fn create_if_absent_self_test(&self, observer: &impl Observer) -> Result<()> {
+        let name = scratch_name();
+        let (first, second) = (Bytes::from_static(b"first"), Bytes::from_static(b"second"));
+        let outcome = async {
+            if self.put_named(observer, &name, &name, &first, true).await? != PutOutcome::Written {
+                bail!("a new object was reported as already existing");
+            }
+            if self
+                .put_named(observer, &name, &name, &second, true)
+                .await?
+                != PutOutcome::AlreadyExists
+            {
+                bail!(
+                    "the store replaced an existing object when asked to create it only if absent"
+                );
+            }
+            let stored = self.get_named(observer, &name, &name).await?;
+            if stored.as_ref() != Some(&first) {
+                bail!("an object did not read back as it was written");
+            }
+            Ok(())
+        }
+        .await;
+        // Leave nothing behind, whatever was found.
+        let removed = self.delete_named(observer, &name, &name).await;
+        outcome
+            .and(removed)
+            .with_context(|| {
+                format!(
+                    "object store {} failed the write check on scratch object {name}, so it cannot hold blobs",
+                    self.location
+                )
+            })
+    }
+
+    async fn get_named(
+        &self,
+        observer: &impl Observer,
+        key: &str,
+        name: &str,
+    ) -> Result<Option<Bytes>> {
+        let object = self.get_object(observer, key, name).await?;
+        Ok(object.map(|object| object.0))
+    }
+
+    /// The bytes and modification time of the object `name`. The read has no
+    /// overall time limit: it fails when the store stops sending.
+    async fn get_object(
+        &self,
+        observer: &impl Observer,
+        key: &str,
+        name: &str,
+    ) -> Result<Option<(Bytes, Option<i64>)>> {
+        let name = name.to_string();
+        let idle = self.requester.request_timeout();
+        let policy = Policy {
+            timeout: None,
+            retry_timeouts: true,
+        };
+        let object = self
+            .requester
+            .run(observer, "get", key, policy, move |client| {
+                let name = name.clone();
+                async move { client.get(&name, idle).await }
+            })
+            .await?;
+        if object.is_some() {
+            self.note_confirmed();
+        }
+        Ok(object.map(|object| (object.bytes, object.mtime)))
+    }
+
+    async fn put_named(
+        &self,
+        observer: &impl Observer,
+        key: &str,
+        name: &str,
+        bytes: &Bytes,
+        create_only: bool,
+    ) -> Result<PutOutcome> {
+        let name = name.to_string();
+        let bytes = bytes.clone();
+        let policy = self.write_policy(bytes.len(), create_only);
+        let attempts = Arc::new(AtomicU32::new(0));
+        let outcome = self
+            .requester
+            .run(observer, "put", key, policy, move |client| {
+                let name = name.clone();
+                let bytes = bytes.clone();
+                let retried = attempts.fetch_add(1, Ordering::Relaxed) > 0;
+                async move { client.put(&name, bytes, create_only, retried).await }
+            })
+            .await?;
+        self.note_confirmed();
+        Ok(outcome)
+    }
+
+    async fn delete_named(&self, observer: &impl Observer, key: &str, name: &str) -> Result<()> {
+        let name = name.to_string();
+        let policy = self.write_policy(0, false);
+        self.requester
+            .run(observer, "unlink", key, policy, move |client| {
+                let name = name.clone();
+                async move { client.delete(&name).await }
+            })
+            .await
     }
 
     async fn put_object(
@@ -125,32 +358,34 @@ impl ObjectStoreBlob {
         bytes: &Bytes,
         create_only: bool,
     ) -> Result<PutOutcome> {
-        let name = name.to_string();
-        let bytes = bytes.clone();
-        let attempts = Arc::new(AtomicU32::new(0));
-        self.requester
-            .run(&PerfObserver(ctx.clone()), "put", key, move |client| {
-                let name = name.clone();
-                let bytes = bytes.clone();
-                let retried = attempts.fetch_add(1, Ordering::Relaxed) > 0;
-                async move { client.put(&name, bytes, create_only, retried).await }
-            })
+        let observer = PerfObserver(ctx.clone());
+        self.check_create_if_absent(&observer).await?;
+        self.put_named(&observer, key, name, bytes, create_only)
             .await
     }
 
     async fn object_exists(&self, ctx: &CoreContext, key: &str) -> Result<bool> {
         let name = name_of(key)?;
-        self.requester
+        let observer = PerfObserver(ctx.clone());
+        let exists = self
+            .requester
             .run(
-                &PerfObserver(ctx.clone()),
+                &observer,
                 "is_present",
                 key,
+                self.read_policy(),
                 move |client| {
                     let name = name.clone();
                     async move { client.exists(&name).await }
                 },
             )
-            .await
+            .await?;
+        if exists {
+            self.note_confirmed();
+        } else {
+            self.confirm_store(&observer).await?;
+        }
+        Ok(exists)
     }
 }
 
@@ -162,19 +397,15 @@ impl Blobstore for ObjectStoreBlob {
         key: &'a str,
     ) -> Result<Option<BlobstoreGetData>> {
         let name = name_of(key)?;
-        let object = self
-            .requester
-            .run(&PerfObserver(ctx.clone()), "get", key, move |client| {
-                let name = name.clone();
-                async move { client.get(&name).await }
-            })
-            .await?;
-        Ok(object.map(|object| {
-            BlobstoreGetData::new(
-                BlobstoreMetadata::new(object.mtime, None),
-                BlobstoreBytes::from_bytes(object.bytes),
-            )
-        }))
+        let observer = PerfObserver(ctx.clone());
+        let Some((bytes, mtime)) = self.get_object(&observer, key, &name).await? else {
+            self.confirm_store(&observer).await?;
+            return Ok(None);
+        };
+        Ok(Some(BlobstoreGetData::new(
+            BlobstoreMetadata::new(mtime, None),
+            BlobstoreBytes::from_bytes(bytes),
+        )))
     }
 
     async fn put_explicit<'a>(
@@ -230,14 +461,14 @@ impl Blobstore for ObjectStoreBlob {
         })
     }
 
+    /// The new key gets a full copy of the blob, downloaded and uploaded
+    /// again; nothing is shared between the two keys.
     async fn copy<'a>(
         &'a self,
         ctx: &'a CoreContext,
         old_key: &'a str,
         new_key: String,
     ) -> Result<()> {
-        // The new key is a separate object; it replaces whatever was there,
-        // as a link would.
         let value = self
             .get(ctx, old_key)
             .await?
@@ -253,11 +484,7 @@ impl Blobstore for ObjectStoreBlob {
             bail!("ObjectStoreBlob::unlink: key {key} not present");
         }
         let name = name_of(key)?;
-        self.requester
-            .run(&PerfObserver(ctx.clone()), "unlink", key, move |client| {
-                let name = name.clone();
-                async move { client.delete(&name).await }
-            })
+        self.delete_named(&PerfObserver(ctx.clone()), key, &name)
             .await
     }
 }
@@ -276,21 +503,31 @@ impl BlobstoreKeySource for ObjectStoreBlob {
             BlobstoreKeyParam::Continuation(token) => Enumeration::from_token(token)?,
         };
         let prefix = enumeration.name_prefix();
+        let label = if prefix.is_empty() {
+            "all keys".to_string()
+        } else {
+            format!("keys starting {prefix}")
+        };
         let after = enumeration.after.clone();
         let limit = self.list_page_size;
         let page = self
             .requester
-            .run(&PerfObserver(ctx.clone()), "enumerate", &prefix, {
-                let prefix = prefix.clone();
+            .run(
+                &PerfObserver(ctx.clone()),
+                "enumerate",
+                &label,
+                self.read_policy(),
                 move |client| {
                     let prefix = prefix.clone();
                     let after = after.clone();
                     async move { client.list(&prefix, after.as_deref(), limit).await }
-                }
-            })
+                },
+            )
             .await?;
+        self.note_confirmed();
 
-        // Names that are not encoded keys were not written by this blobstore.
+        // Names that are not encoded keys were not written as blobs: the
+        // scratch objects of the start-up check, or someone else's objects.
         let keys: HashSet<String> = page
             .names
             .iter()
@@ -304,5 +541,489 @@ impl BlobstoreKeySource for ObjectStoreBlob {
             _ => None,
         };
         Ok(BlobstoreEnumerationData { keys, next_token })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+
+    use fbinit::FacebookInit;
+    use mononoke_macros::mononoke;
+
+    use super::*;
+    use crate::stub::Request;
+    use crate::stub::Stub;
+    use crate::stub::StubBucket;
+
+    const URL: &str = "s3://bucket/prefix";
+
+    fn options(stub: &Stub) -> ObjectStoreOptions {
+        ObjectStoreOptions {
+            endpoint: Some(stub.endpoint()),
+            region: Some("us-east-1".to_string()),
+            anonymous: true,
+            max_retries: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn value(text: &'static str) -> BlobstoreBytes {
+        BlobstoreBytes::from_bytes(text)
+    }
+
+    fn message<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    fn is_listing(request: &Request) -> bool {
+        request.method == "GET" && request.query("list-type").is_some()
+    }
+
+    fn listings(stub: &Stub) -> usize {
+        stub.requests().iter().filter(|r| is_listing(r)).count()
+    }
+
+    async fn stored(store: &impl Blobstore, ctx: &CoreContext, key: &str) -> Result<Option<Bytes>> {
+        Ok(store.get(ctx, key).await?.map(|data| data.into_raw_bytes()))
+    }
+
+    async fn present(store: &impl Blobstore, ctx: &CoreContext, key: &str) -> Result<bool> {
+        let present = store.is_present(ctx, key).await?;
+        Ok(matches!(present, BlobstoreIsPresent::Present))
+    }
+
+    #[mononoke::fbinit_test]
+    async fn opening_checks_the_store_and_leaves_nothing_behind(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let dir = tempfile::tempdir()?;
+        for url in [
+            "memory://".to_string(),
+            format!("file://{}", dir.path().display()),
+        ] {
+            let store =
+                ObjectStoreBlob::open(&url, Default::default(), PutBehaviour::IfAbsent, true)
+                    .await?;
+            let everything = store.enumerate(&ctx, &BlobstoreKeyParam::from(..)).await?;
+            assert!(everything.keys.is_empty(), "{url}");
+            store.put(&ctx, "key".to_string(), value("v")).await?;
+        }
+        let files = |sub: &str| std::fs::read_dir(dir.path().join(sub)).map(|dir| dir.count());
+        assert_eq!((files("objects")?, files("staging")?), (1, 0));
+
+        let bucket = StubBucket::new("bucket");
+        let stub = bucket.serve();
+        ObjectStoreBlob::open(URL, options(&stub), PutBehaviour::IfAbsent, true).await?;
+        assert!(bucket.keys().is_empty());
+        assert_eq!(listings(&stub), 1);
+        // The scratch object was created twice, under a name no key has.
+        let puts: Vec<Request> = stub
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 2);
+        for put in puts {
+            assert!(put.target.contains("/prefix/%25check."), "{}", put.target);
+            assert_eq!(put.header("if-none-match"), Some("*"));
+        }
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn nothing_is_written_before_the_first_put_of_a_read_only_open(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let bucket = StubBucket::new("bucket");
+        let stub = bucket.serve();
+        let store =
+            ObjectStoreBlob::open(URL, options(&stub), PutBehaviour::IfAbsent, false).await?;
+        assert!(store.get(&ctx, "key").await?.is_none());
+        assert_eq!(stub.count("PUT"), 0);
+
+        // The first write is preceded by the write check; later ones are not.
+        store.put(&ctx, "key".to_string(), value("v")).await?;
+        assert_eq!(stub.count("PUT"), 3);
+        store.put(&ctx, "other".to_string(), value("v")).await?;
+        assert_eq!(stub.count("PUT"), 4);
+        assert_eq!(bucket.keys(), vec!["prefix/key", "prefix/other"]);
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn a_missing_bucket_is_an_error_and_never_an_absent_blob(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let mut bucket = StubBucket::new("bucket");
+        bucket.exists = false;
+        let stub = bucket.serve();
+
+        for writable in [false, true] {
+            let opened =
+                ObjectStoreBlob::open(URL, options(&stub), PutBehaviour::IfAbsent, writable).await;
+            let message = message(opened);
+            assert!(
+                message.contains("object store s3://bucket/prefix cannot be listed"),
+                "{message}"
+            );
+        }
+        assert_eq!(stub.count("PUT"), 0);
+
+        // A store made without the check does not answer "absent" either.
+        let store = ObjectStoreBlob::new(URL, options(&stub), PutBehaviour::IfAbsent)?;
+        assert!(message(store.is_present(&ctx, "key").await).contains("cannot be listed"));
+        assert!(message(store.unlink(&ctx, "key").await).contains("cannot be listed"));
+        assert!(store.get(&ctx, "key").await.is_err());
+        assert!(
+            store
+                .put(&ctx, "key".to_string(), value("v"))
+                .await
+                .is_err()
+        );
+        let everything = store.enumerate(&ctx, &BlobstoreKeyParam::from(..)).await;
+        assert!(everything.is_err());
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn absence_is_confirmed_by_one_listing(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let bucket = StubBucket::new("bucket");
+        bucket.insert("prefix/there", b"v");
+
+        let stub = bucket.serve();
+        let store = ObjectStoreBlob::new(URL, options(&stub), PutBehaviour::IfAbsent)?;
+        for _ in 0..3 {
+            assert!(store.get(&ctx, "missing").await?.is_none());
+            assert!(!present(&store, &ctx, "missing").await?);
+        }
+        assert_eq!(listings(&stub), 1);
+
+        // A blob that was found vouches for the bucket as well.
+        let stub = bucket.serve();
+        let store = ObjectStoreBlob::new(URL, options(&stub), PutBehaviour::IfAbsent)?;
+        assert!(store.get(&ctx, "there").await?.is_some());
+        assert!(store.get(&ctx, "missing").await?.is_none());
+        assert_eq!(listings(&stub), 0);
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn a_service_that_ignores_create_if_absent_is_refused(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let mut bucket = StubBucket::new("bucket");
+        bucket.honours_create_if_absent = false;
+        let stub = bucket.serve();
+
+        let opened = ObjectStoreBlob::open(URL, options(&stub), PutBehaviour::IfAbsent, true).await;
+        let message_at_open = message(opened);
+        assert!(
+            message_at_open.contains("failed the write check")
+                && message_at_open.contains("replaced an existing object"),
+            "{message_at_open}"
+        );
+        assert!(
+            bucket.keys().is_empty(),
+            "the scratch object was left behind"
+        );
+
+        // Opened without the write check, it serves reads and refuses writes.
+        let store =
+            ObjectStoreBlob::open(URL, options(&stub), PutBehaviour::Overwrite, false).await?;
+        bucket.insert("prefix/key", b"v");
+        assert!(store.get(&ctx, "key").await?.is_some());
+        for _ in 0..2 {
+            let put = store.put(&ctx, "new".to_string(), value("v")).await;
+            assert!(message(put).contains("replaced an existing object"));
+        }
+        assert_eq!(bucket.keys(), vec!["prefix/key"]);
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn a_store_that_may_only_be_read_needs_a_read_only_open(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let dir = tempfile::tempdir()?;
+        let url = format!("file://{}", dir.path().display());
+        let store =
+            ObjectStoreBlob::open(&url, Default::default(), PutBehaviour::IfAbsent, true).await?;
+        store.put(&ctx, "key".to_string(), value("v")).await?;
+        drop(store);
+
+        let set_mode = |mode: u32| {
+            for sub in ["objects", "staging"] {
+                let permissions = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(dir.path().join(sub), permissions).unwrap();
+            }
+        };
+        set_mode(0o555);
+        if std::fs::write(dir.path().join("staging/unbound"), b"").is_ok() {
+            // Permissions do not bind this user; nothing to show.
+            set_mode(0o755);
+            return Ok(());
+        }
+        let writable =
+            ObjectStoreBlob::open(&url, Default::default(), PutBehaviour::IfAbsent, true).await;
+        let read_only =
+            ObjectStoreBlob::open(&url, Default::default(), PutBehaviour::IfAbsent, false).await;
+        let read = match &read_only {
+            Ok(store) => Some((
+                stored(store, &ctx, "key").await,
+                stored(store, &ctx, "missing").await,
+            )),
+            Err(_) => None,
+        };
+        set_mode(0o755);
+
+        assert!(message(writable).contains("failed the write check"));
+        read_only?;
+        let (found, missing) = read.unwrap();
+        assert_eq!(found?, Some(Bytes::from_static(b"v")));
+        assert_eq!(missing?, None);
+        Ok(())
+    }
+
+    #[mononoke::test]
+    fn uploads_get_time_for_their_size() -> Result<()> {
+        let store = ObjectStoreBlob::prepare(
+            "memory://",
+            ObjectStoreOptions {
+                request_timeout: Some(Duration::from_secs(60)),
+                ..Default::default()
+            },
+            PutBehaviour::IfAbsent,
+        )?;
+        let timeout = |len: usize| store.write_policy(len, true).timeout.unwrap().as_secs();
+        assert_eq!(timeout(0), 60);
+        assert_eq!(timeout(1024 * 1024 - 1), 60);
+        assert_eq!(timeout(5 * 1024 * 1024), 65);
+        assert_eq!(timeout(64 * 1024 * 1024), 124);
+        // Creating may be retried after a timeout; replacing and removing not.
+        assert!(store.write_policy(1, true).retry_timeouts);
+        assert!(!store.write_policy(1, false).retry_timeouts);
+        assert!(store.read_policy().retry_timeouts);
+        Ok(())
+    }
+
+    /// A store behind `respond`, with short timeouts and the write check
+    /// taken as passed.
+    fn impatient_store(stub: &Stub, max_retries: u32) -> Result<ObjectStoreBlob> {
+        let store = ObjectStoreBlob::prepare(
+            URL,
+            ObjectStoreOptions {
+                request_timeout: Some(Duration::from_millis(300)),
+                max_retries: Some(max_retries),
+                ..options(stub)
+            },
+            PutBehaviour::IfAbsent,
+        )?;
+        store.create_if_absent_checked.set(())?;
+        Ok(store)
+    }
+
+    /// A service whose answer to the first upload is lost: the upload is
+    /// stored, and the answer comes after the client has stopped waiting.
+    fn loses_first_answer(bucket: &StubBucket) -> Stub {
+        let bucket = bucket.clone();
+        let uploads = AtomicUsize::new(0);
+        Stub::start(move |request| {
+            let reply = bucket.respond(request);
+            if request.method == "PUT" && uploads.fetch_add(1, Ordering::SeqCst) == 0 {
+                reply.delayed(Duration::from_millis(1500))
+            } else {
+                reply
+            }
+        })
+    }
+
+    /// A service that the first upload reaches late: it is stored only
+    /// after the client has stopped waiting and moved on.
+    fn delivers_first_upload_late(bucket: &StubBucket) -> Stub {
+        let bucket = bucket.clone();
+        let uploads = AtomicUsize::new(0);
+        Stub::start(move |request| {
+            if request.method == "PUT" && uploads.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            bucket.respond(request)
+        })
+    }
+
+    #[mononoke::fbinit_test]
+    async fn a_create_whose_answer_was_lost_is_recognised_on_retry(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let put = |store: ObjectStoreBlob| {
+            let ctx = ctx.clone();
+            async move {
+                store
+                    .put_explicit(
+                        &ctx,
+                        "key".to_string(),
+                        value("mine"),
+                        PutBehaviour::IfAbsent,
+                    )
+                    .await
+            }
+        };
+
+        // The retry is told "exists", finds its own bytes, and reports a write.
+        let bucket = StubBucket::new("bucket");
+        let store = impatient_store(&loses_first_answer(&bucket), 3)?;
+        assert_eq!(put(store).await?, OverwriteStatus::New);
+        assert_eq!(bucket.keys(), vec!["prefix/key"]);
+        assert_eq!(
+            ctx.perf_counters()
+                .get_counter(PerfCounterType::ObjectStoreBlobRetries),
+            1
+        );
+
+        // With no retry left the put fails, though the blob is stored.
+        let bucket = StubBucket::new("bucket");
+        let store = impatient_store(&loses_first_answer(&bucket), 0)?;
+        let failed = message(put(store).await);
+        assert!(failed.contains("no response within 300ms"), "{failed}");
+        assert_eq!(bucket.keys(), vec!["prefix/key"]);
+
+        // Someone else replaced the blob between the attempts: not ours.
+        let bucket = StubBucket::new("bucket");
+        let stub = loses_first_answer(&bucket);
+        let store = impatient_store(&stub, 3)?;
+        let writer = mononoke::spawn_task(put(store));
+        while stub.count("PUT") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        bucket.insert("prefix/key", b"theirs");
+        assert_eq!(writer.await??, OverwriteStatus::Prevented);
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn a_put_that_times_out_is_sent_again_only_if_it_creates(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let bucket = StubBucket::new("bucket");
+        bucket.insert("prefix/there", b"v");
+        let silent = {
+            let bucket = bucket.clone();
+            Stub::start(move |request| match request.method.as_str() {
+                "PUT" | "DELETE" => bucket.respond(request).delayed(Duration::from_secs(5)),
+                _ => bucket.respond(request),
+            })
+        };
+        let store = impatient_store(&silent, 2)?;
+
+        let create = store
+            .put_explicit(&ctx, "new".to_string(), value("v"), PutBehaviour::IfAbsent)
+            .await;
+        assert!(message(create).contains("failed after 3 attempt(s)"));
+        let replace = store
+            .put_explicit(
+                &ctx,
+                "there".to_string(),
+                value("w"),
+                PutBehaviour::Overwrite,
+            )
+            .await;
+        assert!(message(replace).contains("failed after 1 attempt(s)"));
+        let remove = store.unlink(&ctx, "there").await;
+        assert!(message(remove).contains("failed after 1 attempt(s)"));
+        Ok(())
+    }
+
+    /// What the crate documentation says about a late first attempt.
+    #[mononoke::fbinit_test]
+    async fn an_attempt_that_arrives_late_still_takes_effect(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let late = Duration::from_millis(2000);
+
+        // A replacing put fails rather than being retried: the caller knows
+        // the outcome is open, and the late copy does overwrite a newer one.
+        let bucket = StubBucket::new("bucket");
+        let store = impatient_store(&delivers_first_upload_late(&bucket), 3)?;
+        let old = store
+            .put_explicit(
+                &ctx,
+                "key".to_string(),
+                value("old"),
+                PutBehaviour::Overwrite,
+            )
+            .await;
+        assert!(message(old).contains("failed after 1 attempt(s)"));
+        store
+            .put_explicit(
+                &ctx,
+                "key".to_string(),
+                value("new"),
+                PutBehaviour::Overwrite,
+            )
+            .await?;
+        assert_eq!(
+            stored(&store, &ctx, "key").await?,
+            Some(Bytes::from_static(b"new"))
+        );
+        tokio::time::sleep(late).await;
+        assert_eq!(
+            stored(&store, &ctx, "key").await?,
+            Some(Bytes::from_static(b"old"))
+        );
+
+        // A creating put is retried and succeeds; if the key is unlinked
+        // before the late copy arrives, the late copy brings it back.
+        let bucket = StubBucket::new("bucket");
+        let store = impatient_store(&delivers_first_upload_late(&bucket), 3)?;
+        let created = store
+            .put_explicit(
+                &ctx,
+                "key".to_string(),
+                value("blob"),
+                PutBehaviour::IfAbsent,
+            )
+            .await?;
+        assert_eq!(created, OverwriteStatus::New);
+        store.unlink(&ctx, "key").await?;
+        assert!(!present(&store, &ctx, "key").await?);
+        tokio::time::sleep(late).await;
+        assert!(present(&store, &ctx, "key").await?);
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn a_put_dropped_by_its_caller_frees_its_slot(fb: FacebookInit) -> Result<()> {
+        let ctx = CoreContext::test_mock(fb);
+        let bucket = StubBucket::new("bucket");
+        let slow = {
+            let bucket = bucket.clone();
+            Stub::start(move |request| match request.method.as_str() {
+                "PUT" => bucket.respond(request).delayed(Duration::from_secs(5)),
+                _ => bucket.respond(request),
+            })
+        };
+        let store = ObjectStoreBlob::prepare(
+            URL,
+            ObjectStoreOptions {
+                num_concurrent_operations: Some(1),
+                ..options(&slow)
+            },
+            PutBehaviour::IfAbsent,
+        )?;
+        store.create_if_absent_checked.set(())?;
+
+        let put = store.put(&ctx, "key".to_string(), value("v"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), put)
+                .await
+                .is_err()
+        );
+        let begin = Instant::now();
+        store.is_present(&ctx, "other").await?;
+        assert!(
+            begin.elapsed() < Duration::from_secs(2),
+            "the next request waited {:?} for the abandoned one",
+            begin.elapsed()
+        );
+        Ok(())
     }
 }

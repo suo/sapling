@@ -1891,13 +1891,14 @@ pub enum BlobConfig {
         url: String,
         /// Endpoint to use instead of the store's default one
         endpoint: Option<String>,
-        /// Region of the bucket, for stores that need one
+        /// Region of the bucket, for `s3://` stores
         region: Option<String>,
         /// Send unsigned requests and do not look for credentials
         anonymous: bool,
-        /// Limit the number of concurrent operations
+        /// Limit on the number of requests in flight
         num_concurrent_operations: Option<usize>,
-        /// Time allowed for one attempt of one request
+        /// Time allowed for one attempt of one request, before the
+        /// allowance for the size of the blob
         request_timeout: Option<Duration>,
         /// How many times a request that failed transiently is retried
         max_retries: Option<u32>,

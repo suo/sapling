@@ -390,9 +390,13 @@ async fn make_files_blobstore(
     }
 }
 
-fn make_objectstore_blobstore(
+/// Open an object store and check that it is there. With `writable` the
+/// check also writes a scratch object; otherwise that waits for the first
+/// write, so that a read-only process writes nothing.
+async fn make_objectstore_blobstore(
     blobconfig: BlobConfig,
     blobstore_options: &BlobstoreOptions,
+    writable: bool,
 ) -> Result<CountedBlobstore<ObjectStoreBlob>, Error> {
     if let BlobConfig::ObjectStore {
         url,
@@ -412,8 +416,10 @@ fn make_objectstore_blobstore(
             request_timeout,
             max_retries,
             list_page_size: None,
+            queue_timeout: None,
         };
-        ObjectStoreBlob::new(&url, options, blobstore_options.put_behaviour)
+        ObjectStoreBlob::open(&url, options, blobstore_options.put_behaviour, writable)
+            .await
             .context("Error while opening state for blob store")
     } else {
         bail!("Not an object store blobstore")
@@ -448,8 +454,12 @@ async fn make_physical_blobstore_unlink_ops<'a>(
         Files { .. } => make_files_blobstore(blobconfig, blobstore_options)
             .await
             .map(|store| Arc::new(store) as Arc<dyn Blobstore>),
-        ObjectStore { .. } => make_objectstore_blobstore(blobconfig, blobstore_options)
-            .map(|store| Arc::new(store) as Arc<dyn Blobstore>),
+        ObjectStore { .. } => {
+            make_objectstore_blobstore(blobconfig, blobstore_options, !readonly_storage.0)
+                .watched()
+                .await
+                .map(|store| Arc::new(store) as Arc<dyn Blobstore>)
+        }
         AwsS3 {
             bucket,
             region,
@@ -510,7 +520,10 @@ pub async fn raw_blobstore_enumerable_with_unlink<'a>(
         Files { .. } => make_files_blobstore(blobconfig, blobstore_options)
             .await
             .map(|store| Arc::new(store) as Arc<dyn BlobstoreEnumerableWithUnlink>),
-        ObjectStore { .. } => make_objectstore_blobstore(blobconfig, blobstore_options)
+        // Whether this process may write is not known here.
+        ObjectStore { .. } => make_objectstore_blobstore(blobconfig, blobstore_options, false)
+            .watched()
+            .await
             .map(|store| Arc::new(store) as Arc<dyn BlobstoreEnumerableWithUnlink>),
         _ => bail!("Not a physical blobstore that supports unlink + keysource"),
     }
@@ -1104,6 +1117,33 @@ mod tests {
         assert_eq!(listed.keys, ["eph1.key".to_string()].into_iter().collect());
         with_unlink.unlink(&ctx, "eph1.key").await?;
         assert!(with_unlink.unlink(&ctx, "eph1.key").await.is_err());
+        Ok(())
+    }
+
+    /// A store that cannot be reached is an error when the blobstore is
+    /// made, not when the first blob is asked for.
+    #[mononoke::fbinit_test]
+    async fn object_store_that_does_not_answer_fails_when_made(
+        fb: FacebookInit,
+    ) -> Result<(), Error> {
+        let options = blobstore_options(ThrottleOptions::default(), PutBehaviour::IfAbsent);
+        // Nothing listens on this loopback port.
+        let config = BlobConfig::ObjectStore {
+            url: "s3://bucket/prefix".to_string(),
+            endpoint: Some("http://127.0.0.1:9".to_string()),
+            region: Some("us-east-1".to_string()),
+            anonymous: true,
+            num_concurrent_operations: None,
+            request_timeout: Some(Duration::from_secs(5)),
+            max_retries: Some(0),
+        };
+        for readonly in [false, true] {
+            let made = make_with(fb, config.clone(), readonly, &options).await;
+            let error = format!("{:#}", made.expect_err("the store is unreachable"));
+            assert!(error.contains("cannot be listed"), "{error}");
+        }
+        let unlink = make_blobstore_enumerable_with_unlink(fb, config, &options).await;
+        assert!(unlink.is_err());
         Ok(())
     }
 

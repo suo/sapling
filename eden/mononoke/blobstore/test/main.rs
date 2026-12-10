@@ -763,7 +763,6 @@ impl ObjectStoreTest {
             // Small pages, so that listings need several.
             list_page_size: Some(100),
             num_concurrent_operations: Some(16),
-            request_timeout: Some(Duration::from_secs(120)),
             ..Default::default()
         }
     }
@@ -1026,22 +1025,61 @@ async fn objectstoreblob_instances_share_storage(fb: FacebookInit) -> Result<(),
     Ok(())
 }
 
+/// Configuration mistakes are errors when the blobstore is made, before any
+/// request: none of these reaches a store.
 #[mononoke::fbinit_test]
 async fn objectstoreblob_rejects_bad_configuration(fb: FacebookInit) -> Result<(), Error> {
     let ctx = CoreContext::test_mock(fb);
     borrowed!(ctx);
-    for url in [
-        "bucket/prefix",
-        "ftp://host/path",
-        "gs://",
-        "file://relative",
-    ] {
+    let local = "http://127.0.0.1:9";
+    let options = |endpoint: Option<&str>, region: Option<&str>| ObjectStoreOptions {
+        endpoint: endpoint.map(str::to_string),
+        region: region.map(str::to_string),
+        ..Default::default()
+    };
+    let zero_timeout = ObjectStoreOptions {
+        request_timeout: Some(Duration::ZERO),
+        ..options(Some(local), None)
+    };
+    let no_slots = ObjectStoreOptions {
+        num_concurrent_operations: Some(0),
+        ..Default::default()
+    };
+    let cases = [
+        ("bucket/prefix", options(None, None)),
+        ("ftp://host/path", options(None, None)),
+        ("gs://", options(None, None)),
+        (" gs://bucket/p", options(Some(local), None)),
+        ("gs://user:secretpw@bucket/p", options(Some(local), None)),
+        ("gs://my bucket/p", options(Some(local), None)),
+        ("gs://bucket:9000/p", options(Some(local), None)),
+        ("gs://bucket/%2e%2e/p", options(Some(local), None)),
+        ("gs://bucket/a b/c", options(Some(local), None)),
+        ("gs://bucket/p#frag", options(Some(local), None)),
+        ("gs://bucket/p", options(Some(""), None)),
+        ("gs://bucket/p", options(Some("not a url"), None)),
+        ("gs://bucket/p", options(Some("127.0.0.1:9"), None)),
+        ("gs://bucket/p", options(Some("ftp://127.0.0.1:9"), None)),
+        ("gs://bucket/p", options(Some(local), Some("us-east-1"))),
+        ("gs://bucket/p", zero_timeout),
+        ("s3://bucket/p", options(Some(local), Some(""))),
+        ("file://relative", options(None, None)),
+        ("file://localhost/tmp/x", options(None, None)),
+        ("file:///tmp/a/../b", options(None, None)),
+        ("file:///tmp/x", options(Some(local), None)),
+        ("memory://a/b", options(None, None)),
+        ("memory://m", no_slots),
+    ];
+    for (url, options) in cases {
+        let Err(error) = ObjectStoreBlob::new(url, options.clone(), PutBehaviour::IfAbsent) else {
+            panic!("{url} with {options:?} should be rejected");
+        };
         assert!(
-            ObjectStoreBlob::new(url, ObjectStoreOptions::default(), PutBehaviour::IfAbsent)
-                .is_err(),
-            "{url} should be rejected"
+            !format!("{error:#}").contains("secretpw"),
+            "the error repeats a password: {error:#}"
         );
     }
+
     let blobstore = ObjectStoreTest::memory().open(PutBehaviour::IfAbsent)?;
     assert!(
         blobstore
@@ -1051,6 +1089,99 @@ async fn objectstoreblob_rejects_bad_configuration(fb: FacebookInit) -> Result<(
     );
     Ok(())
 }
+
+/// Opening a store checks it there and then, and leaves nothing in it.
+async fn open_checks(test: ObjectStoreTest, ctx: &CoreContext) -> Result<(), Error> {
+    for writable in [false, true] {
+        let store = ObjectStoreBlob::open(
+            &test.url,
+            test.options.clone(),
+            PutBehaviour::IfAbsent,
+            writable,
+        )
+        .await?;
+        let (keys, _) = enumerate_all(ctx, &store, BlobstoreKeyParam::from(..)).await?;
+        assert!(keys.is_empty(), "{}: {keys:?}", test.url);
+    }
+    Ok(())
+}
+
+/// A bucket that does not exist is an error when the store is opened, and
+/// never makes a blob look absent.
+async fn missing_bucket(test: ObjectStoreTest, ctx: &CoreContext) -> Result<(), Error> {
+    let (scheme, _) = test.url.split_once("://").unwrap();
+    let url = format!("{scheme}://objectstoreblob-test-no-such-bucket/prefix");
+    let options = ObjectStoreOptions {
+        max_retries: Some(0),
+        ..test.options.clone()
+    };
+    let message = |error: Error| format!("{error:#}");
+
+    for writable in [false, true] {
+        let opened =
+            ObjectStoreBlob::open(&url, options.clone(), PutBehaviour::IfAbsent, writable).await;
+        let Err(error) = opened else {
+            panic!("{url} was opened");
+        };
+        assert!(message(error).contains("cannot be listed"), "{url}");
+    }
+
+    // A store made without the check does not answer "absent" either.
+    let store = ObjectStoreBlob::new(&url, options, PutBehaviour::IfAbsent)?;
+    let key = "repo0000.content.blake2.0123";
+    let absent = store.is_present(ctx, key).await;
+    assert!(
+        message(absent.unwrap_err()).contains("cannot be listed"),
+        "{url}"
+    );
+    assert!(store.get(ctx, key).await.is_err(), "{url}");
+    assert!(store.unlink(ctx, key).await.is_err(), "{url}");
+    let put = store.put(ctx, key.to_string(), BlobstoreBytes::from_bytes("v"));
+    assert!(put.await.is_err(), "{url}");
+    let listed = store.enumerate(ctx, &BlobstoreKeyParam::from(..)).await;
+    assert!(listed.is_err(), "{url}");
+    Ok(())
+}
+
+#[mononoke::fbinit_test]
+async fn objectstoreblob_open_checks_local_stores(fb: FacebookInit) -> Result<(), Error> {
+    let ctx = CoreContext::test_mock(fb);
+    open_checks(ObjectStoreTest::memory(), &ctx).await?;
+    open_checks(ObjectStoreTest::file(), &ctx).await
+}
+
+/// Tests that only make sense against a real service, one set per scheme.
+macro_rules! objectstoreblob_service_tests {
+    ($mod_name: ident => $scheme: literal) => {
+        mod $mod_name {
+            use super::*;
+
+            #[mononoke::fbinit_test]
+            async fn test_open_checks(fb: FacebookInit) -> Result<(), Error> {
+                if let Some(reason) = ObjectStoreTest::missing($scheme) {
+                    return skipped(concat!(stringify!($mod_name), "::test_open_checks"), reason);
+                }
+                let ctx = CoreContext::test_mock(fb);
+                open_checks(ObjectStoreTest::from_env($scheme).unwrap(), &ctx).await
+            }
+
+            #[mononoke::fbinit_test]
+            async fn test_missing_bucket(fb: FacebookInit) -> Result<(), Error> {
+                if let Some(reason) = ObjectStoreTest::missing($scheme) {
+                    return skipped(
+                        concat!(stringify!($mod_name), "::test_missing_bucket"),
+                        reason,
+                    );
+                }
+                let ctx = CoreContext::test_mock(fb);
+                missing_bucket(ObjectStoreTest::from_env($scheme).unwrap(), &ctx).await
+            }
+        }
+    };
+}
+
+objectstoreblob_service_tests!(objectstoreblob_s3_service_test => "S3");
+objectstoreblob_service_tests!(objectstoreblob_gs_service_test => "GS");
 
 #[mononoke::fbinit_test]
 async fn counted_blobstore_forwards_expiry(fb: FacebookInit) -> Result<(), Error> {

@@ -1720,6 +1720,15 @@ def _leaf_blobstore(underlying_storage: str, path: str) -> str:
     return f'{underlying_storage} = {{ path = "{path}" }}'
 
 
+def _make_blobstore_dir(fs: ShellFS, underlying_storage: str, path: str) -> None:
+    """Create the directory a physical blobstore rooted at `path` expects."""
+    if underlying_storage == "object_store":
+        # The object store lays out its own directory.
+        fs.mkdir(path)
+    else:
+        fs.mkdir(f"{path}/blobs")
+
+
 def _generate_storage_config(
     underlying_storage: str,
     blobstore_name: str,
@@ -1771,7 +1780,7 @@ components = [
 """
 
     for i in range(int(multiplexed) + 1):
-        fs.mkdir(f"{blobstore_path}/{i}/blobs")
+        _make_blobstore_dir(fs, underlying_storage, f"{blobstore_path}/{i}")
 
         leaf = _leaf_blobstore(underlying_storage, f"{blobstore_path}/{i}")
         if env.getenv("PACK_BLOB") and i <= int(env.getenv("PACK_BLOB")):
@@ -1797,7 +1806,7 @@ def _generate_standard_config(
     stderr: BinaryIO,
     env: Env,
 ) -> str:
-    fs.mkdir(f"{blobstore_path}/blobs")
+    _make_blobstore_dir(fs, underlying_storage, blobstore_path)
 
     bubble_deletion_mode = env.getenv("BUBBLE_DELETION_MODE", "0")
     bubble_lifespan_secs = env.getenv("BUBBLE_LIFESPAN_SECS", "1000")
