@@ -494,7 +494,8 @@ run "dns_control_plane" {
     error_message = "The cluster issues no client certificate."
   }
 
-  # The mocked provider names the endpoint only of a cluster it creates.
+  # The mocked provider names the endpoint only of a cluster it creates:
+  # examples/private.assert has the name.
   assert {
     condition     = output.cluster_endpoint == output.cluster_dns_endpoint && endswith(output.kubeconfig_command, " --dns-endpoint")
     error_message = "The outputs name the DNS endpoint, and the kubeconfig uses it."

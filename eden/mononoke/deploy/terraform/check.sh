@@ -4,7 +4,8 @@
 #   * each resource of tests/protected.txt refuses to be destroyed or
 #     replaced when that is planned;
 #   * no password is a resource, which the state would hold;
-#   * the example variable files are complete and valid;
+#   * the example variable files are complete and valid, and the private
+#     one creates nothing with an external address;
 #   * the modules declare the same variables and outputs wherever the
 #     concept is shared, so the chart and render_config.py consume either.
 #
@@ -62,14 +63,22 @@ for module in gcp aws; do
         fi
 
         for example in examples/*.tfvars; do
-            { mocks; printf 'run "apply" {\n  command = apply\n}\n'; } > "$generated/example.tftest.hcl"
-            terraform test -no-color -test-directory="$generated" -var-file="$example" > /dev/null || {
-                echo "$module: $example does not apply" >&2
+            {
+                mocks
+                printf 'run "apply" {\n  command = apply\n'
+                # What an example promises, beside being valid.
+                [ ! -f "${example%.tfvars}.assert" ] || cat "${example%.tfvars}.assert"
+                printf '}\n'
+            } > "$generated/example.tftest.hcl"
+            terraform test -no-color -test-directory="$generated" -var-file="$example" > "$generated/example.log" 2>&1 || {
+                echo "$module: $example does not apply, or not as it says:" >&2
+                cat "$generated/example.log" >&2
                 exit 1
             }
         done
     )
-    echo "$module: fmt, validate and test ok; $(wc -l < "$module/tests/protected.txt") protected resources refuse replacement; examples valid"
+    promises=$(find "$module/examples" -name '*.assert' | wc -l)
+    echo "$module: fmt, validate and test ok; $(wc -l < "$module/tests/protected.txt") protected resources refuse replacement; examples valid, $promises held to what it promises"
 done
 
 names() {
