@@ -306,9 +306,11 @@ mod test {
         assert_eq!(res, 9); // for each of the 3 cs_ids we have 3 blobs to insert so total = 9
 
         let blob_keys = blobs2.into_iter().map(|(_, s)| s).collect::<Vec<_>>();
-        let rows = sql
+        // The query has no order.
+        let mut rows = sql
             .get_changesets_for_blob_keys(&ctx, repo_id, blob_keys)
             .await?;
+        rows.sort();
 
         assert_eq!(
             rows,
@@ -321,9 +323,10 @@ mod test {
             ]
         );
 
-        let rows = sql
+        let mut rows = sql
             .get_blob_keys_for_changesets(&ctx, repo_id, vec![TWOS_CSID, THREES_CSID])
             .await?;
+        rows.sort();
 
         assert_eq!(
             rows,
