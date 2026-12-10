@@ -67,6 +67,7 @@ members = [
   "cmdlib/mononoke_app",
   "cmdlib/mononoke_app/shutdown_timeout",
   "cmdlib/mononoke_app/tls",
+  "cmdlib/ops_listener",
   "cmdlib/scrubbing",
   "cmdlib/sharding",
   "cmdlib/sharding_ext",

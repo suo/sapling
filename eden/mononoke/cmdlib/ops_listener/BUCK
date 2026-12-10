@@ -1,0 +1,21 @@
+load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+
+oncall("scm_server_infra")
+
+rust_library(
+    name = "ops_listener",
+    srcs = glob(["src/**/*.rs"]),
+    test_deps = [
+        "//eden/mononoke/common/mononoke_macros:mononoke_macros",
+    ],
+    deps = [
+        "fbsource//third-party/rust:anyhow",
+        "fbsource//third-party/rust:bytes",
+        "fbsource//third-party/rust:http",
+        "fbsource//third-party/rust:http-body-util",
+        "fbsource//third-party/rust:hyper",
+        "fbsource//third-party/rust:hyper-util",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
+    ],
+)
