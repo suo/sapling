@@ -13,6 +13,11 @@ OSS_EXCLUDED_TESTS = [
     "test-mononoke-git-server-with-gclone.t",
 ]
 
+# Tests of commands that only open source builds of the admin tool have
+OSS_ONLY_TESTS = [
+    "test-mononoke-git-server-bootstrap-repo.t",
+]
+
 # Tests that require network access for inter-service communication
 NETWORK_EXCLUDED_TESTS = [
     "test-mononoke-git-server-shadow-traffic.t",
@@ -41,7 +46,7 @@ dott_test(
     disable_all_network_access_target = True,
     dott_files = glob(
         ["*.t"],
-        exclude = (OSS_EXCLUDED_TESTS if rust_oss.is_oss_build() else NETWORK_EXCLUDED_TESTS) + META_GIT_CLIENT_TESTS,
+        exclude = (OSS_EXCLUDED_TESTS if rust_oss.is_oss_build() else NETWORK_EXCLUDED_TESTS + OSS_ONLY_TESTS) + META_GIT_CLIENT_TESTS,
     ),
     deps = [
         "//eden/mononoke:mononoke",

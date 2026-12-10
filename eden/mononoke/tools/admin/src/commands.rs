@@ -31,6 +31,8 @@ mononoke_app::subcommands! {
     mod blobstore_bulk_unlink;
     mod blobstore_unlink;
     mod bookmarks;
+    #[cfg(not(fbcode_build))]
+    mod bootstrap_repo;
     mod cas_store;
     mod case_conflict;
     mod changelog;
