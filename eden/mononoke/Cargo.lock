@@ -1585,7 +1585,7 @@ dependencies = [
  "bytes",
  "cacheblob",
  "cached_config",
- "cachelib",
+ "cachelib_local",
  "clap",
  "context",
  "fbinit",
@@ -2003,6 +2003,7 @@ dependencies = [
  "borrowed",
  "bytes",
  "cacheblob",
+ "cachelib_local",
  "clap",
  "context",
  "either",
@@ -3475,7 +3476,7 @@ dependencies = [
  "blobstore",
  "borrowed",
  "bytes",
- "cachelib",
+ "cachelib_local",
  "cloned",
  "context",
  "fbinit",
@@ -3513,11 +3514,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "cachelib"
+name = "cachelib_local"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bincode 2.0.1",
  "bytes",
+ "fbinit",
+ "linked-hash-map",
 ]
 
 [[package]]
@@ -3557,7 +3561,7 @@ dependencies = [
  "async-trait",
  "bincode 2.0.1",
  "bytes",
- "cachelib",
+ "cachelib_local",
  "cloned",
  "futures 0.3.34",
  "itertools 0.15.0",
@@ -3981,7 +3985,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arg_extensions",
- "cachelib",
+ "cachelib_local",
  "clap",
  "environment",
  "fbinit",
@@ -15524,7 +15528,7 @@ dependencies = [
  "bookmarks_cache",
  "bundle_uri",
  "cacheblob",
- "cachelib",
+ "cachelib_local",
  "caching_commit_graph_storage",
  "caching_ext",
  "commit_cloud",
@@ -20466,7 +20470,7 @@ dependencies = [
  "borrowed",
  "bytes",
  "cacheblob",
- "cachelib",
+ "cachelib_local",
  "cloned",
  "context",
  "fbinit",
@@ -21388,6 +21392,10 @@ dependencies = [
 
 [[patch.unused]]
 name = "async_process_traits"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "cachelib"
 version = "0.1.0"
 
 [[patch.unused]]

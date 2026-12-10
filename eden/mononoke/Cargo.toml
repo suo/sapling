@@ -110,6 +110,7 @@ members = [
   "common/rendezvous",
   "common/running",
   "common/rust/artillery_http_ext",
+  "common/rust/cachelib_local",
   "common/rust/caching_ext",
   "common/rust/justknobs_ext",
   "common/rust/request_context_ext",
