@@ -62,10 +62,10 @@ match = "answered over HTTP/1.1"
 [[expected_failure]]
 scenario = "roundtrip.refs-unicode"
 client = "*"
-reason = "ref names outside ASCII are refused, and a push that has one fails as a whole with HTTP 500"
+reason = "ref names outside ASCII are not supported: the server refuses those refs, so the corpus cannot be pushed"
 owner = "suo"
 expires = 2027-03-01
-match = "git push of the corpus: .*HTTP 500"
+match = "non-ascii bookmark name"
 
 [[expected_failure]]
 scenario = "roundtrip.raw"
@@ -78,7 +78,15 @@ match = "did not send all necessary objects"
 [[expected_failure]]
 scenario = "roundtrip.full"
 client = "*"
-reason = "contains the shapes of roundtrip.refs-unicode and roundtrip.raw; the first of them fails the push"
+reason = "contains the shapes of roundtrip.refs-unicode and roundtrip.raw; the refused ref names fail its push"
 owner = "suo"
 expires = 2027-03-01
-match = "git push of the corpus: .*HTTP 500"
+match = "non-ascii bookmark name"
+
+[[expected_failure]]
+scenario = "security.authz.no-access"
+client = "*"
+reason = "a push by a user with no access to the repo is refused with HTTP 500, not 403 or 404"
+owner = "suo"
+expires = 2027-03-01
+match = "expected 403 or 404 for a user without access, got HTTP 500"
