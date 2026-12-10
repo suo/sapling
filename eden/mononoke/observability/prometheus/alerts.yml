@@ -307,4 +307,4 @@ groups:
           severity: warning
         annotations:
           summary: "Mononoke on {{ $labels.instance }} is not exporting some metrics"
-          description: "{{ $labels.job }} on {{ $labels.instance }} reached --metrics-max-series, or the half of it that per-repository series may use; stats created since are not exported. Look for a stat with unbounded names, or raise the limit."
+          description: "{{ $labels.job }} on {{ $labels.instance }} reached --metrics-max-series, or the part of it that its kind of stat may use; stats created since are not exported. Look for a stat with unbounded names, or raise the limit."

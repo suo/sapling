@@ -686,14 +686,15 @@ fn stats_past_the_limit_are_refused_and_forgotten() {
         SingletonCounterHandle::new(registry.clone(), &format!("junk.{junk}.gauge")).set(1);
     }
 
-    // Ten one-line stats fit; the histograms never do.
-    assert_eq!(registry.series(), 10);
+    // Eight one-line stats fit: a quarter of the limit is kept for the
+    // request and storage stats. The histograms never fit.
+    assert_eq!(registry.series(), 8);
     assert_eq!(
         registry.kept_names(),
-        10,
+        8,
         "nothing is kept for a refused stat"
     );
-    assert_eq!(registry.refused(), 40_000 - 10);
+    assert_eq!(registry.refused(), 40_000 - 8);
     let mut out = String::new();
     registry.render(&mut out);
     let samples = parse_exposition(&out);
@@ -701,11 +702,11 @@ fn stats_past_the_limit_are_refused_and_forgotten() {
         .lines()
         .filter(|line| line.starts_with("mononoke_junk_"))
         .count();
-    assert_eq!(exported, 10);
-    assert_eq!(sample(&samples, "mononoke_stats_backend_series"), 10.0);
+    assert_eq!(exported, 8);
+    assert_eq!(sample(&samples, "mononoke_stats_backend_series"), 8.0);
     assert_eq!(
         sample(&samples, "mononoke_stats_backend_refused_stats_total"),
-        39_990.0
+        39_992.0
     );
 
     // A refused stat reads as absent, not as some other stat's value.
@@ -721,6 +722,17 @@ fn stats_past_the_limit_are_refused_and_forgotten() {
         SingletonCounterHandle::new(registry.clone(), "junk.9999.bytes.sum").get(),
         None
     );
+
+    // An error counter of a server is still exported, although it is first
+    // used after all of this.
+    manager
+        .create_timeseries("mononoke.lfs.request.failure_5xx", &[Rate, Sum], &[])
+        .add_value(7);
+    assert_eq!(
+        sample(&render(&registry), "mononoke_lfs_request_failure_5xx_total"),
+        7.0
+    );
+    assert_eq!(registry.series(), 9);
 
     // A stat that got in keeps working.
     manager.create_counter("junk.0.requests").increment_value(1);
@@ -784,6 +796,10 @@ fn repositories_cannot_use_up_the_room_of_other_stats() {
     manager
         .create_quantile_stat("mononoke.edenapi.request.trees_duration_ms", &[], &[], &[])
         .add_value(1);
+    // And so do stats of no particular family.
+    manager
+        .create_counter("mononoke.app.repos_built")
+        .increment_value(1);
     assert_eq!(registry.refused(), refused);
 
     let samples = render(&registry);
@@ -805,8 +821,8 @@ fn repositories_cannot_use_up_the_room_of_other_stats() {
         ),
         1.0
     );
-    assert_eq!(registry.series(), per_repo + 2 + 31);
-    assert_eq!(registry.kept_names(), kept + 3);
+    assert_eq!(registry.series(), per_repo + 2 + 31 + 1);
+    assert_eq!(registry.kept_names(), kept + 4);
 }
 
 #[mononoke::test]

@@ -37,7 +37,8 @@ pub struct OpsListenerArgs {
     pub metrics_bound_address_file: Option<PathBuf>,
 
     /// Most metric series (lines of /metrics) to export. Stats created past
-    /// this are not exported; per-repository series stop at half of it
+    /// this are not exported; per-repository series stop at half of it, and
+    /// a quarter is kept for request and storage stats
     #[clap(long, value_name = "COUNT", default_value_t = stats_prometheus::DEFAULT_MAX_SERIES)]
     pub metrics_max_series: usize,
 }

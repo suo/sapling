@@ -41,6 +41,29 @@ const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// may use only part of the limit: see [`Registry::set_max_series`].
 const DATA_LABELS: &[&str] = &["repo", "bookmark"];
 
+/// Prefixes of the stats that say whether requests and storage work: the
+/// request stats of the servers, the blobstore and SQL. Their names come
+/// from code and configuration, and part of the limit is kept for them.
+const RESERVED_PREFIXES: &[&str] = &[
+    "mononoke.edenapi.request.",
+    "mononoke.git.request.",
+    "mononoke.lfs.request.",
+    "mononoke.scs_server.",
+    "mononoke.blobstore.",
+    "mononoke.sql_telemetry.",
+];
+
+/// Which part of the limit a stat counts against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    /// One of [`RESERVED_PREFIXES`]: bounded by the limit only.
+    Reserved,
+    /// Carries one of [`DATA_LABELS`].
+    Data,
+    /// Everything else.
+    Other,
+}
+
 /// Negative values given to stats that are exported as counters.
 struct NegativeSamples {
     count: AtomicU64,
@@ -346,9 +369,11 @@ struct Inner {
     families: BTreeMap<Arc<str>, Family>,
     /// Sample names in use, so that no two families write the same one.
     claimed: HashSet<String>,
-    /// Series exported, and how many of them carry one of [`DATA_LABELS`].
+    /// Series exported; those in [`Pool::Data`]; those outside
+    /// [`Pool::Reserved`].
     series: usize,
     data_series: usize,
+    unreserved_series: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -569,9 +594,14 @@ impl Registry {
     ///
     /// A stat that would go past the limit is refused: it is not exported,
     /// what it is given is thrown away, it cannot be read back, and the
-    /// registry keeps nothing for it. Series with a `repo` or `bookmark`
-    /// label are refused from half of the limit, so that however many of
-    /// those there are, the other half stays free for everything else.
+    /// registry keeps nothing for it.
+    ///
+    /// Two kinds of stat are refused earlier, so that there is always room
+    /// for the request, blobstore and SQL stats of [`RESERVED_PREFIXES`],
+    /// error counters that are first used late included:
+    /// * series with a `repo` or `bookmark` label, at half of the limit;
+    /// * those and every stat outside the reserved families together, at
+    ///   three quarters of it.
     pub fn set_max_series(&self, max_series: usize) {
         self.shared.max_series.store(max_series, Ordering::Relaxed);
     }
@@ -671,14 +701,25 @@ impl Registry {
             .labels
             .iter()
             .any(|(name, _)| DATA_LABELS.contains(name));
+        let pool = if from_data {
+            Pool::Data
+        } else if RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| stat.starts_with(prefix))
+        {
+            Pool::Reserved
+        } else {
+            Pool::Other
+        };
 
         let mut inner = self.shared.inner.write().expect("poisoned lock");
         if let Some(cell) = inner.stats[stat_type].get(stat) {
             return Some(cell.clone());
         }
         let max = self.shared.max_series.load(Ordering::Relaxed);
-        let fits =
-            inner.series + cost <= max && (!from_data || inner.data_series + cost <= max - max / 2);
+        let fits = inner.series + cost <= max
+            && (pool != Pool::Data || inner.data_series + cost <= max - max / 2)
+            && (pool == Pool::Reserved || inner.unreserved_series + cost <= max - max / 4);
         if !fits {
             drop(inner);
             if self.shared.refused.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -728,8 +769,11 @@ impl Registry {
             .insert(Arc::new(resolved.labels), cell.clone());
         inner.stats[stat_type].insert(stat.to_string(), cell.clone());
         inner.series += cost;
-        if from_data {
+        if pool == Pool::Data {
             inner.data_series += cost;
+        }
+        if pool != Pool::Reserved {
+            inner.unreserved_series += cost;
         }
         self.shared.series.store(inner.series, Ordering::Relaxed);
         Some(cell)

@@ -404,4 +404,4 @@ tests:
           - exp_labels: {severity: warning, job: mononoke, instance: a}
             exp_annotations:
               summary: "Mononoke on a is not exporting some metrics"
-              description: "mononoke on a reached --metrics-max-series, or the half of it that per-repository series may use; stats created since are not exported. Look for a stat with unbounded names, or raise the limit."
+              description: "mononoke on a reached --metrics-max-series, or the part of it that its kind of stat may use; stats created since are not exported. Look for a stat with unbounded names, or raise the limit."
