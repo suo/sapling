@@ -128,6 +128,22 @@ if len(policies) != 3 or any("0.0.0.0/0" in p or "cidr: 10.10.0.0/20" not in p f
 print("gke-private: 3 internal load balancers on reserved addresses, no Ingress, TLS at the servers")
 PYTHON
 
+# The alert rules take the kind the cluster's monitoring has: Rules of
+# Google's managed Prometheus on GKE, a PrometheusRule elsewhere.
+alerts="$here/../../observability/prometheus/alerts.yml"
+if [ -f "$alerts" ]; then
+    rules_kind() {
+        # shellcheck disable=SC2086
+        helm template mononoke "$chart" --namespace mononoke $example "$@" \
+            --set-file metrics.rules.content="$alerts" --show-only templates/monitoring.yaml |
+            awk '/^kind:/ {printf "%s ", $2}'
+    }
+    kinds="$(rules_kind -f "$out/gke.bundle.json" -f "$values/gke.yaml" -f "$values/example-terraform-gke.json")"
+    kinds="$kinds$(rules_kind -f "$out/eks.bundle.json" -f "$values/eks.yaml" -f "$values/example-terraform-eks.json")"
+    [ "$kinds" = "Rules PrometheusRule " ] || { echo "alert rules render as: $kinds" >&2; exit 1; }
+    echo "alert rules: Rules of managed Prometheus on GKE, a PrometheusRule on EKS"
+fi
+
 # What the chart must refuse, each with the words its message must have.
 gke="-f $out/gke.bundle.json -f $values/gke.yaml -f $values/example-terraform-gke.json"
 network="-f $out/gke.bundle.json -f $values/gke.yaml -f $values/example-terraform-gke-network.json"

@@ -842,7 +842,12 @@ repositories on six pods).
   ```
 
   The alert rules select scrape jobs named `mononoke...`, which is what the
-  PodMonitor produces.
+  PodMonitor and the `PodMonitoring` produce. The rules become a
+  `PrometheusRule` of the Prometheus operator, or, with `values/gke.yaml`,
+  a `Rules` object that Google's managed Prometheus evaluates. Where the
+  alerts go is yours to configure (on GKE, the `OperatorConfig` in
+  `gmp-public`). The dashboard is a ConfigMap for a Grafana sidecar, which
+  a GKE cluster does not have: import the file into your Grafana instead.
 - Health: liveness is `GET /healthz` and readiness `GET /readyz` on the same
   port. `/readyz` turns 503 the moment a server is told to stop, while it
   still serves for its grace period. A server that cannot check tokens any

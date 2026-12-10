@@ -360,10 +360,13 @@ metrics:
     enabled: false
     interval: 30s
     labels: {}
-  # The tree's alert rules as a PrometheusRule:
+  # The tree's alert rules:
   #   --set-file metrics.rules.content=eden/mononoke/observability/prometheus/alerts.yml
+  # kind: PrometheusRule, for the Prometheus operator, or Rules, for Google
+  # Cloud Managed Service for Prometheus (values/gke.yaml).
   rules:
     content: ""
+    kind: PrometheusRule
     labels: {}
   # The tree's Grafana dashboard as a ConfigMap, with the label a Grafana
   # sidecar looks for:

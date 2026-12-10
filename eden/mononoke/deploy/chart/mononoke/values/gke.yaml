@@ -31,6 +31,12 @@ migrations:
   # database_admin_password_command. The servers' user is made with them.
   secretName: mononoke-database-admin
 
+metrics:
+  # Managed Prometheus has its own kind for alert rules, and no
+  # PrometheusRule.
+  rules:
+    kind: Rules
+
 networkPolicy:
   # Managed Prometheus scrapes from its own namespace, named differently on
   # Autopilot clusters.
