@@ -29,18 +29,28 @@ import argparse
 import asyncio
 import sys
 
-# Runs in the pod: joins stdin and stdout to one TCP connection.
+# Runs in the pod: joins stdin and stdout to one TCP connection. It must not
+# sit on data that its peer does not take (a server pod that was killed says
+# nothing): an exec whose stdin is not read holds up every other exec and
+# log stream that the control plane carries over the same tunnel to the node.
+# So a peer that acknowledges nothing for 20 seconds, or is gone, ends the
+# relay.
 IN_POD = """
-import os, socket, sys, threading
+import os, socket, struct, sys, threading
 s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=30)
 s.settimeout(None)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 20000)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 20, 0))
+s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+for option, value in ((socket.TCP_KEEPIDLE, 30), (socket.TCP_KEEPINTVL, 10), (socket.TCP_KEEPCNT, 3)):
+    s.setsockopt(socket.IPPROTO_TCP, option, value)
 def up():
     try:
         while data := os.read(0, 65536):
             s.sendall(data)
         s.shutdown(socket.SHUT_WR)
     except OSError:
-        pass
+        os._exit(1)
 threading.Thread(target=up, daemon=True).start()
 try:
     while data := s.recv(65536):
@@ -56,8 +66,9 @@ async def copy(reader, writer):
     try:
         while data := await reader.read(65536):
             writer.write(data)
-            await writer.drain()
-    except (ConnectionError, OSError):
+            # A receiver that takes nothing for a minute is given up on.
+            await asyncio.wait_for(writer.drain(), 60)
+    except (ConnectionError, OSError, asyncio.TimeoutError):
         pass
     finally:
         try:
@@ -81,15 +92,27 @@ async def through_exec(args, target, reader, writer):
         if text and args.verbose:
             print(f"{host}:{port}: {text[-300:]}", file=sys.stderr, flush=True)
 
+    said = asyncio.create_task(errors())
     up = asyncio.create_task(copy(reader, proc.stdin))
-    await asyncio.gather(copy(proc.stdout, writer), errors())
+    down = asyncio.create_task(copy(proc.stdout, writer))
+    done, _ = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
+    if down not in done:
+        # The client has sent all it will; the answer may still be coming.
+        await asyncio.wait({down}, timeout=120)
     up.cancel()
+    down.cancel()
+    # Never leave an exec behind: one that nobody reads holds up others.
     if proc.returncode is None:
         try:
             proc.kill()
         except ProcessLookupError:
             pass
     await proc.wait()
+    await said
+    try:
+        writer.close()
+    except Exception:
+        pass
 
 
 async def direct(target, reader, writer):

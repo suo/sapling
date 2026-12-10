@@ -628,6 +628,25 @@ its scenarios, `resilience.push.connection-lost`, puts a proxy of the
 harness's own between a client and the servers. That proxy runs on the
 host: it needs the names and port 443 there.
 
+The tunnel is for a handful of clients. Every exec, log stream and
+port-forward for a node shares the control plane's one tunnel to that
+node:
+
+- Of a dozen connections opened at the same moment, some are not
+  connected within a minute. The harness's scenarios with many clients at
+  once (`resilience.concurrent-push`, `resilience.clone-during-rolling-restart`)
+  fail for that reason alone.
+- A stream whose far end stops taking data holds up all the others to
+  that node. A server pod killed in the middle of an upload is such a far
+  end: `kube-tunnel.py` gives up on it after 20 seconds, and until then
+  other connections through the tunnel, and other `kubectl exec` and
+  `kubectl logs` calls, can time out. Before it gave up, they went on
+  timing out until the `konnectivity-agent` pod of the node was deleted
+  and replaced.
+
+Tests that kill servers, restart them or run many clients belong in a pod
+of the cluster.
+
 What the tunnel does not exercise:
 
 - the load balancers: their forwarding rules and health checks, and the
