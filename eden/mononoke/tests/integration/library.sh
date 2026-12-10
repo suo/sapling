@@ -6,6 +6,10 @@
 
 # Library routines and initial setup for Mononoke-related tests.
 
+# This redirects in-memory SQLite stores in Rust unit tests to MySQL. It must
+# not reach the binaries, which use such stores for scratch data.
+unset MONONOKE_TEST_MYSQL_SCHEMA_DIR
+
 # This runs the Python version of functions on debugruntest. It's also
 # capable of importing the env vars that would be modified if the function
 # was written in Bash.
@@ -1958,6 +1962,27 @@ function repo_import() {
 }
 
 function sqlite3() {
+  # With the metadata in MySQL (see oss_mysql_db_config in the test harness),
+  # SQL meant for the metadata file goes there. Status 3 means its tables are
+  # not metadata (the ephemeral store, the async request queue): those are
+  # still in the file.
+  if [ -n "$MONONOKE_TEST_MYSQL_HOST" ] && [ -n "$MONONOKE_TEST_MYSQL_SQL" ] \
+    && [ "$1" = "$TESTTMP/monsql/sqlite_dbs" ]; then
+    local db="$MONONOKE_TEST_MYSQL_DATABASE" sql rv
+    if [ -z "$db" ]; then
+      db="mononoke_test_$(printf %s "$TESTTMP" | sha1sum | cut -c1-16)"
+    fi
+    if [ $# -gt 1 ]; then sql="$2"; else sql="$(cat)"; fi
+    # Another database has an unrelated `bookmarks` table.
+    # shellcheck disable=SC2086
+    $MONONOKE_TEST_MYSQL_SQL "${MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE:-${db}_bookmarks}" "$db" --sql "$sql"
+    rv=$?
+    if [ $rv -ne 3 ]; then
+      return $rv
+    fi
+    command sqlite3 -cmd '.timeout 1000' "$1" "$sql"
+    return $?
+  fi
   # Set a longer timeout so that we don't break if Mononoke currently has a
   # handle on the DB.
   command sqlite3 -cmd '.timeout 1000' "$@"

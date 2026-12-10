@@ -3,9 +3,12 @@
 # This software may be used and distributed according to the terms of the
 # GNU General Public License version 2.
 
+import hashlib
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import time
 import tomllib
@@ -252,6 +255,18 @@ def setupmatching(t: TestTmp):
     ]
 
 
+OSS_MYSQL_ENVS = [
+    "MONONOKE_TEST_MYSQL_HOST",
+    "MONONOKE_TEST_MYSQL_PORT",
+    "MONONOKE_TEST_MYSQL_USER_SECRET",
+    "MONONOKE_TEST_MYSQL_PASSWORD_SECRET",
+    "MONONOKE_TEST_MYSQL_DATABASE",
+    "MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE",
+    "MONONOKE_TEST_MYSQL_MIGRATE",
+    "MONONOKE_TEST_MYSQL_SQL",
+]
+
+
 def pipedown_envvars(t: TestTmp):
     # These env vars are set up at the TARGET level, and need to be piped down
     # to be used later on various places in Mononoke .t tests
@@ -269,6 +284,13 @@ def pipedown_envvars(t: TestTmp):
     for m in monoenvs:
         if em := os.environ.get(m):
             t.setenv(m, em)
+    # Metadata in a stock MySQL server: see `oss_mysql_db_config`.
+    for name, value in os.environ.items():
+        if name in OSS_MYSQL_ENVS or name.startswith("MONONOKE_MYSQL_"):
+            t.setenv(name, value)
+    # This one redirects in-memory SQLite stores in Rust unit tests. It must
+    # not reach the binaries, which use such stores for scratch data.
+    t.setenv("MONONOKE_TEST_MYSQL_SCHEMA_DIR", "")
 
 
 def setupfuncs(t: TestTmp):
@@ -294,6 +316,10 @@ def setupfuncs(t: TestTmp):
     t.command(blobstore_db_config)
     t.command(setup_environment_variables)
     t.command(render_mononoke_config)
+    if os.environ.get("MONONOKE_TEST_MYSQL_HOST") and os.environ.get(
+        "MONONOKE_TEST_MYSQL_SQL"
+    ):
+        t.command(sqlite3)
 
 
 def mononoke(args: List[str], stderr: BinaryIO, fs: ShellFS, env: Env) -> int:
@@ -1840,6 +1866,127 @@ local_db_path = "{test_tmp}/monsql"
 """
 
 
+def oss_mysql_databases(env: Env) -> tuple[str, str]:
+    """The test's MySQL databases: the one of the `bookmarks` config key last.
+
+    library.sh derives the same default names.
+    """
+    database = env.getenv("MONONOKE_TEST_MYSQL_DATABASE")
+    if not database:
+        digest = hashlib.sha1(env.getenv("TESTTMP", "").encode()).hexdigest()[:16]
+        database = f"mononoke_test_{digest}"
+    bookmarks_database = env.getenv(
+        "MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE", f"{database}_bookmarks"
+    )
+    return database, bookmarks_database
+
+
+def sqlite3(
+    args: List[str], stdin: BinaryIO, stdout: BinaryIO, stderr: BinaryIO, env: Env
+) -> int:
+    """`sqlite3`, with SQL for the metadata file sent to MySQL (run_sql.py)."""
+    procenv = env.getexportedenv()
+    path = os.pathsep.join([procenv.get("PATH", ""), os.environ.get("PATH", "")])
+    real = [shutil.which("sqlite3", path=path) or "sqlite3", *args]
+    sql = stdin.read()
+
+    def run(cmd: List[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            cmd, input=sql, capture_output=True, env=procenv, cwd=env.fs.cwd()
+        )
+
+    metadata = os.path.join(env.getenv("TESTTMP", ""), "monsql", "sqlite_dbs")
+    if args and args[0] == metadata:
+        cmd = shlex.split(env.getenv("MONONOKE_TEST_MYSQL_SQL"))
+        # Another database has an unrelated `bookmarks` table.
+        cmd += reversed(oss_mysql_databases(env))
+        if len(args) > 1:
+            cmd += ["--sql", args[1]]
+        proc = run(cmd)
+        if proc.returncode == 3:
+            # Tables that are not metadata (the ephemeral store, the async
+            # request queue) are still in the file.
+            proc = run(real)
+    else:
+        proc = run(real)
+    stdout.write(proc.stdout)
+    stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def oss_mysql_db_config(blobstore_name: str, stderr: BinaryIO, env: Env) -> str:
+    """Metadata config for a stock MySQL server, selected by the environment.
+
+    MONONOKE_TEST_MYSQL_HOST            server to use; this enables the config
+    MONONOKE_TEST_MYSQL_PORT            default 3306
+    MONONOKE_TEST_MYSQL_USER_SECRET     file:///path reference to the user name
+    MONONOKE_TEST_MYSQL_PASSWORD_SECRET file:///path reference to the password
+    MONONOKE_TEST_MYSQL_DATABASE        database for everything but bookmarks;
+                                        default: a name derived from $TESTTMP
+    MONONOKE_TEST_MYSQL_BOOKMARKS_DATABASE
+                                        database of the `bookmarks` config key;
+                                        default: <database>_bookmarks
+    MONONOKE_TEST_MYSQL_MIGRATE         command line of migrate.py with its
+                                        connection options; when set, it is run
+                                        to create both databases and apply the
+                                        schema, so that each test gets its own
+    MONONOKE_TEST_MYSQL_SQL             command line of run_sql.py with its
+                                        connection options; when set, tests'
+                                        `sqlite3 $TESTTMP/monsql/sqlite_dbs`
+                                        calls run against MySQL instead
+    """
+    host = env.getenv("MONONOKE_TEST_MYSQL_HOST")
+    port = env.getenv("MONONOKE_TEST_MYSQL_PORT", "3306")
+    user_secret = env.getenv("MONONOKE_TEST_MYSQL_USER_SECRET")
+    password_secret = env.getenv("MONONOKE_TEST_MYSQL_PASSWORD_SECRET")
+    if not user_secret or not password_secret:
+        stderr.write(
+            b"Error: MONONOKE_TEST_MYSQL_USER_SECRET and MONONOKE_TEST_MYSQL_PASSWORD_SECRET"
+            b" must be set with MONONOKE_TEST_MYSQL_HOST\n"
+        )
+        return ""
+
+    database, bookmarks_database = oss_mysql_databases(env)
+
+    migrate = env.getenv("MONONOKE_TEST_MYSQL_MIGRATE")
+    # Once per test: configs are rendered several times.
+    migrated = os.path.join(env.getenv("TESTTMP", ""), f".{database}.migrated")
+    if migrate and not os.path.exists(migrated):
+        groups = [
+            "production",
+            "commit_graph",
+            "bonsai_hg_mapping",
+            "commit_derived_data_mapping",
+        ]
+        cmd = shlex.split(migrate) + ["apply", "--create-databases"]
+        cmd += [f"{group}={database}" for group in groups]
+        cmd.append(f"bookmarks={bookmarks_database}")
+        result = subprocess.run(cmd, capture_output=True)
+        if result.returncode != 0:
+            stderr.write(b"Error: applying the MySQL schema failed:\n")
+            stderr.write(result.stdout + result.stderr)
+            return ""
+        open(migrated, "w").close()
+
+    def db(name: str) -> str:
+        return (
+            f'{{ host = "{host}", port = {port}, database = "{name}", '
+            f'user_secret = "{user_secret}", password_secret = "{password_secret}" }}'
+        )
+
+    return f"""[{blobstore_name}.metadata.oss_remote]
+primary = {db(database)}
+production = {db(database)}
+commit_graph = {db(database)}
+bonsai_hg_mapping = {db(database)}
+filenodes = {db(database)}
+mutation = {db(database)}
+sparse_profiles = {db(database)}
+derived_data_mapping = {db(database)}
+bookmarks = {db(bookmarks_database)}
+"""
+
+
 def db_config(args: List[str], stderr: BinaryIO, env: Env) -> str:
     if len(args) < 1:
         stderr.write(b"Error: No blobstore name provided to db_config\n")
@@ -1860,6 +2007,8 @@ restricted_paths = {{ db_address = "{db_shard_name}" }}
 repo_manifest_mapping = {{ db_address = "{db_shard_name}" }}
 derived_data_mapping = {{ unsharded = {{ db_address = "{db_shard_name}" }} }}
 """
+    elif env.getenv("MONONOKE_TEST_MYSQL_HOST"):
+        return oss_mysql_db_config(blobstore_name, stderr, env)
     else:
         return f"""[{blobstore_name}.metadata.local]
 local_db_path = "{test_tmp}/monsql"

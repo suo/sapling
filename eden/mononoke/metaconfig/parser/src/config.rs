@@ -969,6 +969,8 @@ mod test {
     use metaconfig_types::MetadataLoggerConfig;
     use metaconfig_types::MultiplexId;
     use metaconfig_types::MultiplexedStoreType;
+    use metaconfig_types::OssRemoteDatabaseConfig;
+    use metaconfig_types::OssRemoteMetadataDatabaseConfig;
     use metaconfig_types::P4ServerConfig;
     use metaconfig_types::P4SourceConfig;
     use metaconfig_types::PushParams;
@@ -2530,6 +2532,66 @@ mod test {
             "Got: {:#?}\nWant: {:#?}",
             &res.repos, expected
         )
+    }
+
+    #[mononoke::test]
+    fn test_oss_remote_storage() {
+        // The shape the integration test harness writes for a stock MySQL server.
+        const STORAGE: &str = r#"
+        [mysql_store.metadata.oss_remote]
+        primary = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        filenodes = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        mutation = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        sparse_profiles = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        derived_data_mapping = { host = "db.example", port = 3306, database = "mononoke", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+        bookmarks = { host = "db.example", port = 3306, database = "mononoke_bookmarks", user_secret = "file:///secrets/user", password_secret = "file:///secrets/password" }
+
+        [mysql_store.blobstore.blob_files]
+        path = "/tmp/foo"
+
+        [mysql_store.mutable_blobstore.blob_files]
+        path = "/tmp/foo"
+        "#;
+
+        const REPO: &str = r#"
+        storage_config = "mysql_store"
+        "#;
+
+        const REPO_DEF: &str = r#"
+            repo_id = 123
+            repo_config = "test"
+            repo_name = "test"
+        "#;
+
+        let paths = btreemap! {
+            "common/storage.toml" => STORAGE,
+            "repos/test/server.toml" => REPO,
+            "repo_definitions/test/server.toml" => REPO_DEF,
+        };
+        let res = load_test_configs(&paths).expect("Read configs failed");
+
+        let db = |database: &str| OssRemoteDatabaseConfig {
+            host: "db.example".into(),
+            port: 3306,
+            database: database.into(),
+            user_secret: "file:///secrets/user".into(),
+            password_secret: "file:///secrets/password".into(),
+        };
+        assert_eq!(
+            res.repos["test"].config.storage_config.metadata,
+            MetadataDatabaseConfig::OssRemote(OssRemoteMetadataDatabaseConfig {
+                production: db("mononoke"),
+                commit_graph: db("mononoke"),
+                bookmarks: db("mononoke_bookmarks"),
+                bonsai_hg_mapping: db("mononoke"),
+                filenodes: db("mononoke"),
+                mutation: db("mononoke"),
+                sparse_profiles: db("mononoke"),
+                bonsai_blob_mapping: None,
+                deletion_log: None,
+                commit_derived_data_mapping: Some(db("mononoke")),
+            })
+        );
     }
 
     #[mononoke::test]
