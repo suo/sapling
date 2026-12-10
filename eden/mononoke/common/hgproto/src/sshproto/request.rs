@@ -438,7 +438,8 @@ pub fn parse_request(buf: &mut BytesMut) -> Result<Option<Request>> {
         }
         Err(Err::Incomplete(_)) => Ok(None),
         Err(Err::Error(err) | Err::Failure(err)) => {
-            println!("parse_request parsing error: {err:?}");
+            // Not to stdout: servers may write request samples there.
+            tracing::warn!("parse_request parsing error: {err:?}");
             bail!(errors::HgProtoError::CommandParse(
                 String::from_utf8_lossy(buf.as_ref()).into_owned(),
             ));
