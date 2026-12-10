@@ -39,7 +39,8 @@ mod pack_utils;
 
 #[derive(Parser)]
 #[clap(
-    about = "Given a set of blob names on stdin, replace them with a packed version that takes less space"
+    about = "Given a set of blob names on stdin, replace them with a packed version that takes less space",
+    long_about = "Given a set of blob names on stdin, replace them with a packed version that takes less space.\n\nA pack is stored once and linked to from every key packed into it. An object_store blobstore has no links, so it cannot be packed and is refused."
 )]
 struct MononokePackerArgs {
     #[clap(long, help = "zstd compression level to use")]
@@ -102,7 +103,26 @@ fn get_blobconfig(
         }
     };
 
+    refuse_object_store(&blob_config)?;
     Ok(blob_config)
+}
+
+/// A pack is stored once and linked to from each key packed into it. An
+/// object store copies instead of linking, so every key would end up with a
+/// full copy of its pack.
+fn refuse_object_store(blob_config: &BlobConfig) -> Result<()> {
+    match blob_config {
+        BlobConfig::ObjectStore { .. } => bail!(
+            "an object_store blobstore cannot be packed: it has no links, so each packed key would hold a full copy of its pack"
+        ),
+        BlobConfig::Pack { blobconfig, .. } | BlobConfig::Logging { blobconfig, .. } => {
+            refuse_object_store(blobconfig)
+        }
+        BlobConfig::MultiplexedWal { blobstores, .. } => blobstores
+            .iter()
+            .try_for_each(|(_, _, blobconfig)| refuse_object_store(blobconfig)),
+        _ => Ok(()),
+    }
 }
 
 fn extract_repo_name_from_filename(filename: &str) -> &str {
@@ -252,6 +272,12 @@ fn main(fb: FacebookInit) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
+    use metaconfig_types::LocalDatabaseConfig;
+    use metaconfig_types::MultiplexId;
+    use metaconfig_types::MultiplexedStoreType;
+    use metaconfig_types::ShardedDatabaseConfig;
     use mononoke_macros::mononoke;
 
     use super::*;
@@ -265,6 +291,62 @@ mod tests {
         repo_name = extract_repo_name_from_filename(filename);
         assert_eq!(repo_name, "repo-hg-nolfs");
         Ok(())
+    }
+
+    fn object_store() -> BlobConfig {
+        BlobConfig::ObjectStore {
+            url: "memory://packer".to_string(),
+            endpoint: None,
+            region: None,
+            anonymous: false,
+            num_concurrent_operations: None,
+            request_timeout: None,
+            max_retries: None,
+        }
+    }
+
+    fn files() -> BlobConfig {
+        BlobConfig::Files {
+            path: PathBuf::from("/tmp/blobs"),
+        }
+    }
+
+    #[mononoke::test]
+    fn test_object_store_blobstores_are_refused() {
+        let packed = BlobConfig::Pack {
+            blobconfig: Box::new(object_store()),
+            pack_config: None,
+        };
+        for config in [object_store(), packed] {
+            let error = get_blobconfig(config, None).unwrap_err();
+            assert!(error.to_string().contains("cannot be packed"), "{error}");
+        }
+        assert!(get_blobconfig(files(), None).is_ok());
+    }
+
+    #[mononoke::test]
+    fn test_only_the_chosen_multiplex_component_is_checked() {
+        let multiplex = || BlobConfig::MultiplexedWal {
+            multiplex_id: MultiplexId::new(1),
+            blobstores: vec![
+                (BlobstoreId::new(0), MultiplexedStoreType::Normal, files()),
+                (
+                    BlobstoreId::new(1),
+                    MultiplexedStoreType::Normal,
+                    object_store(),
+                ),
+            ],
+            write_quorum: 1,
+            queue_db: ShardedDatabaseConfig::Local(LocalDatabaseConfig {
+                path: PathBuf::from("/tmp/queue"),
+            }),
+            inner_blobstores_scuba_table: None,
+            multiplex_scuba_table: None,
+            scuba_sample_rate: NonZeroU64::new(1).unwrap(),
+        };
+        assert!(get_blobconfig(multiplex(), Some(0)).is_ok());
+        assert!(get_blobconfig(multiplex(), Some(1)).is_err());
+        assert!(get_blobconfig(multiplex(), None).is_err());
     }
 
     #[mononoke::test]
