@@ -163,6 +163,7 @@ strum = { version = "0.28.0", features = ["derive"] }
 synced_commit_mapping = { version = "0.1.0", path = "../../features/commit_rewriting/synced_commit_mapping" }
 thiserror = "2.0.21"
 time_measuring = { version = "0.1.0", path = "../../common/time_measuring" }
+token_auth = { version = "0.1.0", path = "../../common/token_auth" }
 tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
 tokio-stream = { version = "0.1.19", features = ["fs", "io-util", "net", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["full"] }
@@ -178,6 +179,7 @@ fixtures = { version = "0.1.0", path = "../../tests/fixtures" }
 justknobs_ext = { version = "0.1.0", path = "../../common/rust/justknobs_ext" }
 memblob = { version = "0.1.0", path = "../../blobstore/memblob" }
 request_context_ext = { version = "0.1.0", path = "../../common/rust/request_context_ext" }
+tempfile = "3.27.0"
 test_repo_factory = { version = "0.1.0", path = "../../repo_factory/test_repo_factory" }
 tests_utils = { version = "0.1.0", path = "../../tests/utils" }
 tracing-subscriber = { version = "0.3.23", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }

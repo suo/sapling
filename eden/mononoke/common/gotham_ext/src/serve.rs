@@ -21,6 +21,8 @@ use hyper_util::service::TowerToHyperService;
 use mononoke_macros::mononoke;
 use openssl::ssl::Ssl;
 use openssl::ssl::SslAcceptor;
+use openssl::ssl::SslAcceptorBuilder;
+use openssl::ssl::SslVerifyMode;
 use quiet_stream::QuietShutdownStream;
 use tokio::net::TcpListener;
 use tokio_openssl::SslStream;
@@ -32,6 +34,12 @@ use crate::socket_data::TlsSocketData;
 
 #[derive(gotham_derive::StateData, Clone)]
 struct Empty {}
+
+/// Makes a TLS acceptor stop asking clients for a certificate. The server
+/// still presents its own, and connections carry no client identity.
+pub fn disable_client_certificates(acceptor: &mut SslAcceptorBuilder) {
+    acceptor.set_verify(SslVerifyMode::NONE);
+}
 
 pub async fn https<H>(
     listener: TcpListener,

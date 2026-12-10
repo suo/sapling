@@ -120,8 +120,14 @@ impl MononokeIdentitySetExt for MononokeIdentitySet {
         None
     }
 
+    /// The name of the set's `USER` identity. A set with several has no
+    /// single user, so has no user name.
     fn username(&self) -> Option<&str> {
-        None
+        let mut users = self.iter().filter(|identity| identity.is_of_type("USER"));
+        match (users.next(), users.next()) {
+            (Some(user), None) => Some(user.id_data()),
+            _ => None,
+        }
     }
 
     fn crewmate(&self) -> Option<&str> {
@@ -150,5 +156,36 @@ impl MononokeIdentitySetExt for MononokeIdentitySet {
 
     fn identity_type_filtered_concat(&self, _id_type: &str) -> Option<String> {
         None
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use mononoke_macros::mononoke;
+
+    use super::*;
+
+    fn identities(ids: &[&str]) -> MononokeIdentitySet {
+        ids.iter()
+            .map(|id| id.parse::<MononokeIdentity>().expect("TYPE:data"))
+            .collect()
+    }
+
+    #[mononoke::test]
+    fn username_is_the_user_identity() {
+        assert_eq!(
+            identities(&["GROUP:eng", "USER:alice", "X509_SUBJECT_NAME:CN=alice"]).username(),
+            Some("alice")
+        );
+    }
+
+    #[mononoke::test]
+    fn username_needs_exactly_one_user() {
+        assert_eq!(identities(&[]).username(), None);
+        assert_eq!(
+            identities(&["GROUP:eng", "X509_SUBJECT_NAME:CN=alice"]).username(),
+            None
+        );
+        assert_eq!(identities(&["USER:alice", "USER:bob"]).username(), None);
     }
 }

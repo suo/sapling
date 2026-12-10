@@ -677,16 +677,25 @@ fn parse_access_checker_verifier(acl_args: &AclArgs) -> Result<infrasec_authoriz
     })
 }
 
+/// How long an edit to the ACL file takes to apply.
+#[cfg(not(fbcode_build))]
+const ACL_FILE_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+
 #[cfg(not(fbcode_build))]
 fn create_acl_provider(
     fb: FacebookInit,
     acl_args: &AclArgs,
-    _runtime: &Runtime,
+    runtime: &Runtime,
     _lazy_acl_provider: bool,
 ) -> Result<Arc<dyn AclProvider>> {
     if let Some(acl_file) = &acl_args.acl_file {
-        return InternalAclProvider::from_file(acl_file)
-            .with_context(|| format!("Failed to load ACLs from '{}'", acl_file.to_string_lossy()));
+        let (acl_provider, reloader) = InternalAclProvider::from_file_with_reloader(acl_file)
+            .with_context(|| {
+                format!("Failed to load ACLs from '{}'", acl_file.to_string_lossy())
+            })?;
+        // Edits to the file apply while the process runs.
+        runtime.spawn(reloader.reload_periodically(ACL_FILE_RELOAD_INTERVAL));
+        return Ok(acl_provider);
     }
     DefaultAclProvider::new(fb).context("Failed to create DefaultAclProvider")
 }

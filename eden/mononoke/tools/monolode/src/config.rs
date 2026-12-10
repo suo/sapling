@@ -175,7 +175,6 @@ fn proxy_identity() -> RawAllowlistIdentity {
 fn common_config(deployment_dir: &Path) -> RawCommonConfig {
     let data = deployment_dir.join("data");
     RawCommonConfig {
-        enable_http_control_api: Some(true),
         redaction_config: Some(RawRedactionConfig {
             blobstore: "repodata".to_owned(),
             redaction_sets_location: "scm/mononoke/redaction/redaction_sets".to_owned(),

@@ -41,6 +41,7 @@ pub use membership::BoxMembershipChecker;
 pub use membership::MemberAllowlist;
 pub use membership::MembershipChecker;
 pub use membership::NeverMember;
+pub use provider::AclFileStatus;
 pub use provider::AclProvider;
 
 #[cfg(not(fbcode_build))]

@@ -90,6 +90,7 @@ struct LfsServerContextInner {
     server_hostname: Arc<String>,
     bandwidth: Option<i64>,
     compression_sniff_enabled: bool,
+    always_enforce_acl_check: bool,
 }
 
 #[derive(Clone, StateData)]
@@ -139,12 +140,23 @@ impl LfsServerContext {
             server_hostname,
             bandwidth,
             compression_sniff_enabled,
+            always_enforce_acl_check: false,
         };
 
         Ok(LfsServerContext {
             inner: Arc::new(Mutex::new(inner)),
             will_exit,
         })
+    }
+
+    /// Enforce the ACL of every repo, whatever the live config and the
+    /// repos' configs say.
+    pub fn with_acl_check_always_enforced(self, always_enforce_acl_check: bool) -> Self {
+        self.inner
+            .lock()
+            .expect("poisoned lock")
+            .always_enforce_acl_check = always_enforce_acl_check;
+        self
     }
 
     pub async fn request(
@@ -165,6 +177,7 @@ impl LfsServerContext {
             server_hostname,
             bandwidth,
             compression_sniff_enabled,
+            always_enforce_acl_check,
         ) = {
             let inner = self.inner.lock().expect("poisoned lock");
 
@@ -179,6 +192,7 @@ impl LfsServerContext {
                     inner.server_hostname.clone(),
                     inner.bandwidth,
                     inner.compression_sniff_enabled,
+                    inner.always_enforce_acl_check,
                 ),
                 None => {
                     return Err(LfsServerContextError::RepositoryDoesNotExist(repository));
@@ -186,8 +200,11 @@ impl LfsServerContext {
             }
         };
 
-        let enforce_acl_check =
-            repo.repo_config().enforce_lfs_acl_check && config.enforce_acl_check();
+        let enforce_acl_check = acl_check_enforced(
+            always_enforce_acl_check,
+            repo.repo_config().enforce_lfs_acl_check,
+            &config,
+        );
 
         acl_check(&ctx, &repo, enforce_acl_check, method).await?;
 
@@ -246,6 +263,13 @@ pub fn get_bandwidth() -> Option<i64> {
 pub fn get_bandwidth() -> Option<i64> {
     info!("Could not determine network speed");
     None
+}
+
+/// Whether a repo's ACL is enforced: on every repo when the server was
+/// started that way, otherwise where both the live config and the repo's
+/// config ask for it.
+fn acl_check_enforced(always: bool, repo_enforces: bool, config: &ServerConfig) -> bool {
+    always || (repo_enforces && config.enforce_acl_check())
 }
 
 async fn acl_check(
@@ -1060,6 +1084,52 @@ mod test {
         acl_check(&ctx, &repo, false, LfsMethod::Download).await?;
         acl_check(&ctx, &repo, false, LfsMethod::Upload).await?;
 
+        Ok(())
+    }
+
+    #[mononoke::test]
+    fn test_acl_check_enforced() {
+        let off = ServerConfig::default();
+        let mut on = ServerConfig::default();
+        on.raw_server_config.enforce_acl_check = true;
+
+        assert!(!acl_check_enforced(false, false, &off));
+        assert!(!acl_check_enforced(false, true, &off));
+        assert!(!acl_check_enforced(false, false, &on));
+        assert!(acl_check_enforced(false, true, &on));
+        for repo_enforces in [false, true] {
+            for config in [&off, &on] {
+                assert!(
+                    acl_check_enforced(true, repo_enforces, config),
+                    "a server started to enforce ACLs does so on every repo"
+                );
+            }
+        }
+    }
+
+    #[mononoke::fbinit_test]
+    async fn test_acl_check_enforced_denies(fb: FacebookInit) -> Result<(), Error> {
+        let mut aclchecker = MockRepoPermissionChecker::new();
+        aclchecker
+            .expect_check_if_read_access_allowed()
+            .return_const(false);
+        aclchecker
+            .expect_check_if_draft_access_allowed_with_tunable_enforcement()
+            .return_const(false);
+
+        let repo: Repo = test_repo_factory::TestRepoFactory::new(fb)?
+            .with_permission_checker(Arc::new(aclchecker))
+            .build()
+            .await?;
+
+        let ctx = CoreContext::test_mock(fb);
+        for method in [LfsMethod::Batch, LfsMethod::Download, LfsMethod::Upload] {
+            acl_check(&ctx, &repo, false, method).await?;
+            assert!(matches!(
+                acl_check(&ctx, &repo, true, method).await,
+                Err(LfsServerContextError::Forbidden)
+            ));
+        }
         Ok(())
     }
 

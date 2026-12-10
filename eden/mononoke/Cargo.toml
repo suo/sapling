@@ -129,6 +129,7 @@ members = [
   "common/thrift_convert/tests/if/services",
   "common/time_measuring",
   "common/time_window_counter",
+  "common/token_auth",
   "common/topo_sort",
   "common/type_map",
   "common/uniqueheap",
