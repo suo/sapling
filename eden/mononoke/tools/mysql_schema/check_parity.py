@@ -16,6 +16,11 @@ schema in scratch databases on a MySQL server, then fails if:
   * a SQLite index is not covered by a MySQL index with the same leading columns;
   * a column is nullable, has a default, or is of a different kind
     (integer / string / time) on one side only;
+  * a string column is shorter or longer than SQLite declares it, or an
+    integer column is narrower or of the other signedness;
+  * a character column is not utf8mb4_0900_bin, which compares the way SQLite
+    does (case-sensitive, no padding);
+  * a key covers only a prefix of a column;
   * a table has rows after creation (seed data) that differ;
   * applying the migrations of a database does not give the schema of its
     mysql-*.sql files.
@@ -49,10 +54,32 @@ def type_kind(decl):
     return f"unknown({decl})"
 
 
+COLLATION = "utf8mb4_0900_bin"
+INTEGER_BYTES = {"TINYINT": 1, "BOOL": 1, "BOOLEAN": 1, "BIT": 1, "SMALLINT": 2, "MEDIUMINT": 3, "BIGINT": 8}
+# What MySQL's types without a declared length can hold.
+UNBOUNDED = {"tinytext": 255, "tinyblob": 255, "text": 65535, "blob": 65535}
+
+
+def integer_width(decl):
+    """(bytes, unsigned) of an integer type as declared on either side."""
+    decl = decl.upper()
+    size = next((n for word, n in INTEGER_BYTES.items() if re.search(rf"\b{word}\b", decl)), 4)
+    return size, "UNSIGNED" in decl
+
+
+def string_length(decl):
+    """The declared length of a string type, None if it has none."""
+    m = re.search(r"\(\s*(\d+)\s*\)", decl)
+    return int(m.group(1)) if m else None
+
+
 class Table:
     def __init__(self, name):
         self.name = name
         self.columns = []  # [(name, kind, nullable, has_default)]
+        self.decls = {}  # column -> declared type
+        self.collations = {}  # column -> collation (MySQL character columns)
+        self.prefix_keys = []  # [(index, unique, column, prefix length)] (MySQL)
         self.primary_key = ()
         self.unique_keys = set()  # {(col, ...)}
         self.indexes = set()  # {(col, ...)} non-unique
@@ -109,6 +136,7 @@ def load_sqlite(sql):
         for _cid, col, decl, notnull, dflt, pk_pos in conn.execute(f"PRAGMA table_info(`{name}`)"):
             has_default = dflt is not None and dflt.upper() != "NULL"
             t.columns.append((col, type_kind(decl), not notnull, has_default))
+            t.decls[col] = decl or ""
             if pk_pos:
                 pk[pk_pos] = col
         t.primary_key = tuple(pk[i] for i in sorted(pk))
@@ -140,21 +168,27 @@ def load_mysql(cur, database, only_tables=None):
             continue
         t = Table(name)
         cur.execute(
-            "SELECT column_name, column_type, is_nullable, column_default, extra "
+            "SELECT column_name, column_type, is_nullable, column_default, collation_name "
             "FROM information_schema.columns WHERE table_schema = %s AND table_name = %s "
             "ORDER BY ordinal_position",
             (database, name),
         )
-        for col, ctype, nullable, default, extra in cur.fetchall():
+        for col, ctype, nullable, default, collation in cur.fetchall():
+            ctype = ctype.decode() if isinstance(ctype, bytes) else ctype
             t.columns.append((col, type_kind(ctype), nullable == "YES", default is not None))
+            t.decls[col] = ctype
+            if collation is not None:
+                t.collations[col] = collation
         cur.execute(
-            "SELECT index_name, non_unique, column_name FROM information_schema.statistics "
+            "SELECT index_name, non_unique, column_name, sub_part FROM information_schema.statistics "
             "WHERE table_schema = %s AND table_name = %s ORDER BY index_name, seq_in_index",
             (database, name),
         )
         indexes = {}
-        for index, non_unique, col in cur.fetchall():
+        for index, non_unique, col, sub_part in cur.fetchall():
             indexes.setdefault((index, non_unique), []).append(col)
+            if sub_part is not None:
+                t.prefix_keys.append((index, not non_unique, col, sub_part))
         for (index, non_unique), cols in indexes.items():
             if index == "PRIMARY":
                 t.primary_key = tuple(cols)
@@ -177,6 +211,13 @@ def show_create(cur, database):
     for (name,) in cur.fetchall():
         cur.execute(f"SHOW CREATE TABLE `{database}`.`{name}`")
         ddl = re.sub(r" AUTO_INCREMENT=\d+", "", cur.fetchone()[1])
+        # A key added later is listed after the ones the table was created
+        # with: compare the secondary keys regardless of their order.
+        lines = [line.rstrip(",") for line in ddl.split("\n")]
+        keys = [i for i, line in enumerate(lines) if re.match(r"\s*(UNIQUE )?KEY ", line)]
+        for i, line in zip(keys, sorted(lines[i] for i in keys)):
+            lines[i] = line
+        ddl = "\n".join(lines)
         cur.execute(f"SELECT * FROM `{database}`.`{name}`")
         out[name] = (ddl, sorted(tuple(map(to_text, r)) for r in cur.fetchall()))
     return out
@@ -231,9 +272,29 @@ def compare_file(f, sqlite_tables, mysql_tables, errors, stats):
         munique.discard(mpk)
         for key in sorted(sunique - munique):
             err(f"`{name}`: unique key {key} is missing from the MySQL schema")
-        for key in sorted(munique - sunique):
-            err(f"`{name}`: unique key {key} is not in the SQLite schema")
+        stricter = {key for table, key in f.stricter_keys if table == name}
+        for key in sorted(munique - sunique - stricter):
+            err(
+                f"`{name}`: unique key {key} is not in the SQLite schema "
+                "(declare it with `-- parity: stricter-key` if the code needs it)"
+            )
+        for key in sorted(stricter - munique):
+            err(f"`{name}`: `parity: stricter-key` {key} is not a unique key of the MySQL schema")
+        for key in sorted(stricter & sunique):
+            err(f"`{name}`: `parity: stricter-key` {key} is a unique key in SQLite too")
         stats["keys"] += 1 + len(munique)
+
+        for index, unique, col, length in mt.prefix_keys:
+            if unique:
+                err(f"`{name}`: key `{index}` is unique on the first {length} characters of `{col}` only")
+            elif (name, index) not in f.prefix_indexes:
+                err(
+                    f"`{name}`: index `{index}` covers the first {length} characters of `{col}` only "
+                    "(declare it with `-- parity: prefix-index`)"
+                )
+        for col, collation in sorted(mt.collations.items()):
+            if collation != COLLATION:
+                err(f"`{name}`.`{col}`: collation is {collation}, not {COLLATION}")
 
         mindexes = [mpk] + list(mt.unique_keys) + list(mt.indexes)
         for key in sorted({tuple(rename(c) for c in key) for key in st.indexes}):
@@ -250,12 +311,49 @@ def compare_file(f, sqlite_tables, mysql_tables, errors, stats):
             where = f"`{name}`.`{m[0]}`"
             if kind != mkind and (name, m[0]) not in f.type_changes:
                 err(f"{where}: is {kind} in SQLite and {mkind} in MySQL")
+            sdecl, mdecl = st.decls[col], mt.decls[m[0]]
+            if kind == mkind == "integer":
+                (ssize, sunsigned), (msize, munsigned) = integer_width(sdecl), integer_width(mdecl)
+                # A wider type holds either signedness of a narrower one.
+                if msize < ssize or (msize == ssize and sunsigned != munsigned):
+                    err(f"{where}: is {sdecl} in SQLite and {mdecl} in MySQL, which does not hold the same values")
+            elif kind == mkind == "string" and (name, m[0]) not in f.width_changes:
+                slen = string_length(sdecl)
+                mlen = string_length(mdecl) or UNBOUNDED.get(mdecl.lower())
+                # Without a length on either side: SQLite has no limit, and
+                # MySQL's medium and long types are as good as that.
+                if slen != mlen and not (slen is None and string_length(mdecl) is None and mlen is None):
+                    err(
+                        f"{where}: is {sdecl} in SQLite and {mdecl} in MySQL "
+                        "(declare a deliberate difference with `-- parity: width`)"
+                    )
             if nullable != mnullable and m[0] not in mpk:
                 err(f"{where}: nullable differs (SQLite {nullable}, MySQL {mnullable})")
             if has_default != mdefault:
                 err(f"{where}: only one side has a default")
         if st.rows != mt.rows:
             err(f"`{name}`: rows after creation differ: SQLite {st.rows}, MySQL {mt.rows}")
+
+
+def check_declared_columns(f, cur, database, errors):
+    """The columns and widths read from the file's text, which the server
+    binary is built with (migrations/MANIFEST), are what the server has."""
+    for table, columns in schema_lib.table_columns(f.statements()).items():
+        cur.execute(
+            "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position",
+            (database, table),
+        )
+        actual = []
+        for name, data_type, length in cur.fetchall():
+            data_type = data_type.decode() if isinstance(data_type, bytes) else data_type
+            unit = None if length is None else ("chars" if data_type in ("varchar", "char") else "bytes")
+            actual.append((name, length, unit))
+        if actual != columns:
+            errors.append(
+                f"{f.relpath}: `{table}`: the columns read from the file ({columns}) are not the "
+                f"ones MySQL created ({actual}); write one column per line"
+            )
 
 
 def main():
@@ -316,7 +414,9 @@ def main():
                         errors.append(f"{f.relpath}: no SQLite schema to compare with")
                         continue
                     own = set(schema_lib.created_tables(f.statements()))
-                    compare_file(f, load_sqlite(sqlite_sql), load_mysql(cur, db, own), errors, stats)
+                    mysql_tables = load_mysql(cur, db, own)
+                    compare_file(f, load_sqlite(sqlite_sql), mysql_tables, errors, stats)
+                    check_declared_columns(f, cur, db, errors)
 
                 cur.execute(f"USE `{mig_db}`")
                 for m in migrations.get(group, []):

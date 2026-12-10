@@ -6,6 +6,7 @@
 """Shared helpers for the MySQL schema tools in this directory."""
 
 import hashlib
+import ipaddress
 import os
 import re
 import ssl
@@ -13,6 +14,9 @@ import ssl
 HERE = os.path.dirname(os.path.abspath(__file__))
 MONONOKE_ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 MIGRATIONS_DIR = os.path.join(HERE, "migrations")
+# What a server binary expects of a database: read by the connector at build
+# time (common/rust/sql_ext/src/oss/schema_check.rs).
+MANIFEST_NAME = "MANIFEST"
 
 SKIP_DIRS = {".git", "target", "node_modules", "__pycache__"}
 
@@ -88,6 +92,11 @@ class SchemaFile:
     -- parity: rename column <sqlite table>.<sqlite column> <mysql column>
     -- parity: primary-key <table>    a UNIQUE key in SQLite is the primary key here
     -- parity: type <table>.<column>  integer in SQLite, a datetime here (or similar)
+    -- parity: width <table>.<column> the column's length differs from SQLite's
+    -- parity: stricter-key <table> (<column>, ...)
+                                  a UNIQUE key here that SQLite does not have
+    -- parity: prefix-index <table>.<index>
+                                  a (non-unique) index on a prefix of a column
     """
 
     def __init__(self, path):
@@ -100,6 +109,9 @@ class SchemaFile:
         self.column_renames = {}
         self.pk_promotions = set()
         self.type_changes = set()
+        self.width_changes = set()
+        self.stricter_keys = set()  # {(table, (column, ...))}
+        self.prefix_indexes = set()  # {(table, index)}
         for line in self.text.splitlines():
             m = re.match(r"--\s*(database|sqlite-schema|parity):\s*(.*\S)\s*$", line)
             if not m:
@@ -120,6 +132,13 @@ class SchemaFile:
                     self.pk_promotions.add(words[1])
                 elif words[0] == "type" and len(words) == 2:
                     self.type_changes.add(tuple(words[1].split(".")))
+                elif words[0] == "width" and len(words) == 2:
+                    self.width_changes.add(tuple(words[1].split(".")))
+                elif words[0] == "prefix-index" and len(words) == 2:
+                    self.prefix_indexes.add(tuple(words[1].split(".")))
+                elif words[0] == "stricter-key" and (m := re.fullmatch(r"stricter-key\s+(\w+)\s*\(([\w\s,]+)\)", value)):
+                    columns = tuple(c.strip() for c in m.group(2).split(","))
+                    self.stricter_keys.add((m.group(1), columns))
                 else:
                     raise ValueError(f"{path}: unknown annotation: {line}")
         if self.database is None:
@@ -186,7 +205,30 @@ class Migration:
         self.checksum = hashlib.sha256(self.text.encode()).hexdigest()
 
     def statements(self):
-        return split_statements(self.text)
+        """The statements as they are run: an object that already exists is
+        an error, never skipped."""
+        return [IF_NOT_EXISTS_RE.sub(r"\1", s) for s in split_statements(self.text)]
+
+    def check(self):
+        # The first migrations are the schema files, which share
+        # `IF NOT EXISTS` with the SQLite ones.
+        if self.version > 1 and re.search(r"\bIF\s+(NOT\s+)?EXISTS\b", "\n".join(split_statements(self.text)), re.I):
+            raise ValueError(
+                f"{self.path}: migrations must not use IF EXISTS or IF NOT EXISTS: "
+                "a statement that silently does nothing hides a database in an unexpected state"
+            )
+
+
+IF_NOT_EXISTS_RE = re.compile(r"^(CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX))\s+IF\s+NOT\s+EXISTS\b", re.I)
+
+
+def prefix_checksum(statements):
+    """Identifies a migration's first statements, to resume it after them."""
+    h = hashlib.sha256()
+    for statement in statements:
+        h.update(statement.encode())
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 def load_migrations(migrations_dir=MIGRATIONS_DIR):
@@ -203,8 +245,77 @@ def load_migrations(migrations_dir=MIGRATIONS_DIR):
         versions = [m.version for m in migrations]
         if versions != list(range(1, len(versions) + 1)):
             raise ValueError(f"{gdir}: migration versions must be 1..n without gaps, found {versions}")
+        for migration in migrations:
+            migration.check()
         groups[group] = migrations
     return groups
+
+
+# How much a column holds: (limit, unit), or None for types without one.
+STRING_LIMITS = {
+    "TINYTEXT": 255, "TINYBLOB": 255, "TEXT": 65535, "BLOB": 65535,
+    "MEDIUMTEXT": 16777215, "MEDIUMBLOB": 16777215, "LONGTEXT": 4294967295, "LONGBLOB": 4294967295,
+}  # fmt: skip
+COLUMN_RE = re.compile(r"^\s*`(\w+)`\s+(\w+)(?:\s*\(\s*(\d+)\s*\))?")
+
+
+def table_columns(statements):
+    """{table: [(column, limit, unit)]} for `CREATE TABLE` statements, with
+    the columns in their order. `unit` is `chars` or `bytes`; `limit` is None
+    for a column that is not a string."""
+    tables = {}
+    for stmt in statements:
+        names = created_tables([stmt])
+        if not names:
+            continue
+        columns = []
+        for line in stmt.split("\n")[1:]:
+            m = COLUMN_RE.match(line)
+            if not m:
+                continue
+            name, ctype, length = m.group(1), m.group(2).upper(), m.group(3)
+            if ctype in ("VARCHAR", "CHAR"):
+                columns.append((name, int(length), "chars"))
+            elif ctype in ("VARBINARY", "BINARY"):
+                columns.append((name, int(length), "bytes"))
+            elif ctype in STRING_LIMITS:
+                columns.append((name, STRING_LIMITS[ctype], "bytes"))
+            else:
+                columns.append((name, None, None))
+        tables[names[0]] = columns
+    return tables
+
+
+def manifest_text(schema_files, migrations):
+    """What a server needs to know of the schema: the newest migration of each
+    group, the group of each table (by its MySQL name and by its SQLite name,
+    which is what a store knows), and how much each column holds."""
+    lines = [
+        "# Generated by sync_migrations.py from the migrations and the mysql-*.sql files; do not edit.",
+        "# group <group> <newest migration>",
+        "# table <group> <MySQL table> <SQLite table>",
+        "# column <group> <MySQL table> <column> <most it holds, or -> [chars|bytes]",
+    ]
+    for group in sorted(migrations):
+        lines.append(f"group {group} {migrations[group][-1].version}")
+    tables = []
+    owner = {}
+    for f in schema_files:
+        sqlite_names = {mysql: sqlite for sqlite, mysql in f.table_renames.items()}
+        for table in created_tables(f.statements()):
+            sqlite_table = sqlite_names.get(table, table)
+            other = owner.setdefault(sqlite_table, f.database)
+            if other != f.database:
+                raise ValueError(f"SQLite table `{sqlite_table}` is in groups {other} and {f.database}")
+            tables.append((f.database, table, sqlite_table))
+    for group, table, sqlite_table in sorted(tables):
+        lines.append(f"table {group} {table} {sqlite_table}")
+    for f in sorted(schema_files, key=lambda f: (f.database, f.relpath)):
+        for table, columns in table_columns(f.statements()).items():
+            for column, limit, unit in columns:
+                width = f"{limit} {unit}" if limit is not None else "-"
+                lines.append(f"column {f.database} {table} {column} {width}")
+    return "\n".join(lines) + "\n"
 
 
 def created_tables(statements):
@@ -228,16 +339,37 @@ def add_connection_args(ap):
         "--tls",
         choices=["disabled", "required", "verify-ca", "verify-identity"],
         default=None,
-        help="required: encrypt without verifying the server; verify-ca: also check the "
-        "certificate chain; verify-identity: also check the host name. "
-        "Default: verify-identity when --tls-ca is given, else required",
+        help="disabled: plaintext; required: encrypt without verifying the server; verify-ca: "
+        "also check the certificate chain; verify-identity: also check the host name. "
+        "Default: verify-identity; required for a loopback host when --tls-ca is not given",
     )
-    g.add_argument("--tls-ca", help="PEM file with the CA certificate(s) that signed the server certificate")
+    g.add_argument(
+        "--tls-ca",
+        help="PEM file with the CA certificate(s) that signed the server certificate "
+        "(default: the system trust store)",
+    )
 
 
 def _read_secret(path):
     with open(path, encoding="utf-8") as f:
         return f.read().strip("\r\n")
+
+
+def is_loopback(host):
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+def tls_mode(args):
+    """As the server's connector: the server is verified unless told
+    otherwise; only a loopback host with no CA to check it against is not."""
+    if args.tls:
+        return args.tls
+    if not args.tls_ca and is_loopback(args.host):
+        return "required"
+    return "verify-identity"
 
 
 def connect(args, database=None, autocommit=True):
@@ -247,7 +379,7 @@ def connect(args, database=None, autocommit=True):
     if not user:
         raise SystemExit("give --user or --user-file")
     password = _read_secret(args.password_file) if args.password_file else os.environ.get("MYSQL_PASSWORD", "")
-    tls = args.tls or ("verify-identity" if args.tls_ca else "required")
+    tls = tls_mode(args)
     kwargs = {}
     if tls == "disabled":
         kwargs["ssl_disabled"] = True

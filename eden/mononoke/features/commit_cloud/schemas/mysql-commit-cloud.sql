@@ -18,6 +18,11 @@
 -- parity: rename column snapshots.commit node
 -- parity: type history.timestamp
 -- parity: type versions.timestamp
+-- parity: width bookmarks.node
+-- parity: width heads.node
+-- parity: width remotebookmarks.node
+-- parity: width snapshots.node
+-- parity: width checkoutlocations.commit
 
 -- Workspace and repo names are byte strings here: as utf8mb4 text the
 -- composite keys would exceed InnoDB's 3072-byte index limit.

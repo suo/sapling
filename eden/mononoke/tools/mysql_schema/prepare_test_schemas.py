@@ -32,6 +32,7 @@ import re
 import sys
 
 import extract_queries
+import migrate
 import schema_lib
 
 STATEMENT_SEPARATOR = "\n-- ;;\n"
@@ -84,6 +85,7 @@ def main():
     args = ap.parse_args()
 
     files = schema_lib.load_schema_files()
+    migrations = schema_lib.load_migrations()
     by_sqlite = {f.sqlite_path: f for f in files if f.sqlite_path}
     by_rust = {f.sqlite_schema: f for f in files if f.sqlite_schema}
 
@@ -101,6 +103,15 @@ def main():
                 missing.append(rel)
             continue
         statements = [s for f in mysql_files for s in f.statements()]
+        # As the migration tool leaves a database: a server checks this.
+        statements.append(migrate.BOOKKEEPING_DDL.strip())
+        for group in sorted({f.database for f in mysql_files}):
+            for m in migrations[group]:
+                statements.append(
+                    f"INSERT INTO `{migrate.BOOKKEEPING_TABLE}` "
+                    "(schema_group, version, name, checksum, state, started_at, applied_at) VALUES "
+                    f"('{group}', {m.version}, '{m.name}', '{m.checksum}', 'applied', UTC_TIMESTAMP(), UTC_TIMESTAMP())"
+                )
         name = f"{fnv1a64(text.encode()):016x}.sql"
         with open(os.path.join(args.out_dir, name), "w", encoding="utf-8") as f:
             f.write(f"-- {rel}\n" + STATEMENT_SEPARATOR.join(statements) + "\n")

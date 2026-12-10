@@ -7,6 +7,9 @@
 
 -- MySQL 8 schema for the tables in sqlite-blobstore-wal.sql.
 -- database: blobstore_wal
+--
+-- SQLite declares `blobstore_key` without a length.
+-- parity: width blobstore_write_ahead_log.blobstore_key
 
 CREATE TABLE IF NOT EXISTS `blobstore_write_ahead_log` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,

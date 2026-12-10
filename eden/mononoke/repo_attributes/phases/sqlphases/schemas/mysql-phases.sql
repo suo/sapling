@@ -7,6 +7,9 @@
 
 -- MySQL 8 schema for the tables in sqlite-phases.sql.
 -- database: production
+--
+-- `phase` is TEXT in SQLite and one of two fixed words.
+-- parity: width phases.phase
 
 CREATE TABLE IF NOT EXISTS `phases` (
   `repo_id` INT NOT NULL,

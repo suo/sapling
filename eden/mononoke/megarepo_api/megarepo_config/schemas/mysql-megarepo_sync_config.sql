@@ -7,6 +7,7 @@
 
 -- MySQL 8 schema for the tables in sqlite-megarepo_sync_config.sql.
 -- database: production
+-- parity: prefix-index megarepo_sync_config.target_and_version
 
 CREATE TABLE IF NOT EXISTS `megarepo_sync_config` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
