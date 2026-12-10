@@ -427,3 +427,17 @@ async fn test_evict_shared_cache(fb: FacebookInit) -> Result<()> {
     );
     Ok(())
 }
+
+#[mononoke::test]
+fn cache_keys_are_per_repository() {
+    let key = |repo| {
+        cache_key(
+            RepositoryId::new(repo),
+            DerivableType::Unodes,
+            1,
+            0,
+            &ONES_CSID,
+        )
+    };
+    assert_ne!(key(0), key(1));
+}
