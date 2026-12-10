@@ -48,6 +48,31 @@ leave the bucket as it is.** Never roll the bucket back to before the
 database's point: rows would name blobs that are gone. Blobs written after
 the point stay behind unused; they cost storage and do no harm.
 
+## What a running server remembers
+
+With `cacheSizeGb` above 0, each server pod keeps in memory the blobs and
+mapping rows it has read or written, and is never told when one changes.
+In normal operation none does: a blob, and a row that maps one commit
+identity to another, is written once, and a missing blob or row is not
+remembered as missing.
+
+After anything that changes or removes stored data under the servers,
+restart all of them
+(`kubectl -n mononoke rollout restart deployment -l app.kubernetes.io/instance=mononoke`).
+Until then each goes on serving what it remembers, for as long as that
+stays in its cache:
+
+- a restore of the database or of objects in the bucket (the procedures
+  below stop the servers first);
+- an `admin` command that derives data again in place, unlinks or
+  overwrites a blob, or deletes mapping, commit graph or phase rows;
+- rows changed by hand in the database.
+
+Two things are remembered for a limited time although a write can change
+them, and a replica can answer from before the write for that long: the
+Sapling mutation history of a commit (an hour) and a mutable rename (a
+minute). "No history" and "no rename" are not remembered.
+
 ## Restore the database to a point in time
 
 For rows that were damaged or deleted: a bad migration, a mistaken command,

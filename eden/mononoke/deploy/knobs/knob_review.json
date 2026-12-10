@@ -39,6 +39,10 @@
       "min": 1,
       "why": "a 1-in-N rate; 0 logs an error for every failed SQL query"
     },
+    "scm/mononoke:pushredirection_config_cache_ttl_secs": {
+      "min": 1,
+      "why": "0 keeps a repo's push redirection row in a server's cache until the server restarts"
+    },
     "scm/mononoke:mononoke_enforce_draft_acl": {
       "one_of": [
         true

@@ -91,6 +91,7 @@ in the table under "Knobs that gate an access check".
 | `scm/mononoke:commitcloud_history_gc_chunk_size` | 0 | 100 | The number of old workspace history rows deleted per update. `0` deletes none, so history grows without bound. |
 | `scm/mononoke:sql_telemetry_sample_rate` | 1 | 100 | A 1-in-N rate. `1` builds a telemetry sample for every SQL query. |
 | `scm/mononoke:sql_telemetry_error_sample_rate` | 10 | 1 | Failed queries are rare and each one matters. |
+| `scm/mononoke:pushredirection_config_cache_ttl_secs` | 0 | 60 | How long a server caches a repo's push redirection row. With the in-process cache, `0` means until the server restarts. No repo of this deployment has such a row, and a missing row is not cached; 60 keeps the answer right if one is added. |
 | `scm/artillery:handle_http_requests_with_rctx` | true | false | Request tracing for a tracing backend that does not exist outside Meta. |
 | `scm/mononoke:commitcloud_manager_access` | true | false | Workspace access comes from the workspace's ACL alone, with no employee directory behind it. Read only in Meta-internal builds. |
 | `scm/mononoke:disable_git_symbolic_refs_caching` | false | true | Off, a server reads a repo's symbolic refs (`HEAD`) once, when it opens the repo, and serves that copy: the `HEAD` of a repo prepared while the servers run is not served until they restart. On, the refs are read from the database when asked for. The price is that read on requests that list refs; a repo added to a running deployment working at once was judged worth it. |
@@ -162,7 +163,9 @@ Besides the access checks above, `knob_review.json` lists values the type
 check cannot catch and the checker enforces: `git_server_perf_log_sampling` must be at least 1 (0 stops
 `git_server` from starting), the two SQL sampling rates must be at least 1,
 `pushrebase_max_commits_per_request` and `git_server_max_packfile_size` must
-be at least 1, and `hgmanifest_retirement_stage` must be 0, 1 or 2.
+be at least 1, `pushredirection_config_cache_ttl_secs` must be at least 1
+(0 caches without expiry), and `hgmanifest_retirement_stage` must be 0, 1
+or 2.
 
 ### Limits and timeouts kept, that an operator may want to tune
 
