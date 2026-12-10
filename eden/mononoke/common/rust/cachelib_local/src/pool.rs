@@ -19,11 +19,13 @@ use linked_hash_map::LinkedHashMap;
 
 /// Largest value a pool stores, as in cachelib.
 pub const MAX_VALUE_BYTES: usize = 4 * 1024 * 1024;
-/// Memory charged to an entry on top of its key and value.
-const ENTRY_OVERHEAD_BYTES: usize = 96;
+/// Memory charged to an entry on top of its key and value: the map's node
+/// and slot, the reference count of a value that has been read, and what
+/// the allocator adds to the entry's four allocations.
+const ENTRY_OVERHEAD_BYTES: usize = 200;
 const MAX_SHARDS: usize = 16;
-/// Shards are kept large enough for several values of the largest size.
-const MIN_SHARD_BYTES: usize = 8 * MAX_VALUE_BYTES;
+/// A shard holds at least two values of the largest size.
+const MIN_SHARD_BYTES: usize = 2 * MAX_VALUE_BYTES;
 
 struct Entry {
     value: Bytes,
@@ -144,6 +146,7 @@ impl LruCachePool {
         Ok(self.inner.capacity_bytes)
     }
 
+    /// A lifetime of zero expires at once.
     fn insert<V: Buf>(
         &self,
         key: &[u8],
@@ -151,12 +154,31 @@ impl LruCachePool {
         ttl: Option<Duration>,
         replace: bool,
     ) -> Result<bool> {
-        let value = value.copy_to_bytes(value.remaining());
-        let charge = key.len() + value.len() + ENTRY_OVERHEAD_BYTES;
+        let len = value.remaining();
+        let charge = key.len() + len + ENTRY_OVERHEAD_BYTES;
+        let fits = len <= MAX_VALUE_BYTES;
+        // A copy of exactly the value's size: the buffer handed in may be
+        // larger than the value, or shared with other values, and the pool
+        // would keep all of it alive while accounting for a part.
+        let value = fits.then(|| {
+            let mut copy = Vec::with_capacity(len);
+            while value.has_remaining() {
+                let chunk = value.chunk();
+                copy.extend_from_slice(chunk);
+                let copied = chunk.len();
+                value.advance(copied);
+            }
+            Bytes::from(copy.into_boxed_slice())
+        });
+
         let mut shard = self.shard(key).lock().expect("poisoned lock");
-        if value.len() > MAX_VALUE_BYTES || charge > shard.capacity_bytes {
+        let Some(value) = value.filter(|_| charge <= shard.capacity_bytes) else {
+            // The key no longer has the value the caller wanted replaced.
+            if replace {
+                shard.remove(key);
+            }
             return Ok(false);
-        }
+        };
         if let Some(entry) = shard.entries.get(key) {
             if entry.is_live() && !replace {
                 return Ok(false);
@@ -321,6 +343,37 @@ mod tests {
         let small = LruCachePool::new("small", 1024);
         assert!(!small.set("key", value(1024, 0))?);
         assert!(small.set("key", value(512, 0))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_replacement_removes_the_old_value() -> Result<()> {
+        let pool = LruCachePool::new("test", 64 * MIB);
+        assert!(pool.set("key", value(10, 1))?);
+        // A refused `set` leaves the key alone.
+        assert!(!pool.set("key", value(MAX_VALUE_BYTES + 1, 2))?);
+        assert_eq!(pool.get("key")?, Some(value(10, 1)));
+        assert!(!pool.set_or_replace("key", value(MAX_VALUE_BYTES + 1, 2))?);
+        assert_eq!(pool.get("key")?, None);
+        assert_eq!(pool.used_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn values_are_kept_as_exact_copies() -> Result<()> {
+        let pool = LruCachePool::new("test", 64 * MIB);
+        let mut roomy = Vec::with_capacity(MIB);
+        roomy.extend_from_slice(b"value");
+        let roomy = Bytes::from(roomy);
+        let slice = Bytes::from(vec![7u8; MIB]).slice(10..20);
+        pool.set("roomy", roomy.clone())?;
+        pool.set("slice", slice.clone())?;
+        let cached = pool.get("roomy")?.unwrap();
+        assert_eq!(cached, roomy);
+        assert_ne!(cached.as_ptr(), roomy.as_ptr());
+        let cached = pool.get("slice")?.unwrap();
+        assert_eq!(cached, slice);
+        assert_ne!(cached.as_ptr(), slice.as_ptr());
         Ok(())
     }
 

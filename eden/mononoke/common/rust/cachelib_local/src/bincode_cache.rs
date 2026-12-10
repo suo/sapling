@@ -18,13 +18,12 @@ pub fn get_cached<T>(cache_pool: &VolatileLruCachePool, cache_key: &String) -> R
 where
     T: bincode::Decode<()>,
 {
-    match cache_pool.get(cache_key)? {
-        Some(bytes) => {
-            let (entry, _) = bincode::decode_from_slice(&bytes, bincode::config::standard())?;
-            Ok(Some(entry))
-        }
-        None => Ok(None),
-    }
+    // An entry that does not decode is a miss: the caller reads the source.
+    Ok(cache_pool.get(cache_key)?.and_then(|bytes| {
+        bincode::decode_from_slice(&bytes, bincode::config::standard())
+            .ok()
+            .map(|(entry, _)| entry)
+    }))
 }
 
 /// Returns `false` if the entry was not inserted, which is the case when the

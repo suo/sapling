@@ -215,10 +215,17 @@ impl CachelibSettings {
     }
 }
 
+/// The cache of an open source build is in the memory of the process, and
+/// a server gets no more of it than it was started for.
+#[cfg(not(fbcode_build))]
+const DEFAULT_CACHE_SIZE: usize = ONE_GIB;
+#[cfg(fbcode_build)]
+const DEFAULT_CACHE_SIZE: usize = 20 * ONE_GIB;
+
 impl Default for CachelibSettings {
     fn default() -> Self {
         Self {
-            cache_size: 20 * ONE_GIB,
+            cache_size: DEFAULT_CACHE_SIZE,
             max_process_size_gib: None,
             min_process_size_gib: None,
             buckets_power: None,
