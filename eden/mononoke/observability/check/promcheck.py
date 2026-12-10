@@ -14,10 +14,14 @@
         samples whose name matches it is larger in AFTER than in BEFORE.
 
     promcheck.py names --scrape SCRAPE... --used FILE... [--expected-on-error LIST]
+                       [--deployment-specific LIST --without KIND...]
         Fail unless every metric named in the dashboards and rule files
-        given with --used is present in one of the scrapes. Names in LIST,
-        one at the start of each line, are reported but not required: series
-        that a server only creates when it first hits that error.
+        given with --used is present in one of the scrapes. Names in the
+        first LIST, one at the start of each line, are reported but not
+        required: series that a server only creates when it first hits that
+        error. The second LIST names, after each metric, the kind of
+        deployment that exports it; the metrics of a KIND given with
+        --without are reported but not required.
 
 Only the Python standard library is used.
 """
@@ -241,19 +245,34 @@ def cmd_names(args):
             on_error = {
                 line.split()[0] for line in f if line.strip() and not line.startswith("#")
             }
+    elsewhere = {}
+    if args.deployment_specific:
+        with open(args.deployment_specific, encoding="utf-8") as f:
+            for line in f:
+                if line.strip() and not line.startswith("#"):
+                    name, kind = line.split()[:2]
+                    if kind in args.without:
+                        elsewhere[name] = kind
     missing = False
     for path in args.used:
         with open(path, encoding="utf-8") as f:
             used = sorted(set(USED_NAME.findall(f.read())))
         absent = [name for name in used if name not in exported]
-        unknown = [name for name in absent if name not in on_error]
+        unknown = [name for name in absent if name not in on_error and name not in elsewhere]
+        other = [name for name in absent if name in elsewhere]
         missing |= bool(unknown)
         print(
             f"{path}: {len(used)} metric names: {len(used) - len(absent)} in the scrapes, "
-            f"{len(absent) - len(unknown)} only exported after an error, {len(unknown)} unknown"
+            f"{len(absent) - len(unknown) - len(other)} only exported after an error, "
+            f"{len(other)} only exported by another kind of deployment, {len(unknown)} unknown"
         )
         for name in absent:
-            kind = "unknown" if name in unknown else "not observed, created on first error"
+            if name in unknown:
+                kind = "unknown"
+            elif name in elsewhere:
+                kind = f"not exported here, needs {elsewhere[name]}"
+            else:
+                kind = "not observed, created on first error"
             print(f"  {kind}: {name}")
     return 1 if missing else 0
 
@@ -275,6 +294,8 @@ def main():
     names.add_argument("--scrape", nargs="+", required=True)
     names.add_argument("--used", nargs="+", required=True)
     names.add_argument("--expected-on-error")
+    names.add_argument("--deployment-specific")
+    names.add_argument("--without", nargs="*", default=[])
     names.set_defaults(func=cmd_names)
     args = parser.parse_args()
     try:

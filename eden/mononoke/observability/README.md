@@ -17,6 +17,7 @@ checks that keep it in step with what the servers export.
 | `check/lock_sqlite.py` | Makes SQLite databases fail for other processes; `e2e.sh` uses it to fail the storage. |
 | `check/promcheck.py` | Strict parser for the text exposition format, and the checks `e2e.sh` runs on scrapes. |
 | `check/expected_on_error.txt` | Metrics the dashboard and alerts use that the end-to-end check cannot make a server export. |
+| `check/deployment_specific.txt` | Metrics the dashboard and alerts use that only some deployments export: the source control service, SQLite metadata, MySQL metadata. |
 
 ## Using the dashboard and the alerts
 
@@ -35,6 +36,12 @@ rule_files:
 
 Import `grafana/mononoke-overview.json` into Grafana and pick the Prometheus
 data source. The `Job` variable selects the scrape jobs to show.
+
+The source control service row of the dashboard and the two `MononokeScs...`
+rules are optional: they need `scs_server` among the targets, which the Helm
+chart does not run, and show and fire nothing without it. The "SQL queries per
+second" panel draws statements per database with MySQL metadata and queries
+per shard with SQLite metadata; a deployment exports one of the two.
 
 Thresholds in `alerts.yml` are starting points: the latency alerts and the
 SQL error rate in particular depend on the deployment. The header of the file
@@ -62,4 +69,13 @@ available as for `rules.sh`, it also checks the format with it and runs
 When a dashboard panel or an alert uses a new metric, the check fails until a
 scrape contains it. A series that only exists after an error the check cannot
 cause goes in `check/expected_on_error.txt`, next to the file that defines
-the stat.
+the stat. A series that only some deployments export goes in
+`check/deployment_specific.txt` with the kind of deployment; `e2e.sh`, whose
+deployment has SQLite metadata and runs `scs_server`, does not require the
+ones of a MySQL deployment. To check the names against scrapes of a
+deployment of the Helm chart:
+
+    check/promcheck.py names --scrape <scrapes> \
+      --used grafana/mononoke-overview.json prometheus/alerts.yml \
+      --expected-on-error check/expected_on_error.txt \
+      --deployment-specific check/deployment_specific.txt --without scs sqlite

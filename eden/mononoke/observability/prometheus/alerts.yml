@@ -190,6 +190,8 @@ groups:
           summary: "More than half of LFS requests fail with a server error"
           description: "{{ $value | humanizePercentage }} of LFS requests to {{ $labels.job }} returned 5xx over 2 minutes."
 
+      # Optional: the two SCS rules need scs_server among the targets. The Helm
+      # chart of this tree does not run it; without its series they never fire.
       - alert: MononokeScsInternalErrors
         expr: |
           sum by (job) (rate(mononoke_scs_server_total_request_internal_failure_total{job=~"mononoke.*"}[5m]))

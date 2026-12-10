@@ -123,6 +123,12 @@ pub const LABEL_RULES: &[LabelRule] = &[
         template: "mononoke.sql_telemetry.{shard*}.{query}.{error}.retry_attempts",
         metric: "mononoke.sql_telemetry.query.retry_attempts",
     },
+    // The open-source MySQL connector: connections and statements, by
+    // database.
+    LabelRule {
+        template: "sql.mysql_ffi.{database}.{@stat}",
+        metric: "sql.mysql_ffi.{stat}",
+    },
     // Per-repository stats. A label keeps repositories whose names differ
     // only in punctuation apart, which the mapping of names would not.
     LabelRule {
@@ -616,6 +622,16 @@ mod tests {
             "mononoke.sql_telemetry.main.success.query.SelectFilenode",
             "mononoke_sql_telemetry_query_success",
             &[("shard", "main"), ("query", "SelectFilenode")],
+        );
+        check(
+            "sql.mysql_ffi.mononoke_bookmarks.raw_query_ms",
+            "mononoke_sql_mysql_ffi_raw_query_ms",
+            &[("database", "mononoke_bookmarks")],
+        );
+        check(
+            "sql.mysql_ffi.mononoke.get_connection_ms",
+            "mononoke_sql_mysql_ffi_get_connection_ms",
+            &[("database", "mononoke")],
         );
         check(
             "mononoke.sql_telemetry.main.success.instance.primary",

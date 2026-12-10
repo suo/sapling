@@ -1,0 +1,17 @@
+# Metrics the dashboard and alert rules use that only some deployments export.
+# The second column says which:
+#   scs     scs_server runs. The Helm chart does not run it, so its panels
+#           and its two alert rules are optional there.
+#   sqlite  metadata is in SQLite, as in a local deployment made with monolode.
+#   mysql   metadata is in MySQL, as in a deployment of the Helm chart.
+# `promcheck.py names --without KIND` does not require the names of that kind.
+mononoke_scs_server_method_duration_ms_bucket             scs
+mononoke_scs_server_method_internal_errors_total          scs
+mononoke_scs_server_method_overload_errors_total          scs
+mononoke_scs_server_method_request_errors_total           scs
+mononoke_scs_server_method_requests_total                 scs
+mononoke_scs_server_total_request_internal_failure_total  scs
+mononoke_scs_server_total_request_start_total             scs
+mononoke_sql_telemetry_success_count                      sqlite
+mononoke_sql_telemetry_query_success_count                sqlite
+mononoke_sql_mysql_ffi_raw_query_ms_count                 mysql

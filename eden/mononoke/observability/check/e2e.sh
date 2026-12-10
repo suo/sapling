@@ -498,6 +498,7 @@ step "Metric names used by the dashboard and the alert rules"
 python3 "$PROMCHECK" names \
   --scrape "$WORK"/scrape/after/*.prom "$WORK"/scrape/failing/*.prom "$WORK"/scrape/db-locked/*.prom \
   --expected-on-error "$HERE/expected_on_error.txt" \
+  --deployment-specific "$HERE/deployment_specific.txt" --without mysql \
   --used "$OBSERVABILITY"/grafana/*.json "$OBSERVABILITY"/prometheus/*.yml
 
 step "Alert rules"
