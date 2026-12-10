@@ -80,6 +80,10 @@ const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 const DEADLINE_SLACK: Duration = Duration::from_secs(2);
 /// Read-only connections are looked for at most this often per pool.
 const EVICTION_PAUSE: Duration = Duration::from_secs(5);
+/// Room for the optimizer to plan a lookup of as many ids as a statement
+/// can carry (the default, 8 MiB, is enough for some 30000): past it MySQL
+/// reads every row the rest of the condition leaves instead.
+const RANGE_OPTIMIZER_MAX_MEM_SIZE: u64 = 256 << 20;
 /// MySQL 8's default mode. Strict, so that a value that does not fit is an
 /// error; and without the modes that change how literals are quoted
 /// (NO_BACKSLASH_ESCAPES, ANSI_QUOTES), which the query layer relies on.
@@ -513,6 +517,7 @@ fn init_statements(settings: &Settings, key: &PoolKey) -> Vec<String> {
         format!("SESSION sql_mode = '{SQL_MODE}'"),
         "SESSION time_zone = '+00:00'".to_string(),
         format!("SESSION transaction_isolation = '{isolation}'"),
+        format!("SESSION range_optimizer_max_mem_size = {RANGE_OPTIMIZER_MAX_MEM_SIZE}"),
         // Tells connections made before a failover from those made after.
         "@mononoke_connected_at = NOW(6)".to_string(),
     ];
@@ -855,6 +860,7 @@ mod tests {
         assert!(!init[1].contains("NO_BACKSLASH_ESCAPES") && !init[1].contains("ANSI_QUOTES"));
         assert!(init[1].contains("SESSION time_zone = '+00:00'"));
         assert!(init[1].contains("SESSION transaction_isolation = 'REPEATABLE-READ'"));
+        assert!(init[1].contains("SESSION range_optimizer_max_mem_size = 268435456"));
         assert!(init[1].ends_with("SESSION max_execution_time = 10000"));
 
         let init = init_statements(&settings, &key(true, true));
