@@ -275,7 +275,7 @@ services:
       requests: {cpu: "1", memory: 3Gi}
       limits: {memory: 5Gi}
     podDisruptionBudget: {enabled: true, maxUnavailable: 1}
-    service: {type: ClusterIP, port: 443, externalTrafficPolicy: "", annotations: {}, loadBalancerSourceRanges: []}
+    service: {type: ClusterIP, port: 443, externalTrafficPolicy: "", annotations: {}, loadBalancerIP: "", loadBalancerSourceRanges: []}
     extraArgs: []
   gitServer:
     enabled: true
@@ -300,7 +300,7 @@ services:
       requests: {cpu: "1", memory: 5Gi}
       limits: {memory: 9Gi}
     podDisruptionBudget: {enabled: true, maxUnavailable: 1}
-    service: {type: ClusterIP, port: 443, externalTrafficPolicy: "", annotations: {}, loadBalancerSourceRanges: []}
+    service: {type: ClusterIP, port: 443, externalTrafficPolicy: "", annotations: {}, loadBalancerIP: "", loadBalancerSourceRanges: []}
     extraArgs: []
   lfsServer:
     enabled: true
@@ -323,7 +323,7 @@ services:
       requests: {cpu: 500m, memory: 1Gi}
       limits: {memory: 2Gi}
     podDisruptionBudget: {enabled: true, maxUnavailable: 1}
-    service: {type: ClusterIP, port: 443, externalTrafficPolicy: "", annotations: {}, loadBalancerSourceRanges: []}
+    service: {type: ClusterIP, port: 443, externalTrafficPolicy: "", annotations: {}, loadBalancerIP: "", loadBalancerSourceRanges: []}
     extraArgs: []
 
 # One Ingress routing a host name to each service, for tls.mode loadBalancer.
@@ -384,7 +384,8 @@ networkPolicy:
   # Who may reach the serving ports: NetworkPolicy peers. Empty means
   # nobody. With tls.mode loadBalancer, the load balancer's addresses, as it
   # must be the only way in; with passthrough load balancers clients keep
-  # their own addresses, so everybody: [{ipBlock: {cidr: 0.0.0.0/0}}].
+  # their own addresses, so everybody: [{ipBlock: {cidr: 0.0.0.0/0}}], or,
+  # with internal ones, the ranges of the network that clients come from.
   ingressFrom: []
   # Who may reach the metrics port. Empty means nobody.
   metricsFrom:
@@ -419,6 +420,19 @@ networkPolicy:
             - 169.254.0.0/16
     # Further egress rules, whole: [{to: [...], ports: [...]}].
     extra: []
+
+# For a deployment that must not be reachable from the internet. When
+# enabled, the chart refuses to render
+#   * an Ingress, or tls.mode loadBalancer: there is no application load
+#     balancer in this mode, and clients connect to the servers;
+#   * a Service of type LoadBalancer that lacks an annotation of
+#     serviceAnnotations: they are what makes a cloud create an internal
+#     load balancer, where it would otherwise create an external one;
+#   * a networkPolicy.ingressFrom that admits every address.
+# A values file for a cloud names the annotations (values/gke-private.yaml).
+internalOnly:
+  enabled: false
+  serviceAnnotations: {}
 
 # Fail an install or upgrade at once, with the name, when a Secret the chart
 # mounts does not exist, instead of leaving a pod or the migration waiting

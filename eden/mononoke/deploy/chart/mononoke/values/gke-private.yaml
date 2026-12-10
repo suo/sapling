@@ -1,0 +1,69 @@
+# Google Kubernetes Engine, for a deployment that must not be reachable from
+# the internet: an internal passthrough load balancer per server, with a
+# private address and no other, and nothing else in front of the servers.
+# Pass it after values/gke.yaml, and before the helm_values output of the
+# gcp Terraform module with load_balancer = "internal":
+#
+#   helm upgrade --install mononoke . -n mononoke \
+#       -f values/gke.yaml -f values/gke-private.yaml \
+#       -f tf.values.json -f bundle.values.json
+#
+# Clients connect to the servers themselves, from inside the network, so
+# the servers' certificate must be one those clients trust, for the three
+# host names. The operator README has the commands for a CA of your own.
+
+internalOnly:
+  enabled: true
+  # What makes the cluster give a Service an internal load balancer.
+  serviceAnnotations:
+    networking.gke.io/load-balancer-type: Internal
+
+tls:
+  mode: server
+  # tls.crt and tls.key for sl.DOMAIN, git.DOMAIN and lfs.DOMAIN, and the
+  # CA's certificate as ca.crt.
+  secretName: mononoke-tls
+  clientCertificates: false
+
+ingress:
+  enabled: false
+
+# From Terraform (helm_values): the reserved private address of each Service
+# (loadBalancerIP), and the ranges clients may come from
+# (loadBalancerSourceRanges, and networkPolicy.ingressFrom).
+#
+# externalTrafficPolicy Local keeps the client's address, which the servers'
+# limit on failed logins counts by. To let clients in other regions of the
+# network in, add to each Service's annotations:
+#   networking.gke.io/internal-load-balancer-allow-global-access: "true"
+services:
+  mononoke:
+    service:
+      type: LoadBalancer
+      externalTrafficPolicy: Local
+      annotations:
+        networking.gke.io/load-balancer-type: Internal
+  gitServer:
+    service:
+      type: LoadBalancer
+      externalTrafficPolicy: Local
+      annotations:
+        networking.gke.io/load-balancer-type: Internal
+  lfsServer:
+    service:
+      type: LoadBalancer
+      externalTrafficPolicy: Local
+      annotations:
+        networking.gke.io/load-balancer-type: Internal
+
+# networkPolicy.ingressFrom, from Terraform, lists address ranges. A range
+# admits clients outside the cluster; pods of this cluster are admitted by
+# a selector instead. To let the pods of a namespace in, pass a file after
+# Terraform's that repeats its ranges and adds the namespace:
+#
+#   networkPolicy:
+#     ingressFrom:
+#       - ipBlock: {cidr: 10.10.0.0/20}
+#       - ipBlock: {cidr: 10.12.0.0/16}
+#       - namespaceSelector:
+#           matchLabels: {kubernetes.io/metadata.name: ci}
