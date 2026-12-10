@@ -18,7 +18,7 @@
 
 Nothing is derived for the commits of the bookmarks
   $ mononoke_admin derived-data-check -R repo > "$TESTTMP/check.out"
-  Error: repo lacks * of * derived data types for some bookmark (glob)
+  Error: repo has * problems with its derived data (glob)
   [1]
   $ grep -E "^(fsnodes|unodes):" "$TESTTMP/check.out"
   fsnodes: not derived for 2 of 2 bookmark commits
