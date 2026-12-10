@@ -146,8 +146,8 @@ Decide, or have at hand:
    only; see
    [Private mode](#private-mode-nothing-reachable-from-the-internet).
 8. Who gets access: the identities for the ACL, and how they log in.
-9. A scratch run of the restore procedure in `RECOVERY.md`, before real
-   repositories go in. It has never been run.
+9. A run of the restore drill in `RECOVERY.md`, before real repositories
+   go in. Its database part has been run once; the rest never.
 
 ## Create the infrastructure
 
@@ -160,8 +160,9 @@ terraform apply
 ```
 
 The provider versions are locked in `.terraform.lock.hcl`, which is
-committed. Neither module has ever been applied: expect to fix things on
-the first run, and do it in a scratch project.
+committed. The `gcp` module has been applied in its private mode with the
+small sizes, and in no other shape; the `aws` module never. Expect to fix
+things on the first run, and do it in a scratch project.
 
 What the modules protect, each on its own variable, so that replacing the
 cluster does not put the data at risk:
@@ -387,13 +388,13 @@ In every mode the nodes have no external address, the database has a
 private address only, and the bucket refuses public access.
 
 This mode has been applied and installed once, with the small profile on a
-zonal cluster, by the steps below. `git`, `git-lfs` and `sl` were used from
-pods of the cluster, by name, and from a machine outside the network by
-the last part's forms that need no root. What that run could not show: a client on a virtual machine of the network, which is the only path
-through the load balancers themselves (their forwarding rules, firewall
-rules and health checks were read, and their backends were healthy);
-`internal_client_cidrs`; clients in another region. `terraform/check.sh`
-and `chart/check.sh` check the mode without a cloud.
+zonal cluster, by the steps below. `git`, `git-lfs` and `sl` were used by
+name from pods of the cluster; from a virtual machine in the node subnet,
+which is the path through the load balancers, where the servers saw the
+machine's own address; and from a machine outside the network by the last
+part's forms that need no root. What that run did not show:
+`internal_client_cidrs`, and clients in another region.
+`terraform/check.sh` and `chart/check.sh` check the mode without a cloud.
 
 The sections above apply, with these differences.
 
@@ -536,7 +537,9 @@ that admits every address.
 - From the node and pod ranges, and from the ranges in
   `internal_client_cidrs`: other subnets, and networks connected to this
   one by VPN, Interconnect or peering. Both the cluster's firewall rules
-  and the chart's network policy admit those ranges and no others.
+  and the chart's network policy admit those ranges and no others. A
+  virtual machine in the node subnet needs no firewall rule of its own,
+  and no address but its private one.
   Networks outside this one do not see the private zone: forward the
   domain to Cloud DNS from their resolvers, or create the three records
   there from `dns_records`.
