@@ -517,3 +517,34 @@ async fn one_keygen_and_clones_keep_the_constructor_site_version(fb: FacebookIni
     );
     Ok(())
 }
+
+#[mononoke::test]
+fn cache_keys_are_per_repository() {
+    let changeset = mercurial_types_mocks::nodehash::ONES_CSID;
+    assert_ne!(
+        get_cache_key(RepositoryId::new(0), &changeset),
+        get_cache_key(RepositoryId::new(1), &changeset),
+    );
+}
+
+#[cfg(not(fbcode_build))]
+#[mononoke::test]
+fn an_empty_history_is_cached_for_a_minute_at_most() {
+    use crate::caching::CacheDisposition;
+    use crate::caching::CacheTtl;
+
+    let entry = |mutation_entries| HgMutationCacheEntry {
+        mutation_entries,
+        repo_id: RepositoryId::new(0),
+        changeset_id: make_hg_cs_id(9),
+    };
+    let lifetime = |entry: &HgMutationCacheEntry| match crate::caching::cache_disposition(entry) {
+        CacheDisposition::Cache(CacheTtl::Ttl(lifetime)) => lifetime,
+        _ => panic!("expected an entry that expires"),
+    };
+    assert!(lifetime(&entry(vec![])) <= Duration::from_mins(1));
+    assert_eq!(
+        lifetime(&entry(vec![self::entry(9, &[8], &[], "amend")])),
+        Duration::from_hours(1)
+    );
+}

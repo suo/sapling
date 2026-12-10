@@ -133,6 +133,15 @@ impl CacheHandlers {
     }
 }
 
+/// How long an answer is cached, "no rename" included. Adding or deleting a
+/// rename does not invalidate it.
+#[cfg(fbcode_build)]
+const CACHE_TTL: Duration = Duration::from_hours(4);
+/// Short where the cache is each process's own: a change is then seen by
+/// every server within this time.
+#[cfg(not(fbcode_build))]
+const CACHE_TTL: Duration = Duration::from_mins(1);
+
 #[derive(Clone, Copy, Debug)]
 #[derive(bincode::Encode, bincode::Decode)]
 pub struct HasMutableRename(pub bool);
@@ -187,7 +196,7 @@ impl<'a> EntityStore<HasMutableRename> for CachedHasMutableRename<'a> {
         // Worst case is we fill memcache just before the change, giving us 4 hours
         // in memcache, then all tasks fill from memcache just before it expires,
         // giving us a further 4 hours (8 total) where all tasks have the stale data.
-        CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_hours(4)))
+        CacheDisposition::Cache(CacheTtl::Ttl(CACHE_TTL))
     }
 
     caching_ext::impl_singleton_stats!("mutable_renames.presence");
@@ -402,7 +411,7 @@ impl<'a> EntityStore<CachedMutableRenameEntry> for CachedGetMutableRename<'a> {
     }
 
     fn cache_determinator(&self, _v: &CachedMutableRenameEntry) -> CacheDisposition {
-        CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_hours(4)))
+        CacheDisposition::Cache(CacheTtl::Ttl(CACHE_TTL))
     }
 
     caching_ext::impl_singleton_stats!("mutable_renames.get_rename");
@@ -527,7 +536,7 @@ impl<'a> EntityStore<ChangesetIdSet> for CachedGetCsIdsWithRename<'a> {
     }
 
     fn cache_determinator(&self, _v: &ChangesetIdSet) -> CacheDisposition {
-        CacheDisposition::Cache(CacheTtl::Ttl(Duration::from_hours(4)))
+        CacheDisposition::Cache(CacheTtl::Ttl(CACHE_TTL))
     }
 
     caching_ext::impl_singleton_stats!("mutable_renames.get_cs_ids_with_rename");
