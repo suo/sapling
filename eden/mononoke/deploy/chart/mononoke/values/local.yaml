@@ -1,0 +1,85 @@
+# One node, for development: kind, or `podman kube play` on the rendered
+# manifests. The database and the object store are containers of the release.
+#
+#   render_config.py render ../config/examples/local.json --out bundle \
+#       --helm-values bundle.values.json
+#   helm upgrade --install mononoke . -f values/local.yaml -f bundle.values.json
+#
+# deploy/local/README.md has the whole sequence, including the certificate.
+
+# The config bundle names the database by this release's service name.
+fullnameOverride: mononoke
+
+image:
+  repository: localhost/mononoke
+  tag: dev
+  # The image is loaded into the node, not pulled.
+  pullPolicy: Never
+
+tls:
+  mode: server
+  # A self-signed certificate: deploy/local/make-cert.sh creates the Secret.
+  secretName: mononoke-tls
+  clientCertificates: false
+
+# Log in with the token in values.yaml (development.token.value).
+auth:
+  # Every client comes through a port-forward, from one address, and tests
+  # send wrong tokens on purpose: the servers would count those failed
+  # logins together and turn that address away.
+  failedLoginLimit: 0
+
+networkPolicy:
+  # Reached through `kubectl port-forward`, which comes from the node.
+  ingressFrom: []
+
+database:
+  # The development database makes its own certificate at first start.
+  tlsMode: required
+
+migrations:
+  # The database starts with the release, so a pre-install hook cannot use it.
+  mode: initContainer
+
+development:
+  mysql:
+    enabled: true
+  objectStore:
+    enabled: true
+  token:
+    enabled: true
+
+common:
+  topologySpread:
+    enabled: false
+  preStopSleepSeconds: 2
+  tmpSizeLimit: 256Mi
+
+services:
+  mononoke:
+    replicas: 1
+    shutdownGracePeriodSeconds: 2
+    shutdownTimeoutSeconds: 10
+    cacheSizeGb: 0.25
+    runtimeThreads: 4
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 2Gi}
+  gitServer:
+    replicas: 1
+    shutdownTimeoutSeconds: 10
+    cacheSizeGb: 0.25
+    runtimeThreads: 4
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 2Gi}
+  lfsServer:
+    replicas: 1
+    shutdownGracePeriodSeconds: 2
+    shutdownTimeoutSeconds: 10
+    # As reached through `kubectl port-forward svc/mononoke-lfs-server 8444:443`.
+    publicUrl: https://localhost:8444/
+    runtimeThreads: 2
+    resources:
+      requests: {cpu: 100m, memory: 128Mi}
+      limits: {memory: 1Gi}

@@ -1,0 +1,23 @@
+{
+  "deployment": "prod",
+  "repos": [
+    {"name": "app", "id": 1, "scheme": "git"},
+    {"name": "tools", "id": 2, "scheme": "sapling"}
+  ],
+  "storage": {
+    "object_store": {"url": "gs://example-mononoke-blobs"},
+    "metadata": {
+      "mysql": {
+        "host": "10.20.0.3",
+        "database": "mononoke",
+        "user_file": "/etc/mononoke/secrets/database/username",
+        "password_file": "/etc/mononoke/secrets/database/password"
+      }
+    }
+  },
+  "acls": {
+    "repos": {
+      "default": {"actions": {"read": [], "write": []}}
+    }
+  }
+}

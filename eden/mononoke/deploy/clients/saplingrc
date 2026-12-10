@@ -1,0 +1,53 @@
+# Sapling client configuration for a Mononoke deployment with token login.
+#
+# This file holds the token: keep it readable by you alone (chmod 600).
+# Replace TOKEN with the token and sl.example.com with the server, in all
+# three places.
+#
+# The header below goes to every server that sl talks to with this
+# configuration, so use the file for this deployment's repos only; a clone
+# remembers the file it was made with:
+#
+#   sl clone --configfile /path/to/this/file mononoke://sl.example.com/REPO
+
+[edenapi]
+# Released sl does not work the URL out from the mononoke:// path.
+url = https://sl.example.com/edenapi/
+headers = {"Authorization": "Bearer TOKEN"}
+
+# sl looks for a group that matches the server before it makes any request,
+# and stops with "No certificates have been found" without one. With token
+# login the group names no certificate.
+[auth]
+mononoke.prefix = sl.example.com
+mononoke.schemes = https mononoke
+
+# Only if the servers' certificate comes from a private CA:
+# [web]
+# cacerts = /path/to/ca.pem
+
+# The rest keeps the client on the HTTP API: a server with token login
+# refuses the older wire protocol.
+
+[experimental]
+# Open no wire protocol connection until a command needs one.
+mononokepeer-lazy-connect = true
+# `sl push -B`, and pushes that contain merge commits (in sl versions that
+# have the second setting; older ones cannot push a merge: rebase instead).
+slapi-bookmark-push = true
+edenapi-push-merges = true
+
+[push]
+# `sl push --to` and `sl push --delete`.
+edenapi = true
+
+[remotenames]
+# `sl push` without `--to` stops with a hint instead of falling back.
+forceto = true
+# The bookmark a clone checks out and a pull follows; Sapling's default is
+# `master`, and a clone of a repo without it comes out empty.
+selectivepulldefault = main
+
+[treemanifest]
+# No prefetch of `master` after a pull.
+pullprefetchrevs =

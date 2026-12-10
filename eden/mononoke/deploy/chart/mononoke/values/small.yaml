@@ -1,0 +1,48 @@
+# A first evaluation on small nodes: one replica of each server, with small
+# requests. Pass it after values/gke.yaml or values/eks.yaml. A pod or a
+# node lost is an outage until the pod is back, and an upgrade restarts the
+# one replica behind a surge pod.
+#
+# Fits two nodes of 2 vCPU and 8 GB (terraform/gcp/examples/small.tfvars).
+
+common:
+  topologySpread:
+    enabled: false
+
+database:
+  # 3 pods x 2 databases x 2 pools x 10, and the migration: well under the
+  # small database's connection limit.
+  poolMax: 10
+
+services:
+  mononoke:
+    replicas: 1
+    cacheSizeGb: 0.5
+    runtimeThreads: 4
+    resources:
+      requests: {cpu: 250m, memory: 1536Mi}
+      limits: {memory: 2560Mi}
+  gitServer:
+    replicas: 1
+    cacheSizeGb: 0.5
+    runtimeThreads: 4
+    resources:
+      # Room for the cache and one pushed pack of the largest size the knob
+      # file allows, or about 300 MiB of large files in flight (values.yaml
+      # has the reckoning).
+      requests: {cpu: 250m, memory: 1536Mi}
+      limits: {memory: 3584Mi}
+  lfsServer:
+    replicas: 1
+    runtimeThreads: 2
+    resources:
+      requests: {cpu: 100m, memory: 512Mi}
+      limits: {memory: 1Gi}
+
+# For commands and for imports of small repositories: these nodes have no
+# room for the import of a large one.
+adminJob:
+  cacheSizeGb: 0.5
+  resources:
+    requests: {cpu: 250m, memory: 1Gi}
+    limits: {memory: 4Gi}

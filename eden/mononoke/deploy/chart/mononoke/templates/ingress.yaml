@@ -1,0 +1,36 @@
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "mononoke.fullname" . }}
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
+    {{- $svc := index $.Values.services $name }}
+    {{- if $svc.enabled }}
+    - host: {{ required (printf "ingress.hosts.%s is required" $name) (index $.Values.ingress.hosts $name) | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "mononoke.fullname" $ }}-{{ $kind.component }}
+                port:
+                  number: {{ $svc.service.port }}
+    {{- end }}
+    {{- end }}
+{{- end }}

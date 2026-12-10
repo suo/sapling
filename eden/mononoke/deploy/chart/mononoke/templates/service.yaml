@@ -1,0 +1,34 @@
+{{- include "mononoke.validate" . }}
+{{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
+{{- $svc := index $.Values.services $name }}
+{{- if $svc.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mononoke.fullname" $ }}-{{ $kind.component }}
+  labels:
+    {{- include "mononoke.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $kind.component }}
+  {{- with $svc.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $svc.service.type }}
+  {{- with $svc.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ . }}
+  {{- end }}
+  {{- with $svc.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  ports:
+    - name: https
+      port: {{ $svc.service.port }}
+      targetPort: service
+      protocol: TCP
+  selector:
+    {{- include "mononoke.selectorLabels" (dict "root" $ "component" $kind.component) | nindent 4 }}
+{{- end }}
+{{- end }}

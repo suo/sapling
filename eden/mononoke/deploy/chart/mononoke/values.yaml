@@ -1,0 +1,505 @@
+# Defaults for the Mononoke chart. Nothing in this file is specific to a
+# cloud: values/local.yaml, values/gke.yaml and values/eks.yaml hold what is.
+# The config the servers load is not written here either: render_config.py
+# renders it into a values file (configBundle) that is passed with -f.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# The image the servers run from: the Containerfile's `server` target, or
+# its full image. One of tag and digest is required; prefer the digest,
+# which names one image for good.
+image:
+  repository: mononoke
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+# The image the schema migration, the admin Job and `helm test` run from:
+# the Containerfile's full image, which has the tools. An empty repository
+# uses `image`, which then must be the full image.
+toolsImage:
+  repository: ""
+  tag: ""
+  digest: ""
+imagePullSecrets: []
+
+# The rendered config bundle: `render_config.py render ... --helm-values`.
+configBundle:
+  # The deployment the servers load (--deployment).
+  deployment: ""
+  digest: ""
+  # Relative path -> content: config/..., configerator/..., acls.json.
+  # They go into a ConfigMap named by their digest, so a changed bundle is a
+  # new ConfigMap: the pods of a rollout get it, and the pods being replaced
+  # keep the one they started with, knob file and ACLs included.
+  files: {}
+  # Git repos whose HEAD is to name another branch than
+  # bootstrap.defaultBranch: repo -> branch. From the repos' default_branch
+  # in the config input.
+  gitDefaultBranches: {}
+  # Set by render_config.py for a bundle rendered with `"development": true`:
+  # one that may keep its data in files or reach an object store without
+  # credentials. The chart refuses to expose such a bundle.
+  development: false
+
+# Token login: a client sends a bearer token instead of presenting a
+# certificate, and the token's identities are what the ACL is checked
+# against. The chart refuses to render with no way to log in: a token file,
+# OIDC, or tls.clientCertificates.
+auth:
+  # A Secret holding the token file: the SHA-256 and the identities of each
+  # token. `admin token mint` prints an entry. The servers re-read the file
+  # when it changes, so adding or revoking a token is an edit of the Secret.
+  tokenSecretName: ""
+  tokenKey: tokens.json
+  # Accept OpenID Connect ID tokens too: the content of the servers' OIDC
+  # config file, {issuers: [...]}.
+  oidc: {}
+  # The realm named in challenges. Empty leaves the servers' default.
+  realm: ""
+  # Failed logins a server allows one address in a minute before it turns
+  # that address away, valid tokens included. Null leaves the servers'
+  # default (20); 0 turns the limit off. Not used with tls.mode
+  # loadBalancer, where every request comes from the load balancer and the
+  # limit belongs there.
+  failedLoginLimit: null
+  # Seconds the tokens and ACLs in force stay in use while a file fails to
+  # load. Null leaves the servers' default (60).
+  reloadGraceSeconds: null
+
+# Every server serves TLS itself, with the certificate in secretName, so a
+# token never crosses a hop in clear text.
+tls:
+  # server: clients connect to the servers, directly or through a load
+  #   balancer that passes connections through. The certificate must be one
+  #   clients trust, for the servers' public names.
+  # loadBalancer: a load balancer or ingress ends the clients' TLS and
+  #   connects to the servers over TLS again, without verifying them, so any
+  #   certificate will do. It must be the only way to the serving ports
+  #   (networkPolicy.ingressFrom), and it must limit requests: the servers
+  #   see only its address and are started with --auth-behind-tls-proxy.
+  mode: server
+  # A Secret with tls.crt, tls.key, and ca.crt.
+  secretName: ""
+  certificateKey: tls.crt
+  privateKeyKey: tls.key
+  # With client certificates, the CA they are verified against. Without, the
+  # CA chain of the server certificate. The servers require it either way.
+  caKey: ca.crt
+  # Whether clients must present a certificate, which is then their login.
+  # Only with mode server: a load balancer cannot present the client's.
+  clientCertificates: false
+
+# The metadata database, for the schema migration. The servers take their
+# own connection settings from the config bundle.
+database:
+  host: ""
+  port: 3306
+  # The database of every group of tables but the bookmarks ones, which
+  # cannot share it: both sides have a table named `bookmarks`.
+  name: mononoke
+  # The database of the bookmarks tables. Empty: <name>_bookmarks.
+  bookmarksName: ""
+  # A Secret holding the credentials the servers connect with, mounted as
+  # files (at <common.secretsDir>/database). That user needs to read and
+  # write rows, nothing more.
+  secretName: ""
+  usernameKey: username
+  passwordKey: password
+  # Most connections of a pool. A server has two pools per database, so the
+  # database must allow pods x 2 databases x 2 x this many connections.
+  poolMax: 20
+  # disabled, required (encrypt, do not verify the server), verify-ca or
+  # verify-identity. Empty: verify-identity, against the CA below or the
+  # system's; a certificate neither vouches for stops the migration and the
+  # servers.
+  tlsMode: ""
+  # A Secret key holding the CA certificates to verify the server with,
+  # instead of the system ones.
+  caSecretName: ""
+  caKey: ca.crt
+
+migrations:
+  # hook: a Job run before install and upgrade.
+  # initContainer: every server pod applies the schema before it starts;
+  #   for single-node setups where the database is part of the release.
+  # disabled: the schema is managed elsewhere.
+  mode: hook
+  # The groups of tables to migrate, and which database holds each: main
+  # (database.name) or bookmarks (database.bookmarksName).
+  groups:
+    production: main
+    commit_graph: main
+    bonsai_hg_mapping: main
+    commit_derived_data_mapping: main
+    bookmarks: bookmarks
+  # A Secret, with the same keys, holding the credentials of a user that may
+  # change the schema. The migration then creates the servers' user if it
+  # does not exist and grants it serverPrivileges on the databases. Empty:
+  # the migration connects as the servers' user, which then needs it all.
+  secretName: ""
+  serverPrivileges: "SELECT, INSERT, UPDATE, DELETE"
+  # Set the servers' user's password to the one in database.secretName, for
+  # one install or upgrade: retain keeps the previous password valid too, so
+  # running servers stay connected until they are restarted; replace ends it
+  # at once. Empty: an existing user's password is left alone.
+  rotateServerPassword: ""
+  # Create a database that is missing. Needs the CREATE privilege on it.
+  createDatabases: true
+  # A ConfigMap of stand-in schema files GROUP__NAME.sql, for an image that
+  # carries no migration tool (see deploy/local).
+  schemaConfigMap: ""
+  waitSeconds: 120
+  backoffLimit: 3
+  activeDeadlineSeconds: 900
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 256Mi}
+
+serviceAccount:
+  create: true
+  name: ""
+  # Where a cloud binds the pods to a cloud identity.
+  annotations: {}
+  automountToken: false
+
+# Settings shared by the three servers; each can be overridden per service.
+common:
+  # Where the config bundle, the TLS certificate and other secrets are
+  # mounted. The config bundle names files under secretsDir.
+  configRoot: /etc/mononoke/bundle
+  tlsDir: /etc/mononoke/tls
+  secretsDir: /etc/mononoke/secrets
+  # The process log goes to stderr, as JSON lines (or `glog` text). Empty
+  # passes no format flag, for servers that do not know it.
+  logLevel: INFO
+  logFormat: json
+  # Request samples go to stdout, one JSON object per line: a different
+  # stream from the log, as a sample is written in more than one piece.
+  requestSamples: true
+  # Where mononoke and git_server take refs and bookmarks from.
+  # false: from the database, on every listing. A push is listed the moment
+  #   it returns, on every replica, which is what stock git and sl expect.
+  # true: from a copy each server keeps in memory and refreshes every 5
+  #   seconds, listing a head once its derived data is ready. Listings cost
+  #   no query, but a pushed head is listed a few seconds late on every
+  #   replica, unless the client sends the request header
+  #   `x-git-read-after-write-consistency: 1` with its push
+  #   (clients/README.md). An imported branch was listed 32 to 149 seconds
+  #   after the first start of git_server that followed the import.
+  bookmarkCacheWarming: false
+  # Further flags. Not ones that decide who gets in (--auth-*, --acl-file,
+  # --tls-*, --disable-mtls, --skip-authorization,
+  # --trust-client-cert-header): the chart sets those and refuses them here.
+  extraArgs: []
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  # /tmp is the only writable directory; it counts against the node's disk.
+  tmpSizeLimit: 2Gi
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  # Spread the replicas of a service: never two on one node while another
+  # node has none, and over zones where possible.
+  topologySpread:
+    enabled: true
+    hostname: DoNotSchedule
+    zone: ScheduleAnyway
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile: {type: RuntimeDefault}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: {drop: ["ALL"]}
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+  minReadySeconds: 10
+  # Slept before SIGTERM reaches the server, so that load balancers and
+  # kube-proxy stop sending new connections first: at least as long as the
+  # load balancer takes to deregister a backend. git_server depends on it,
+  # as it exits at once when idle.
+  preStopSleepSeconds: 10
+  probes:
+    # Off only where nothing runs probes the way a kubelet does (see
+    # deploy/local/podman-play.sh).
+    enabled: true
+    # What readiness asks.
+    # metrics: GET /readyz on the metrics listener, which turns 503 the
+    #   moment a server is told to stop.
+    # service: GET /health_check on the serving port, which turns 503 while
+    #   a server cannot check tokens because its token or ACL file does not
+    #   load, and stays 200 while it stops. Also what is used without the
+    #   metrics listener; a TCP connect instead when the server requires
+    #   client certificates, which the kubelet cannot present.
+    # The cloud load balancers ask /health_check themselves.
+    readinessEndpoint: metrics
+    # A server listens only once its repos are open. This allows 10 minutes;
+    # a deployment whose repos take longer restarts in a loop until the
+    # failureThreshold is raised. Servers with repositories of up to 50,000
+    # commits answered within 6 seconds of starting.
+    startup: {periodSeconds: 5, failureThreshold: 120, timeoutSeconds: 3}
+    readiness: {periodSeconds: 5, failureThreshold: 3, timeoutSeconds: 3}
+    liveness: {periodSeconds: 20, failureThreshold: 6, timeoutSeconds: 5}
+
+services:
+  # The SLAPI server, for Sapling clients.
+  mononoke:
+    enabled: true
+    replicas: 2
+    port: 8443
+    # Seconds the server keeps serving after SIGTERM, then seconds it waits
+    # for requests to finish.
+    shutdownGracePeriodSeconds: 20
+    shutdownTimeoutSeconds: 60
+    # GiB of the pod's memory for the in-process cache of blobs and of
+    # immutable metadata; 0 for none. Without a cache every read is a round
+    # trip to the database or the object store. Each pod has its own, and it
+    # holds nothing that another pod can change, other than with the
+    # lifetimes the servers give such entries. A server built without the
+    # in-process cache exits at startup when given one: set 0 for those.
+    cacheSizeGb: 1
+    # Worker threads. 0 leaves it to the server, which starts one for every
+    # CPU it may run on: all of the node's, as the pod has no CPU limit.
+    runtimeThreads: 8
+    # Memory: the cache, and about 0.5 GiB.
+    resources:
+      requests: {cpu: "1", memory: 3Gi}
+      limits: {memory: 5Gi}
+    podDisruptionBudget: {enabled: true, maxUnavailable: 1}
+    service: {type: ClusterIP, port: 443, externalTrafficPolicy: "", annotations: {}, loadBalancerSourceRanges: []}
+    extraArgs: []
+  gitServer:
+    enabled: true
+    replicas: 2
+    port: 8080
+    # git_server takes its grace period from the knob
+    # scm/mononoke:git_server_shutdown_grace_period_secs; this must not be
+    # smaller, and terminationGracePeriodSeconds is derived from it.
+    shutdownGracePeriodSeconds: 300
+    shutdownTimeoutSeconds: 30
+    cacheSizeGb: 1
+    runtimeThreads: 8
+    resources:
+      # Memory: the cache, about 0.5 GiB, and what pushes in progress hold.
+      # A pushed pack is held in memory, up to the knob
+      # scm/mononoke:git_server_max_packfile_size (2 GiB) each: this limit
+      # holds three of that size. Large files cost more: receiving one of
+      # 100 MiB peaked at 850 MB, so reckon seven times the file (an
+      # estimate from that one measurement), and about 1 GiB of such files
+      # in flight under this limit. Beyond the limit the pod is killed and
+      # every push on it fails: lower the knob or raise the limit to taste.
+      requests: {cpu: "1", memory: 5Gi}
+      limits: {memory: 9Gi}
+    podDisruptionBudget: {enabled: true, maxUnavailable: 1}
+    service: {type: ClusterIP, port: 443, externalTrafficPolicy: "", annotations: {}, loadBalancerSourceRanges: []}
+    extraArgs: []
+  lfsServer:
+    enabled: true
+    replicas: 2
+    port: 8081
+    shutdownGracePeriodSeconds: 20
+    shutdownTimeoutSeconds: 60
+    # The URL clients reach this server at; it is written into the links the
+    # server hands out.
+    publicUrl: ""
+    # Stock git-lfs clients do not send the client-info header, so the
+    # server is started with --dont-require-client-info.
+    requireClientInfo: false
+    maxUploadSizeBytes: 0
+    # File contents are stored in chunks that are read once per download:
+    # a cache should buy little here. Not measured.
+    cacheSizeGb: 0
+    runtimeThreads: 4
+    resources:
+      requests: {cpu: 500m, memory: 1Gi}
+      limits: {memory: 2Gi}
+    podDisruptionBudget: {enabled: true, maxUnavailable: 1}
+    service: {type: ClusterIP, port: 443, externalTrafficPolicy: "", annotations: {}, loadBalancerSourceRanges: []}
+    extraArgs: []
+
+# One Ingress routing a host name to each service, for tls.mode loadBalancer.
+# The backends speak TLS: tell the controller so (values/gke.yaml,
+# values/eks.yaml).
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    mononoke: ""
+    gitServer: ""
+    lfsServer: ""
+  # TLS secrets for controllers that take certificates from Secrets.
+  tls: []
+
+# The listener of each server that serves /metrics, /healthz and /readyz:
+# plain HTTP on its own port, for the kubelet and for scrapers inside the
+# cluster. It is on no Service: scrape the pods. networkPolicy keeps the
+# port from anything else. Liveness and readiness are probed there.
+metrics:
+  # Off only for servers built without the listener: the probes then go to
+  # the serving port, and nothing can be scraped.
+  enabled: true
+  port: 9090
+  path: /metrics
+  # Most series a server exports; 0 leaves its default.
+  maxSeries: 0
+  # prometheus.io/* pod annotations, for annotation-based discovery.
+  annotations: true
+  # A PodMonitor, for the Prometheus operator. Its job label is the chart's
+  # name, which the tree's alert rules select (job=~"mononoke.*").
+  podMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+  # The tree's alert rules as a PrometheusRule:
+  #   --set-file metrics.rules.content=eden/mononoke/observability/prometheus/alerts.yml
+  rules:
+    content: ""
+    labels: {}
+  # The tree's Grafana dashboard as a ConfigMap, with the label a Grafana
+  # sidecar looks for:
+  #   --set-file metrics.dashboard.content=eden/mononoke/observability/grafana/mononoke-overview.json
+  dashboard:
+    content: ""
+    labels:
+      grafana_dashboard: "1"
+
+# Needs a cluster that enforces NetworkPolicy; on one that does not, none of
+# this has any effect.
+networkPolicy:
+  enabled: true
+  # Deny every pod of the namespace all traffic that no policy allows: the
+  # policies below then are the only ways in and out. It covers pods that
+  # are not this chart's too, so give the chart a namespace of its own.
+  namespaceDefaultDeny: true
+  # Who may reach the serving ports: NetworkPolicy peers. Empty means
+  # nobody. With tls.mode loadBalancer, the load balancer's addresses, as it
+  # must be the only way in; with passthrough load balancers clients keep
+  # their own addresses, so everybody: [{ipBlock: {cidr: 0.0.0.0/0}}].
+  ingressFrom: []
+  # Who may reach the metrics port. Empty means nobody.
+  metricsFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+  # What the servers and the admin Job may reach.
+  egress:
+    # The cluster's DNS.
+    dns:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+    # The database (on database.port): its address or its subnets.
+    # Required with a database.host.
+    database: []
+    # Port 443 of the object store, the cloud's credential service and OIDC
+    # issuers. Their addresses are public and change, which a NetworkPolicy
+    # cannot follow, so this is every public address and no private one.
+    # Narrow it where the cloud offers fixed ranges.
+    https:
+      - ipBlock:
+          cidr: 0.0.0.0/0
+          except:
+            - 10.0.0.0/8
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+            - 100.64.0.0/10
+            - 169.254.0.0/16
+    # Further egress rules, whole: [{to: [...], ports: [...]}].
+    extra: []
+
+# Fail an install or upgrade at once, with the name, when a Secret the chart
+# mounts does not exist, instead of leaving a pod or the migration waiting
+# for it. Needs the right to read Secrets; has no effect on `helm template`.
+preflight:
+  secrets: true
+
+# Gives each Git repo of the config what it needs before its first client:
+# a HEAD, and the record that Mononoke owns its refs, without which every
+# push is refused. A Job after every install and upgrade, once the servers
+# of the new config run; `admin bootstrap-repo` only adds what is missing,
+# so it is safe on repos in use.
+# A repo added to the bundle is served once the upgrade has replaced the
+# servers' pods, which a changed bundle always does: lfs_server reads the
+# repos of its config only when it starts.
+bootstrap:
+  enabled: true
+  # The branch HEAD names in a repo that has none yet.
+  defaultBranch: main
+  backoffLimit: 3
+  activeDeadlineSeconds: 900
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 2Gi}
+
+# A one-off command as a Job with the servers' config, credentials and cloud
+# identity, off by default: render and create it with
+#   helm template ... --show-only templates/admin-job.yaml \
+#     --set adminJob.enabled=true --set-json 'adminJob.args=[...]' | kubectl create -f -
+# command is a program of the tools image: admin, gitimport, walker, or
+# mononoke_repo.py, which imports and verifies repos. The config flags come
+# first, then args.
+adminJob:
+  enabled: false
+  name: admin
+  command: admin
+  args: []
+  # As the servers' cacheSizeGb. An import reads back what it has written:
+  # one of 10,000 commits took 8.6 minutes with a cache and 78 without.
+  cacheSizeGb: 1
+  # An import peaked at 3.2 GiB without a cache, and one of 50,000 commits
+  # at 6.4 GB with a cache of 2 GiB.
+  resources:
+    requests: {cpu: "1", memory: 3Gi}
+    limits: {memory: 8Gi}
+  # The working directory, for the mirror of a repository being imported
+  # and for logs: node disk, up to sizeLimit, or with a storageClass a
+  # volume of that size made for the Job.
+  scratch:
+    sizeLimit: 20Gi
+    storageClass: ""
+
+# Stand-ins for the managed services, for single-node development only.
+development:
+  mysql:
+    enabled: false
+    image: docker.io/library/mysql:8.4
+    # Used for root, as which the migration connects, and for the servers'
+    # user. Not for anything shared.
+    password: mononoke-dev
+    storage: 2Gi
+  # A Google Cloud Storage emulator holding one empty bucket. The config
+  # bundle points at it with the blobstore's `endpoint` and `anonymous`.
+  objectStore:
+    enabled: false
+    image: docker.io/fsouza/fake-gcs-server:latest
+    port: 4443
+    bucket: mononoke
+  # A token file with one token, for token login without any setup. The token
+  # is public: it is in this file.
+  token:
+    enabled: false
+    value: mnk_local-development-only
+    identities: ["USER:dev"]
+
+# Further manifests, as YAML text expanded as templates: the place for
+# objects only one cloud has (backend configs, managed certificates, ...).
+extraObjects: []
+# Free-form values for those templates to refer to.
+extraValues: {}
+
+# The example values of this chart (example-project, *.example.com) are
+# refused unless this is set, which chart/check.sh does.
+allowExampleValues: false

@@ -1,0 +1,320 @@
+locals {
+  hostnames = {
+    mononoke  = "sl.${var.domain}"
+    gitServer = "git.${var.domain}"
+    lfsServer = "lfs.${var.domain}"
+  }
+  # The chart's name for each server.
+  components = {
+    mononoke  = "mononoke"
+    gitServer = "git-server"
+    lfsServer = "lfs-server"
+  }
+  bucket_name             = coalesce(var.bucket_name, "${var.project}-${var.name}-blobs")
+  database_bookmarks_name = coalesce(var.database_bookmarks_name, "${var.database_name}_bookmarks")
+  # Where the chart mounts the database credentials.
+  database_secret_dir = "/etc/mononoke/secrets/database"
+  # One zone, or the region.
+  cluster_location = coalesce(var.cluster_zone, var.region)
+  application_lb   = var.load_balancer == "application"
+  apis = var.enable_apis ? toset([
+    "artifactregistry.googleapis.com",
+    "cloudkms.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+    "compute.googleapis.com",
+    "container.googleapis.com",
+    "dns.googleapis.com",
+    "iam.googleapis.com",
+    "iamcredentials.googleapis.com",
+    "secretmanager.googleapis.com",
+    "servicenetworking.googleapis.com",
+    "sqladmin.googleapis.com",
+    "storage.googleapis.com",
+  ]) : toset([])
+}
+
+data "google_project" "this" {
+  project_id = var.project
+}
+
+resource "google_project_service" "apis" {
+  for_each = local.apis
+
+  project            = var.project
+  service            = each.key
+  disable_on_destroy = false
+}
+
+# An API answers "has not been used" for a while after it is enabled.
+resource "time_sleep" "apis" {
+  create_duration = var.enable_apis ? "90s" : "0s"
+
+  depends_on = [google_project_service.apis]
+}
+
+# Network: one subnet for nodes with ranges for pods and services, outbound
+# access through NAT, and a peering range for the database's private address.
+
+resource "google_compute_network" "this" {
+  project                 = var.project
+  name                    = var.name
+  auto_create_subnetworks = false
+
+  depends_on = [time_sleep.apis]
+}
+
+resource "google_compute_subnetwork" "nodes" {
+  project                  = var.project
+  name                     = "${var.name}-nodes"
+  region                   = var.region
+  network                  = google_compute_network.this.id
+  ip_cidr_range            = var.network_cidr
+  private_ip_google_access = true
+
+  secondary_ip_range {
+    range_name    = "pods"
+    ip_cidr_range = var.pods_cidr
+  }
+
+  secondary_ip_range {
+    range_name    = "services"
+    ip_cidr_range = var.services_cidr
+  }
+}
+
+resource "google_compute_router" "this" {
+  project = var.project
+  name    = var.name
+  region  = var.region
+  network = google_compute_network.this.id
+}
+
+resource "google_compute_router_nat" "this" {
+  project                            = var.project
+  name                               = var.name
+  region                             = var.region
+  router                             = google_compute_router.this.name
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
+}
+
+resource "google_compute_global_address" "service_networking" {
+  project       = var.project
+  name          = "${var.name}-service-networking"
+  purpose       = "VPC_PEERING"
+  address_type  = "INTERNAL"
+  prefix_length = 20
+  network       = google_compute_network.this.id
+}
+
+resource "google_service_networking_connection" "this" {
+  network                 = google_compute_network.this.id
+  service                 = "servicenetworking.googleapis.com"
+  reserved_peering_ranges = [google_compute_global_address.service_networking.name]
+  # Deleting the peering fails while the service still holds addresses in
+  # it; leave it to go with the network.
+  deletion_policy = "ABANDON"
+
+  depends_on = [time_sleep.apis]
+}
+
+# Cluster: private nodes, Workload Identity, one autoscaled node pool.
+
+resource "google_service_account" "nodes" {
+  project      = var.project
+  account_id   = "${var.name}-nodes"
+  display_name = "Nodes of the ${var.name} cluster"
+}
+
+resource "google_project_iam_member" "nodes" {
+  for_each = toset([
+    "roles/logging.logWriter",
+    "roles/monitoring.metricWriter",
+    "roles/monitoring.viewer",
+    "roles/stackdriver.resourceMetadata.writer",
+  ])
+
+  project = var.project
+  role    = each.key
+  member  = google_service_account.nodes.member
+}
+
+# Nodes pull images from this repository only.
+resource "google_artifact_registry_repository_iam_member" "nodes" {
+  project    = var.project
+  location   = google_artifact_registry_repository.images.location
+  repository = google_artifact_registry_repository.images.name
+  role       = "roles/artifactregistry.reader"
+  member     = google_service_account.nodes.member
+}
+
+# The key Kubernetes Secrets are encrypted with.
+resource "google_kms_key_ring" "this" {
+  count = var.cluster_secrets_encryption ? 1 : 0
+
+  project  = var.project
+  name     = var.name
+  location = var.region
+
+  depends_on = [time_sleep.apis]
+}
+
+resource "google_kms_crypto_key" "cluster_secrets" {
+  count = var.cluster_secrets_encryption ? 1 : 0
+
+  name            = "cluster-secrets"
+  key_ring        = google_kms_key_ring.this[0].id
+  rotation_period = "7776000s"
+  labels          = var.labels
+
+  # Without the key the cluster cannot read its Secrets.
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "google_kms_crypto_key_iam_member" "cluster_secrets" {
+  count = var.cluster_secrets_encryption ? 1 : 0
+
+  crypto_key_id = google_kms_crypto_key.cluster_secrets[0].id
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:service-${data.google_project.this.number}@container-engine-robot.iam.gserviceaccount.com"
+}
+
+resource "google_container_cluster" "this" {
+  project  = var.project
+  name     = var.name
+  location = local.cluster_location
+
+  node_locations      = var.cluster_zone == null && length(var.zones) > 0 ? var.zones : null
+  min_master_version  = var.kubernetes_version
+  deletion_protection = var.cluster_deletion_protection
+  resource_labels     = var.labels
+
+  network         = google_compute_network.this.id
+  subnetwork      = google_compute_subnetwork.nodes.id
+  networking_mode = "VPC_NATIVE"
+  # Dataplane V2 enforces NetworkPolicy, which the chart relies on.
+  datapath_provider = "ADVANCED_DATAPATH"
+
+  # The default pool is replaced by the managed one below. Until it is
+  # removed it runs one node per zone, which counts against the CPU quota.
+  remove_default_node_pool = true
+  initial_node_count       = 1
+
+  ip_allocation_policy {
+    cluster_secondary_range_name  = "pods"
+    services_secondary_range_name = "services"
+  }
+
+  private_cluster_config {
+    enable_private_nodes    = true
+    enable_private_endpoint = false
+    master_ipv4_cidr_block  = var.control_plane_cidr
+  }
+
+  # The endpoint has a public address that admits only these ranges, and
+  # not other Google Cloud customers' addresses.
+  master_authorized_networks_config {
+    gcp_public_cidrs_access_enabled = false
+
+    dynamic "cidr_blocks" {
+      for_each = var.control_plane_authorized_cidrs
+
+      content {
+        cidr_block = cidr_blocks.value
+      }
+    }
+  }
+
+  dynamic "database_encryption" {
+    for_each = var.cluster_secrets_encryption ? [1] : []
+
+    content {
+      state    = "ENCRYPTED"
+      key_name = google_kms_crypto_key.cluster_secrets[0].id
+    }
+  }
+
+  workload_identity_config {
+    workload_pool = "${var.project}.svc.id.goog"
+  }
+
+  release_channel {
+    channel = "REGULAR"
+  }
+
+  # Container stdout and stderr go to Cloud Logging; system and workload
+  # metrics to Cloud Monitoring, with managed Prometheus collection.
+  logging_config {
+    enable_components = ["SYSTEM_COMPONENTS", "WORKLOADS"]
+  }
+
+  monitoring_config {
+    enable_components = ["SYSTEM_COMPONENTS"]
+
+    managed_prometheus {
+      enabled = true
+    }
+  }
+
+  depends_on = [time_sleep.apis, google_kms_crypto_key_iam_member.cluster_secrets]
+}
+
+resource "google_container_node_pool" "this" {
+  project  = var.project
+  name     = "default"
+  location = local.cluster_location
+  cluster  = google_container_cluster.this.name
+
+  # Counted over the whole cluster, as on AWS, not per zone.
+  autoscaling {
+    total_min_node_count = var.node_count_min
+    total_max_node_count = var.node_count_max
+    location_policy      = "BALANCED"
+  }
+
+  management {
+    auto_repair  = true
+    auto_upgrade = true
+  }
+
+  upgrade_settings {
+    max_surge       = 1
+    max_unavailable = 0
+  }
+
+  node_config {
+    machine_type    = var.node_machine_type
+    disk_size_gb    = var.node_disk_gb
+    disk_type       = "pd-balanced"
+    service_account = google_service_account.nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+    labels          = var.labels
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    shielded_instance_config {
+      enable_secure_boot          = true
+      enable_integrity_monitoring = true
+    }
+  }
+}
+
+resource "google_artifact_registry_repository" "images" {
+  project       = var.project
+  location      = var.region
+  repository_id = var.image_repository_name
+  format        = "DOCKER"
+  labels        = var.labels
+
+  # A tag names one image for good, so a deployed tag cannot change under
+  # the cluster. Deploy by digest all the same.
+  docker_config {
+    immutable_tags = true
+  }
+
+  depends_on = [time_sleep.apis]
+}

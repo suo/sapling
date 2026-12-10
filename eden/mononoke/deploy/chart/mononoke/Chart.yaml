@@ -1,0 +1,11 @@
+apiVersion: v2
+name: mononoke
+description: Mononoke, the Sapling source control server, as three stateless services
+type: application
+version: 0.1.0
+# The image tag used when image.tag is not set.
+appVersion: "0.0.0"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/meta/sapling
+sources:
+  - https://github.com/meta/sapling/tree/main/eden/mononoke

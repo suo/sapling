@@ -1,0 +1,180 @@
+#!/bin/sh
+# Bring Mononoke's MySQL databases to the schema of this image.
+#
+#   mononoke-migrate [--create-databases] [--wait SECONDS]
+#                    [--server-user-file FILE --server-password-file FILE
+#                     [--server-privileges LIST]
+#                     [--rotate-server-password retain|replace]]
+#                    [--schema-dir DIR] GROUP=DATABASE...
+#
+# GROUP is a group of tables (production, bookmarks, commit_graph, ...) and
+# DATABASE the MySQL database that holds it, as the storage config says.
+#
+# Connection settings come from the environment:
+#   MYSQL_HOST, MYSQL_PORT (3306)
+#   MYSQL_USER_FILE, MYSQL_PASSWORD_FILE   files holding the credentials of a
+#                                          user that may change the schema
+#   MYSQL_TLS_MODE   disabled, required, verify-ca or verify-identity;
+#                    default, as the servers' connector: verify-identity,
+#                    and required for a loopback host without MYSQL_SSL_CA
+#   MYSQL_SSL_CA     CA file to verify the server with, instead of the
+#                    system's
+#
+# The schema is applied by the tree's migration tool (tools/mysql_schema),
+# which the image carries when the tree it was built from has one. Without
+# it, --schema-dir names a directory of stand-in files GROUP__NAME.sql, each
+# applied to its group's database when new or changed.
+#
+# The servers connect as another user, who cannot change the schema. Given
+# its credential files, that user is created if it does not exist, and
+# granted the privileges (SELECT, INSERT, UPDATE, DELETE unless told
+# otherwise) on each database. An existing user's password is left alone,
+# unless --rotate-server-password says to set it from the file: `retain`
+# keeps the password it had valid as well, until the next rotation, so that
+# running servers stay connected; `replace` ends it at once.
+set -eu
+
+tool=${MONONOKE_SCHEMA_TOOL:-/usr/local/share/mononoke/mysql_schema/migrate.py}
+schema_dir=""
+targets=""
+wait_seconds=120
+create_databases=0
+server_user_file=""
+server_password_file=""
+server_privileges="SELECT, INSERT, UPDATE, DELETE"
+rotate=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --schema-dir) schema_dir=$2; shift 2 ;;
+        --wait) wait_seconds=$2; shift 2 ;;
+        --create-databases) create_databases=1; shift ;;
+        --server-user-file) server_user_file=$2; shift 2 ;;
+        --server-password-file) server_password_file=$2; shift 2 ;;
+        --server-privileges) server_privileges=$2; shift 2 ;;
+        --rotate-server-password) rotate=$2; shift 2 ;;
+        -*) echo "mononoke-migrate: unknown option $1" >&2; exit 2 ;;
+        *=*) targets="$targets $1"; shift ;;
+        *) echo "mononoke-migrate: expected GROUP=DATABASE, got $1" >&2; exit 2 ;;
+    esac
+done
+
+: "${MYSQL_HOST:?MYSQL_HOST is required}"
+: "${MYSQL_USER_FILE:?MYSQL_USER_FILE is required}"
+: "${MYSQL_PASSWORD_FILE:?MYSQL_PASSWORD_FILE is required}"
+[ -n "$targets" ] || { echo "mononoke-migrate: no GROUP=DATABASE given" >&2; exit 2; }
+
+port=${MYSQL_PORT:-3306}
+ca=${MYSQL_SSL_CA:-}
+mode=${MYSQL_TLS_MODE:-}
+if [ -z "$mode" ]; then
+    # What the servers do when told nothing: a migration must not reach a
+    # database that they will then refuse.
+    mode=verify-identity
+    if [ -z "$ca" ]; then
+        case "$MYSQL_HOST" in
+            localhost | 127.* | ::1 | "[::1]") mode=required ;;
+        esac
+    fi
+fi
+case "$mode" in
+    disabled | required | verify-ca | verify-identity) ;;
+    *) echo "mononoke-migrate: unknown MYSQL_TLS_MODE $mode" >&2; exit 2 ;;
+esac
+
+# Credentials go to the client through an option file, not the command line.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+umask 077
+{
+    echo "[client]"
+    echo "host=$MYSQL_HOST"
+    echo "port=$port"
+    echo "user=$(cat "$MYSQL_USER_FILE")"
+    # Quoted, with backslashes and quotes escaped, as option files require.
+    printf 'password="%s"\n' "$(sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$MYSQL_PASSWORD_FILE")"
+    echo "ssl-mode=$(echo "$mode" | tr 'a-z-' 'A-Z_')"
+    case "$mode" in
+        # The client verifies only against a file it is given.
+        verify-*) echo "ssl-ca=${ca:-/etc/ssl/certs/ca-certificates.crt}" ;;
+    esac
+} > "$work/client.cnf"
+
+sql() {
+    mysql --defaults-extra-file="$work/client.cnf" --batch --skip-column-names "$@"
+}
+
+waited=0
+until sql -e "SELECT 1" > /dev/null 2> "$work/error"; do
+    if [ "$waited" -ge "$wait_seconds" ]; then
+        echo "mononoke-migrate: cannot reach MySQL at $MYSQL_HOST after ${wait_seconds}s:" >&2
+        cat "$work/error" >&2
+        exit 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+done
+
+if [ -e "$tool" ]; then
+    set -- --host "$MYSQL_HOST" --port "$port" --user-file "$MYSQL_USER_FILE" \
+        --password-file "$MYSQL_PASSWORD_FILE" --tls "$mode"
+    [ -z "$ca" ] || set -- "$@" --tls-ca "$ca"
+    set -- "$@" apply
+    [ "$create_databases" = 0 ] || set -- "$@" --create-databases
+    # shellcheck disable=SC2086
+    python3 "$tool" "$@" $targets
+elif [ -n "$schema_dir" ]; then
+    echo "mononoke-migrate: no migration tool in this image; applying the files of $schema_dir"
+    for target in $targets; do
+        group=${target%%=*}
+        database=${target#*=}
+        [ "$create_databases" = 0 ] || sql -e "CREATE DATABASE IF NOT EXISTS \`$database\`"
+        sql "$database" -e "CREATE TABLE IF NOT EXISTS mononoke_standin_schema (
+            name VARCHAR(255) NOT NULL PRIMARY KEY,
+            sha256 CHAR(64) NOT NULL
+        )"
+        for file in "$schema_dir/${group}__"*.sql; do
+            [ -e "$file" ] || continue
+            name=$(basename "$file")
+            sum=$(sha256sum "$file" | cut -d' ' -f1)
+            have=$(sql "$database" -e "SELECT sha256 FROM mononoke_standin_schema WHERE name = '$name'")
+            [ "$have" != "$sum" ] || continue
+            echo "mononoke-migrate: applying $name to $database"
+            sql "$database" < "$file"
+            sql "$database" -e "REPLACE INTO mononoke_standin_schema (name, sha256) VALUES ('$name', '$sum')"
+        done
+    done
+else
+    echo "mononoke-migrate: this image has no migration tool ($tool) and no --schema-dir was given" >&2
+    exit 1
+fi
+
+if [ -n "$server_user_file" ] && [ "$(cat "$server_user_file")" != "$(cat "$MYSQL_USER_FILE")" ]; then
+    case "$server_privileges" in
+        *[!A-Za-z,\ ]*) echo "mononoke-migrate: bad --server-privileges" >&2; exit 2 ;;
+    esac
+    # SQL string literals: quotes doubled, backslashes escaped.
+    literal() { sed -e 's/\\/\\\\/g' -e "s/'/''/g" "$1"; }
+    user="'$(literal "$server_user_file")'@'%'"
+    {
+        echo "CREATE USER IF NOT EXISTS $user IDENTIFIED BY '$(literal "$server_password_file")';"
+        case "$rotate" in
+            "") ;;
+            retain) echo "ALTER USER $user IDENTIFIED BY '$(literal "$server_password_file")' RETAIN CURRENT PASSWORD;" ;;
+            replace)
+                echo "ALTER USER $user IDENTIFIED BY '$(literal "$server_password_file")';"
+                # A password kept by an earlier `retain` would stay valid.
+                echo "ALTER USER $user DISCARD OLD PASSWORD;"
+                ;;
+            *) echo "mononoke-migrate: --rotate-server-password takes retain or replace" >&2; exit 2 ;;
+        esac
+        for target in $targets; do
+            echo "GRANT $server_privileges ON \`${target#*=}\`.* TO $user;"
+        done
+    } > "$work/grants.sql"
+    sql < "$work/grants.sql"
+    echo "mononoke-migrate: the servers' user has $server_privileges on the databases"
+    [ -z "$rotate" ] || echo "mononoke-migrate: the servers' user has the password of the file ($rotate)"
+fi
+
+echo "mononoke-migrate: done"

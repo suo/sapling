@@ -1,0 +1,167 @@
+{{- /* Stand-ins for the managed database and object store: development only. */}}
+{{- if .Values.development.mysql.enabled }}
+{{- $name := printf "%s-dev-mysql" (include "mononoke.fullname" .) }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  {{ .Values.database.usernameKey }}: mononoke
+  {{ .Values.database.passwordKey }}: {{ .Values.development.mysql.password | quote }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}-admin
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  {{ .Values.database.usernameKey }}: root
+  {{ .Values.database.passwordKey }}: {{ .Values.development.mysql.password | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dev-mysql
+spec:
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+  selector:
+    {{- include "mononoke.selectorLabels" (dict "root" . "component" "dev-mysql") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dev-mysql
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "mononoke.selectorLabels" (dict "root" . "component" "dev-mysql") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "mononoke.labels" . | nindent 8 }}
+        app.kubernetes.io/component: dev-mysql
+    spec:
+      containers:
+        - name: mysql
+          image: {{ .Values.development.mysql.image }}
+          # The migration creates the databases and the servers' user.
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ $name }}-admin, key: {{ .Values.database.passwordKey }}}
+          ports:
+            - name: mysql
+              containerPort: 3306
+          readinessProbe:
+            tcpSocket:
+              port: mysql
+            periodSeconds: 5
+          volumeMounts:
+            - name: {{ $name }}-data
+              mountPath: /var/lib/mysql
+      volumes:
+        - name: {{ $name }}-data
+          emptyDir:
+            sizeLimit: {{ .Values.development.mysql.storage }}
+{{- end }}
+{{- if .Values.development.objectStore.enabled }}
+{{- $name := printf "%s-dev-objects" (include "mononoke.fullname" .) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dev-objects
+spec:
+  ports:
+    - name: http
+      port: {{ .Values.development.objectStore.port }}
+      targetPort: http
+  selector:
+    {{- include "mononoke.selectorLabels" (dict "root" . "component" "dev-objects") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dev-objects
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "mononoke.selectorLabels" (dict "root" . "component" "dev-objects") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "mononoke.labels" . | nindent 8 }}
+        app.kubernetes.io/component: dev-objects
+    spec:
+      initContainers:
+        # The emulator creates a bucket for each directory it finds.
+        - name: bucket
+          image: {{ include "mononoke.toolsImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["mkdir", "-p", "/data/{{ .Values.development.objectStore.bucket }}"]
+          volumeMounts:
+            - name: {{ $name }}-data
+              mountPath: /data
+      containers:
+        - name: objects
+          image: {{ .Values.development.objectStore.image }}
+          command: ["/bin/fake-gcs-server"]
+          args:
+            - -scheme=http
+            - -port={{ .Values.development.objectStore.port }}
+            - -backend=memory
+            - -data=/data
+            - -public-host={{ $name }}:{{ .Values.development.objectStore.port }}
+            - -external-url=http://{{ $name }}:{{ .Values.development.objectStore.port }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.development.objectStore.port }}
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+          volumeMounts:
+            - name: {{ $name }}-data
+              mountPath: /data
+      volumes:
+        - name: {{ $name }}-data
+          emptyDir: {}
+{{- end }}
+{{- if .Values.development.token.enabled }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "mononoke.fullname" . }}-dev-auth
+  labels:
+    {{- include "mononoke.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  {{ .Values.auth.tokenKey }}: {{ dict "tokens" (list (dict "sha256" (sha256sum .Values.development.token.value) "identities" .Values.development.token.identities "description" "development only")) | toJson | quote }}
+{{- end }}

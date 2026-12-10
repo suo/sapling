@@ -1,0 +1,61 @@
+# Amazon Elastic Kubernetes Service. What is specific to one environment
+# (account, addresses, names, the load balancer's kind) comes from
+# Terraform: pass the aws module's helm_values output after this file.
+#
+#   terraform -chdir=../terraform/aws output -json helm_values > tf.values.json
+#   helm upgrade --install mononoke . -n mononoke \
+#       -f values/eks.yaml -f tf.values.json -f bundle.values.json
+#
+# Nothing listens until the AWS Load Balancer Controller is installed in the
+# cluster: it makes the load balancers from the Ingress and the Services.
+#
+# With the module's load_balancer = "application", the clients' TLS ends at
+# an Application Load Balancer with a certificate from AWS Certificate
+# Manager; it connects to the servers over TLS again, without verifying the
+# certificate in tls.secretName. With "network", a Network Load Balancer per
+# server hands connections to the servers, whose certificate must then be
+# one clients trust.
+
+tls:
+  # Any certificate will do behind the application load balancer.
+  secretName: mononoke-backend-tls
+  clientCertificates: false
+
+# Token login: `kubectl create secret generic mononoke-auth
+# --from-file=tokens.json` (the operator README shows how to make a token).
+auth:
+  tokenSecretName: mononoke-auth
+
+migrations:
+  mode: hook
+  # The credentials of the user that owns the schema, from Terraform's
+  # database_admin_password_command. The servers' user is made with them.
+  secretName: mononoke-database-admin
+
+ingress:
+  className: alb
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    # The servers are TLS targets, and so is their health check.
+    alb.ingress.kubernetes.io/backend-protocol: HTTPS
+    alb.ingress.kubernetes.io/healthcheck-protocol: HTTPS
+    alb.ingress.kubernetes.io/healthcheck-path: /health_check
+    # The longest the load balancer allows; a clone that is silent for
+    # longer is cut off.
+    alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=4000
+    alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=60
+    # From Terraform (helm_values):
+    #   alb.ingress.kubernetes.io/certificate-arn
+    #   alb.ingress.kubernetes.io/wafv2-acl-arn
+
+common:
+  # stdout and stderr are collected by whichever log agent the cluster runs
+  # (Fluent Bit to CloudWatch Logs is the usual one); nothing to configure
+  # here.
+  podAnnotations: {}
+  # As long as deregistration_delay above: the load balancer may send
+  # requests to a pod for that long after it is told to stop.
+  preStopSleepSeconds: 60

@@ -1,0 +1,2 @@
+# What getdeps installs with pip while building, pinned.
+pex==2.107.6

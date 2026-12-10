@@ -1,0 +1,314 @@
+{{- include "mononoke.validate" . }}
+{{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
+{{- $svc := index $.Values.services $name }}
+{{- if $svc.enabled }}
+{{- $ctx := dict "root" $ "name" $name "svc" $svc }}
+{{- $selector := dict "root" $ "component" $kind.component }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mononoke.fullname" $ }}-{{ $kind.component }}
+  labels:
+    {{- include "mononoke.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $kind.component }}
+spec:
+  replicas: {{ $svc.replicas }}
+  minReadySeconds: {{ $.Values.common.minReadySeconds }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      {{- toYaml $.Values.common.rollingUpdate | nindent 6 }}
+  selector:
+    matchLabels:
+      {{- include "mononoke.selectorLabels" $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "mononoke.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $kind.component }}
+        {{- with $.Values.common.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- /* A changed config bundle is another ConfigMap, which rolls the pods by itself. */}}
+        {{- if $.Values.auth.oidc }}
+        checksum/auth: {{ toJson $.Values.auth.oidc | sha256sum | quote }}
+        {{- end }}
+        {{- if and $.Values.metrics.enabled $.Values.metrics.annotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $.Values.metrics.port | quote }}
+        prometheus.io/path: {{ $.Values.metrics.path | quote }}
+        {{- end }}
+        {{- with $.Values.common.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "mononoke.serviceAccountName" $ }}
+      automountServiceAccountToken: {{ $.Values.serviceAccount.automountToken }}
+      terminationGracePeriodSeconds: {{ include "mononoke.terminationGracePeriod" $ctx }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.common.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $.Values.common.podSecurityContext | nindent 8 }}
+      {{- if eq $.Values.migrations.mode "initContainer" }}
+      initContainers:
+        - name: migrate
+          image: {{ include "mononoke.toolsImage" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["mononoke-migrate"]
+          args:
+            {{- include "mononoke.migrateArgs" $ | nindent 12 }}
+          env:
+            {{- include "mononoke.migrateEnv" $ | nindent 12 }}
+          securityContext:
+            {{- toYaml $.Values.common.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml $.Values.migrations.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "mononoke.configVolumeMounts" $ | nindent 12 }}
+            {{- with include "mononoke.migrateVolumeMounts" $ | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
+      {{- end }}
+      containers:
+        - name: {{ $kind.component }}
+          image: {{ include "mononoke.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: [{{ $kind.binary | quote }}]
+          args:
+            {{- include "mononoke.configArgs" $ | nindent 12 }}
+            {{- include "mononoke.cacheArgs" (dict "cacheSizeGb" $svc.cacheSizeGb) | nindent 12 }}
+            {{- if $svc.runtimeThreads }}
+            - --runtime-threads
+            - {{ $svc.runtimeThreads | int | quote }}
+            {{- end }}
+            - --service
+            - {{ $kind.service }}
+            {{- if and (ne $name "lfsServer") (not $.Values.common.bookmarkCacheWarming) }}
+            {{- /* Refs and bookmarks are read from the database on every listing. */}}
+            - --disable-bookmark-cache-warming
+            {{- end }}
+            {{- if eq $name "mononoke" }}
+            - --listening-host-port
+            - {{ printf "0.0.0.0:%d" (int $svc.port) | quote }}
+            - --shutdown-grace-period
+            - {{ $svc.shutdownGracePeriodSeconds | quote }}
+            {{- else }}
+            - --listen-host
+            - "0.0.0.0"
+            - --listen-port
+            - {{ $svc.port | quote }}
+            {{- end }}
+            {{- if eq $name "lfsServer" }}
+            {{- /* Its own config, which turns its ACL check on. */}}
+            {{- if hasKey $.Values.configBundle.files "configerator/scm/mononoke/lfs_server/lfs_server" }}
+            - --live-config
+            - scm/mononoke/lfs_server/lfs_server
+            {{- end }}
+            - --shutdown-grace-period
+            - {{ $svc.shutdownGracePeriodSeconds | quote }}
+            {{- if not $svc.requireClientInfo }}
+            - --dont-require-client-info
+            {{- end }}
+            {{- if $svc.maxUploadSizeBytes }}
+            - --max-upload-size
+            - {{ $svc.maxUploadSizeBytes | int64 | quote }}
+            {{- end }}
+            {{- end }}
+            - --shutdown-timeout
+            - {{ $svc.shutdownTimeoutSeconds | quote }}
+            - --tls-certificate
+            - {{ include "mononoke.tlsDir" $ }}/{{ $.Values.tls.certificateKey }}
+            - --tls-private-key
+            - {{ include "mononoke.tlsDir" $ }}/{{ $.Values.tls.privateKeyKey }}
+            - --tls-ca
+            - {{ include "mononoke.tlsDir" $ }}/{{ $.Values.tls.caKey }}
+            {{- if not $.Values.tls.clientCertificates }}
+            - --disable-mtls
+            {{- end }}
+            {{- if include "mononoke.tokenSecretName" $ }}
+            - --auth-token-file
+            - {{ $.Values.common.secretsDir }}/auth/{{ $.Values.auth.tokenKey }}
+            {{- end }}
+            {{- if $.Values.auth.oidc }}
+            - --auth-oidc-config
+            - {{ $.Values.common.secretsDir }}/auth-oidc/oidc.json
+            {{- end }}
+            {{- if include "mononoke.tokenLogin" $ }}
+            {{- if $.Values.auth.realm }}
+            - --auth-realm
+            - {{ $.Values.auth.realm | quote }}
+            {{- end }}
+            {{- if eq $.Values.tls.mode "loadBalancer" }}
+            {{- /* Every request comes from the load balancer: no limit on failed logins by address. */}}
+            - --auth-behind-tls-proxy
+            {{- else if not (kindIs "invalid" $.Values.auth.failedLoginLimit) }}
+            - --auth-failed-login-limit
+            - {{ $.Values.auth.failedLoginLimit | int64 | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $.Values.auth.reloadGraceSeconds) }}
+            - --auth-reload-grace-secs
+            - {{ $.Values.auth.reloadGraceSeconds | int64 | quote }}
+            {{- end }}
+            {{- end }}
+            - --log-level
+            - {{ $.Values.common.logLevel | quote }}
+            {{- if $.Values.common.logFormat }}
+            - --log-format
+            - {{ $.Values.common.logFormat | quote }}
+            {{- end }}
+            {{- if $.Values.common.requestSamples }}
+            - --scuba-log-file
+            - /dev/stdout
+            {{- end }}
+            {{- if $.Values.metrics.enabled }}
+            - --metrics-host-port
+            - {{ printf "0.0.0.0:%d" (int $.Values.metrics.port) | quote }}
+            {{- if $.Values.metrics.maxSeries }}
+            - --metrics-max-series
+            - {{ $.Values.metrics.maxSeries | int64 | quote }}
+            {{- end }}
+            {{- end }}
+            {{- range concat $.Values.common.extraArgs $svc.extraArgs }}
+            - {{ tpl . $ | quote }}
+            {{- end }}
+            {{- if eq $name "lfsServer" }}
+            - {{ $svc.publicUrl | quote }}
+            {{- end }}
+          {{- with include "mononoke.serverEnv" $ | trim }}
+          env:
+            {{- . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: service
+              containerPort: {{ $svc.port }}
+              protocol: TCP
+            {{- if $.Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ $.Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          {{- $onMetrics := and $.Values.metrics.enabled (eq $.Values.common.probes.readinessEndpoint "metrics") }}
+          {{- if and $.Values.common.probes.enabled $.Values.metrics.enabled }}
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            {{- toYaml $.Values.common.probes.startup | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            {{- toYaml $.Values.common.probes.liveness | nindent 12 }}
+          {{- else if $.Values.common.probes.enabled }}
+          startupProbe:
+            tcpSocket:
+              port: service
+            {{- toYaml $.Values.common.probes.startup | nindent 12 }}
+          livenessProbe:
+            tcpSocket:
+              port: service
+            {{- toYaml $.Values.common.probes.liveness | nindent 12 }}
+          {{- end }}
+          {{- if $.Values.common.probes.enabled }}
+          readinessProbe:
+            {{- if $onMetrics }}
+            # 503 from the moment the server is told to stop.
+            httpGet:
+              path: /readyz
+              port: metrics
+            {{- else if include "mononoke.httpProbe" $ }}
+            # 503 while the server cannot check tokens.
+            httpGet:
+              path: /health_check
+              port: service
+              scheme: HTTPS
+            {{- else }}
+            tcpSocket:
+              port: service
+            {{- end }}
+            {{- toYaml $.Values.common.probes.readiness | nindent 12 }}
+          {{- end }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", {{ $.Values.common.preStopSleepSeconds | quote }}]
+          securityContext:
+            {{- toYaml $.Values.common.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml $svc.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "mononoke.configVolumeMounts" $ | nindent 12 }}
+            - name: tls
+              mountPath: {{ include "mononoke.tlsDir" $ }}
+              readOnly: true
+            {{- /* Whole directories, not subPaths: the servers re-read the token file. */}}
+            {{- if include "mononoke.tokenSecretName" $ }}
+            - name: auth-tokens
+              mountPath: {{ $.Values.common.secretsDir }}/auth
+              readOnly: true
+            {{- end }}
+            {{- if $.Values.auth.oidc }}
+            - name: auth-oidc
+              mountPath: {{ $.Values.common.secretsDir }}/auth-oidc
+              readOnly: true
+            {{- end }}
+            {{- with $.Values.common.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        {{- include "mononoke.configVolumes" $ | nindent 8 }}
+        - name: tls
+          secret:
+            secretName: {{ $.Values.tls.secretName }}
+        {{- if include "mononoke.tokenSecretName" $ }}
+        - name: auth-tokens
+          secret:
+            secretName: {{ include "mononoke.tokenSecretName" $ }}
+        {{- end }}
+        {{- if $.Values.auth.oidc }}
+        - name: auth-oidc
+          configMap:
+            name: {{ include "mononoke.fullname" $ }}-auth
+        {{- end }}
+        {{- if eq $.Values.migrations.mode "initContainer" }}
+        {{- with include "mononoke.migrateVolumes" $ | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+        {{- with $.Values.common.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if $.Values.common.topologySpread.enabled }}
+      topologySpreadConstraints:
+        {{- range $key, $policy := dict "kubernetes.io/hostname" $.Values.common.topologySpread.hostname "topology.kubernetes.io/zone" $.Values.common.topologySpread.zone }}
+        - maxSkew: 1
+          topologyKey: {{ $key }}
+          whenUnsatisfiable: {{ $policy }}
+          labelSelector:
+            matchLabels:
+              {{- include "mononoke.selectorLabels" $selector | nindent 14 }}
+          # Counted within one rollout's pods, so a surge pod can schedule.
+          matchLabelKeys: ["pod-template-hash"]
+        {{- end }}
+      {{- end }}
+      {{- with $.Values.common.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.common.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.common.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}
