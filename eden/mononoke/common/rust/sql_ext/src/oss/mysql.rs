@@ -19,20 +19,36 @@
 //! | `MONONOKE_MYSQL_POOL_MIN` | idle connections a pool keeps open | 2 |
 //! | `MONONOKE_MYSQL_POOL_IDLE_TIMEOUT_MS` | how long further idle connections stay open | 60000 |
 //! | `MONONOKE_MYSQL_CONN_MAX_AGE_MS` | connections are replaced at this age; 0 for never | 1800000 |
-//! | `MONONOKE_MYSQL_CONNECT_TIMEOUT_MS` | time allowed for the first connection to a database | 10000 |
+//! | `MONONOKE_MYSQL_CONNECT_TIMEOUT_MS` | time allowed to get a connection: waiting for a free one when the pool is at its limit, and opening a new one | 10000 |
 //! | `MONONOKE_MYSQL_QUERY_TIMEOUT_MS` | server-side limit for a `SELECT`; 0 for none | 10000 |
+//! | `MONONOKE_MYSQL_WRITE_TIMEOUT_MS` | how long a statement that changes data may take; 0 for no limit | 60000 |
+//! | `MONONOKE_MYSQL_SCHEMA_CHECK` | `compatible`: refuse a database whose schema is behind what this build expects; `strict`: also one that is ahead; `off` | `compatible` |
 //!
 //! There is one pool per database and mode (read-write or read-only), shared
 //! by every store that uses the database.
+//!
+//! Every session sets its own `sql_mode`, isolation level, time zone and
+//! character set, so the server's defaults for those do not matter.
+//!
+//! The client library opens connections and takes them from the pool on its
+//! own, without limits on either. The limits here are therefore put around
+//! each statement that runs outside a transaction and around the start of a
+//! transaction (`statement`): first a bounded wait for the pool to have a
+//! connection to give, then a deadline for connecting and getting an answer.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -49,11 +65,26 @@ use sql::Connection as SqlConnection;
 use sql::sql_common::mysql::ConnectionStats;
 use sql::sql_common::mysql::OssConnection;
 
+use super::errors::ConnectorError;
+use super::errors::MysqlErrorKind;
+use super::errors::classify;
+use super::errors::is_write;
+use super::schema_check::SchemaCheck;
+use super::schema_check::SchemaVersions;
 use super::secrets::read_secret;
 use crate::Connection;
 use crate::SqlConnections;
 
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+/// What the server enforces itself is given this long to arrive as its error.
+const DEADLINE_SLACK: Duration = Duration::from_secs(2);
+/// Read-only connections are looked for at most this often per pool.
+const EVICTION_PAUSE: Duration = Duration::from_secs(5);
+/// MySQL 8's default mode. Strict, so that a value that does not fit is an
+/// error; and without the modes that change how literals are quoted
+/// (NO_BACKSLASH_ESCAPES, ANSI_QUOTES), which the query layer relies on.
+const SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,\
+ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
 /// A connection idle for longer is replaced instead of reused: something on
 /// the way to the server may have dropped it without telling either end.
 const MAX_IDLE: Duration = Duration::from_secs(300);
@@ -80,6 +111,8 @@ pub(crate) struct Settings {
     pub conn_max_age: Option<Duration>,
     pub connect_timeout: Duration,
     pub query_timeout: Option<Duration>,
+    pub write_timeout: Option<Duration>,
+    pub schema_check: SchemaCheck,
 }
 
 impl Settings {
@@ -108,6 +141,14 @@ impl Settings {
                 "MONONOKE_MYSQL_TLS_MODE={other:?}: expected disabled, required, verify-ca or verify-identity"
             ),
         };
+        let schema_check = match var("MONONOKE_MYSQL_SCHEMA_CHECK").as_deref() {
+            None | Some("compatible") => SchemaCheck::Compatible,
+            Some("strict") => SchemaCheck::Strict,
+            Some("off") => SchemaCheck::Off,
+            Some(other) => {
+                bail!("MONONOKE_MYSQL_SCHEMA_CHECK={other:?}: expected compatible, strict or off")
+            }
+        };
         let pool_min = number("MONONOKE_MYSQL_POOL_MIN", 2)? as usize;
         let pool_max = number("MONONOKE_MYSQL_POOL_MAX", 50)? as usize;
         if pool_max == 0 || pool_min > pool_max {
@@ -124,6 +165,8 @@ impl Settings {
             conn_max_age: nonzero(millis("MONONOKE_MYSQL_CONN_MAX_AGE_MS", 1_800_000)?),
             connect_timeout: millis("MONONOKE_MYSQL_CONNECT_TIMEOUT_MS", 10_000)?,
             query_timeout: nonzero(millis("MONONOKE_MYSQL_QUERY_TIMEOUT_MS", 10_000)?),
+            write_timeout: nonzero(millis("MONONOKE_MYSQL_WRITE_TIMEOUT_MS", 60_000)?),
+            schema_check,
         })
     }
 
@@ -212,8 +255,124 @@ impl PoolKey {
         })
     }
 
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         format!("MySQL database `{}` at {}:{}", self.database, self.host, self.port)
+    }
+
+    /// The shard name of the pool's connections: one pool, one label.
+    fn label(&self) -> String {
+        let mut label = format!("{}@{}:{}", self.database, self.host, self.port);
+        if self.readonly {
+            label.push_str(",ro");
+        }
+        if self.read_committed {
+            label.push_str(",rc");
+        }
+        label
+    }
+}
+
+/// What the limits around a statement need to know of its pool.
+pub(crate) struct PoolHandle {
+    pub key: PoolKey,
+    /// What the pool was created with.
+    pub settings: Settings,
+    pool: Pool,
+    evicting: AtomicBool,
+    pub schema: tokio::sync::OnceCell<SchemaVersions>,
+}
+
+impl PoolHandle {
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// Wait until the pool can give out a connection: it has an idle one,
+    /// or room for a new one.
+    async fn wait_for_connection(&self, limit: Duration) -> Result<()> {
+        let metrics = self.pool.metrics();
+        let exhausted = || {
+            metrics.connections_in_pool.load(Ordering::Relaxed) == 0
+                && metrics.connection_count.load(Ordering::Relaxed) >= self.settings.pool_max
+        };
+        if !exhausted() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(2);
+        while exhausted() {
+            if start.elapsed() >= limit {
+                return Err(ConnectorError::PoolExhausted {
+                    database: self.key.describe(),
+                    max: self.settings.pool_max,
+                    waited: limit,
+                }
+                .into());
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    /// Close the pool's idle connections to a server that has become
+    /// read-only, as a primary does when another takes over: new
+    /// connections then reach the new primary. In the background, and not
+    /// more often than every `EVICTION_PAUSE`.
+    fn evict_read_only_connections(self: &Arc<Self>) {
+        if self.evicting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let closed = this.close_read_only_connections().await;
+            if closed > 0 {
+                tracing::warn!(
+                    "closed {} connection(s) to {}: the server they reach is read-only",
+                    closed,
+                    this.key.describe()
+                );
+            }
+            tokio::time::sleep(EVICTION_PAUSE).await;
+            this.evicting.store(false, Ordering::Release);
+        });
+    }
+
+    async fn close_read_only_connections(&self) -> usize {
+        let start = Instant::now();
+        let mut writable = Vec::new();
+        let mut closed = 0;
+        // The pool hands out its idle connections before it opens a new
+        // one, so a connection younger than this loop means they are done.
+        for _ in 0..self.settings.pool_max {
+            let conn = tokio::time::timeout(Duration::from_secs(2), self.pool.get_conn()).await;
+            let Ok(Ok(mut conn)) = conn else {
+                break;
+            };
+            let state: Option<(i64, Option<i64>)> = conn
+                .query_first(
+                    "SELECT @@global.read_only OR @@global.super_read_only, \
+                     TIMESTAMPDIFF(MICROSECOND, @mononoke_connected_at, NOW(6))",
+                )
+                .await
+                .ok()
+                .flatten();
+            match state {
+                Some((0, age)) => {
+                    let age = age.map(|micros| Duration::from_micros(micros.max(0) as u64));
+                    let new = age.is_none_or(|age| age <= start.elapsed());
+                    writable.push(conn);
+                    if new {
+                        break;
+                    }
+                }
+                _ => {
+                    closed += 1;
+                    let _ = conn.disconnect().await;
+                }
+            }
+        }
+        closed
     }
 }
 
@@ -229,24 +388,139 @@ struct Registry {
     pools: HashMap<PoolKey, PoolEntry>,
     // Which pool a connection came from, by the address of its stats. The
     // stats are kept alive here so that an address is never reused.
-    keys: HashMap<usize, (Arc<ConnectionStats>, PoolKey)>,
+    keys: HashMap<usize, (Arc<ConnectionStats>, Arc<PoolHandle>)>,
+    // Pools replaced after their secrets changed, until their last user is
+    // gone.
+    retired: Vec<OssConnection>,
+}
+
+impl Registry {
+    /// Close the retired pools that only this registry still refers to.
+    fn close_unused_retired_pools(&mut self) {
+        let mut still_used = Vec::new();
+        for connection in std::mem::take(&mut self.retired) {
+            // One reference here, one in `keys`.
+            if Arc::strong_count(&connection.stats) > 2 {
+                still_used.push(connection);
+                continue;
+            }
+            self.keys.remove(&(Arc::as_ptr(&connection.stats) as usize));
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = connection.pool.disconnect().await;
+                });
+            }
+        }
+        self.retired = still_used;
+    }
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
+/// The pools by the shard name of their connections, which is what the
+/// query layer has at hand when it runs a statement.
+static HANDLES: LazyLock<RwLock<HashMap<String, Arc<PoolHandle>>>> =
+    LazyLock::new(Default::default);
+static ANY_POOL: AtomicBool = AtomicBool::new(false);
 
-/// Statements run on every new connection.
+fn handle_for_shard(shard_name: &str) -> Option<Arc<PoolHandle>> {
+    if !ANY_POOL.load(Ordering::Relaxed) {
+        return None;
+    }
+    HANDLES
+        .read()
+        .expect("lock poisoned")
+        .get(shard_name)
+        .cloned()
+}
+
+pub(crate) fn handle_for(connection: &Connection) -> Option<Arc<PoolHandle>> {
+    let SqlConnection::OssMysql(oss) = &connection.inner else {
+        return None;
+    };
+    let registry = REGISTRY.lock().expect("lock poisoned");
+    registry
+        .keys
+        .get(&(Arc::as_ptr(&oss.stats) as usize))
+        .map(|(_, handle)| handle.clone())
+}
+
+/// Run a statement outside a transaction, or the start of a transaction, on
+/// the database with this shard name. For a stock MySQL database this waits
+/// for the pool to have a connection for at most the connect timeout, then
+/// allows that time again plus the statement's own limit for connecting and
+/// the answer. A read-only server's answer also makes the pool drop its
+/// connections to that server.
+pub async fn statement<T>(shard_name: &str, fut: impl Future<Output = Result<T>>) -> Result<T> {
+    let Some(handle) = handle_for_shard(shard_name) else {
+        return fut.await;
+    };
+    let settings = &handle.settings;
+    handle.wait_for_connection(settings.connect_timeout).await?;
+    let limit = if is_write() {
+        settings.write_timeout
+    } else {
+        settings.query_timeout.map(|limit| limit + DEADLINE_SLACK)
+    };
+    let result = match limit {
+        None => fut.await,
+        Some(limit) => {
+            let limit = settings.connect_timeout + limit;
+            match tokio::time::timeout(limit, fut).await {
+                Ok(result) => result,
+                Err(_) => Err(ConnectorError::Deadline {
+                    database: handle.key.describe(),
+                    limit,
+                }
+                .into()),
+            }
+        }
+    };
+    if let Err(err) = &result
+        && classify(err) == Some(MysqlErrorKind::ReadOnlyServer)
+    {
+        handle.evict_read_only_connections();
+    }
+    result
+}
+
+/// Pause before another attempt at a transaction that lost a race with a
+/// concurrent one, so that the contenders do not all meet again. Does
+/// nothing for a database that is not a stock MySQL server.
+pub async fn backoff_after_contention(connection: &Connection, attempt: usize) {
+    use std::hash::BuildHasher;
+
+    if !matches!(connection.inner, SqlConnection::OssMysql(_)) {
+        return;
+    }
+    // Up to 5 ms after the first attempt, doubling to at most 320 ms.
+    let ceiling = Duration::from_millis(5) * (1 << attempt.clamp(1, 7).saturating_sub(1));
+    let random = std::hash::RandomState::new().hash_one(attempt);
+    let pause = ceiling.mul_f64((random % 1000) as f64 / 1000.0);
+    tokio::time::sleep(pause).await;
+}
+
+/// Statements run on every new connection. Nothing that queries depend on
+/// is left to the server's defaults, which an operator can change.
 fn init_statements(settings: &Settings, key: &PoolKey) -> Vec<String> {
+    let isolation = if key.read_committed {
+        "READ-COMMITTED"
+    } else {
+        "REPEATABLE-READ"
+    };
     // Literals compare byte by byte, like the columns do; and datetimes mean
     // the same in every session.
-    let mut session = vec!["SESSION time_zone = '+00:00'".to_string()];
+    let mut session = vec![
+        format!("SESSION sql_mode = '{SQL_MODE}'"),
+        "SESSION time_zone = '+00:00'".to_string(),
+        format!("SESSION transaction_isolation = '{isolation}'"),
+        // Tells connections made before a failover from those made after.
+        "@mononoke_connected_at = NOW(6)".to_string(),
+    ];
     if let Some(timeout) = settings.query_timeout {
         session.push(format!(
             "SESSION max_execution_time = {}",
             timeout.as_millis()
         ));
-    }
-    if key.read_committed {
-        session.push("SESSION transaction_isolation = 'READ-COMMITTED'".to_string());
     }
     if key.readonly {
         session.push("SESSION transaction_read_only = ON".to_string());
@@ -302,6 +576,7 @@ pub(crate) fn pool_for(settings: &Settings, key: &PoolKey) -> Result<(OssConnect
     let password = read_secret("password", &key.password_secret)?;
 
     let mut registry = REGISTRY.lock().expect("lock poisoned");
+    registry.close_unused_retired_pools();
     if let Some(entry) = registry.pools.get(key)
         && entry.user == user
         && entry.password == password
@@ -310,11 +585,24 @@ pub(crate) fn pool_for(settings: &Settings, key: &PoolKey) -> Result<(OssConnect
     }
     let opts = build_opts(settings, key, &user, &password, Some(&key.database))?;
     let stats = Arc::new(ConnectionStats::new(key.database.clone()));
-    let connection = OssConnection::new(Pool::new(opts), stats.clone());
+    let pool = Pool::new(opts);
+    let handle = Arc::new(PoolHandle {
+        key: key.clone(),
+        settings: settings.clone(),
+        pool: pool.clone(),
+        evicting: AtomicBool::new(false),
+        schema: tokio::sync::OnceCell::new(),
+    });
+    let connection = OssConnection::new(pool, stats.clone());
     registry
         .keys
-        .insert(Arc::as_ptr(&stats) as usize, (stats, key.clone()));
-    registry.pools.insert(
+        .insert(Arc::as_ptr(&stats) as usize, (stats, handle.clone()));
+    HANDLES
+        .write()
+        .expect("lock poisoned")
+        .insert(key.label(), handle.clone());
+    ANY_POOL.store(true, Ordering::Relaxed);
+    let replaced = registry.pools.insert(
         key.clone(),
         PoolEntry {
             connection: connection.clone(),
@@ -322,13 +610,17 @@ pub(crate) fn pool_for(settings: &Settings, key: &PoolKey) -> Result<(OssConnect
             password,
         },
     );
+    if let Some(replaced) = replaced {
+        registry.retired.push(replaced.connection);
+        registry.close_unused_retired_pools();
+    }
     Ok((connection, true))
 }
 
 pub(crate) fn wrap(connection: OssConnection, key: &PoolKey) -> Connection {
     Connection {
         inner: SqlConnection::OssMysql(connection),
-        shard_name: key.database.clone(),
+        shard_name: key.label(),
     }
 }
 
@@ -379,6 +671,21 @@ pub async fn create_oss_mysql_connections(
     Ok(SqlConnections::new_single(wrap(connection, &key)))
 }
 
+/// The name of the database a stock MySQL connection uses.
+pub fn database_name(connection: &Connection) -> Option<String> {
+    handle_for(connection).map(|handle| handle.key.database.clone())
+}
+
+/// Fail unless the database has the schema that a store with this SQLite
+/// schema needs (see `schema_check`). Connections that are not to a stock
+/// MySQL server pass.
+pub async fn check_schema(connections: &SqlConnections, sqlite_schema: &str) -> Result<()> {
+    let Some(handle) = handle_for(&connections.write_connection) else {
+        return Ok(());
+    };
+    super::schema_check::check(handle.settings.schema_check, &handle, sqlite_schema).await
+}
+
 /// A connection to the same database whose sessions use READ COMMITTED
 /// instead of the server default (REPEATABLE READ), for stores whose writes
 /// would otherwise deadlock on gap locks.
@@ -393,7 +700,7 @@ pub fn with_read_committed(connection: Connection) -> Connection {
         registry
             .keys
             .get(&(Arc::as_ptr(&oss.stats) as usize))
-            .map(|(_, key)| key.clone())
+            .map(|(_, handle)| handle.key.clone())
     };
     let Some(mut key) = key else {
         return connection;
@@ -521,6 +828,11 @@ mod tests {
         assert_eq!(settings.conn_max_age, None);
         assert_eq!(settings.query_timeout, None);
         assert_eq!(settings.connect_timeout, Duration::from_millis(250));
+        assert_eq!(settings.write_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(settings.schema_check, SchemaCheck::Compatible);
+        let strict = settings_from(&[("MONONOKE_MYSQL_SCHEMA_CHECK", "strict")]).unwrap();
+        assert_eq!(strict.schema_check, SchemaCheck::Strict);
+        assert!(settings_from(&[("MONONOKE_MYSQL_SCHEMA_CHECK", "maybe")]).is_err());
 
         assert!(settings_from(&[("MONONOKE_MYSQL_POOL_MAX", "many")]).is_err());
         assert!(settings_from(&[("MONONOKE_MYSQL_POOL_MAX", "0")]).is_err());
@@ -538,14 +850,31 @@ mod tests {
         let settings = settings_from(&[]).unwrap();
         let init = init_statements(&settings, &key(false, false));
         assert_eq!(init[0], "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin");
-        assert_eq!(
-            init[1],
-            "SET SESSION time_zone = '+00:00', SESSION max_execution_time = 10000"
-        );
+        // Strict, and with the quoting rules the query layer writes literals for.
+        assert!(init[1].starts_with("SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,"));
+        assert!(!init[1].contains("NO_BACKSLASH_ESCAPES") && !init[1].contains("ANSI_QUOTES"));
+        assert!(init[1].contains("SESSION time_zone = '+00:00'"));
+        assert!(init[1].contains("SESSION transaction_isolation = 'REPEATABLE-READ'"));
+        assert!(init[1].ends_with("SESSION max_execution_time = 10000"));
 
         let init = init_statements(&settings, &key(true, true));
         assert!(init[1].contains("SESSION transaction_isolation = 'READ-COMMITTED'"));
+        assert!(!init[1].contains("REPEATABLE-READ"));
         assert!(init[1].ends_with("SESSION transaction_read_only = ON"));
+    }
+
+    #[mononoke::test]
+    fn every_pool_has_its_own_label() {
+        let labels = [
+            key(false, false).label(),
+            key(true, false).label(),
+            key(false, true).label(),
+            key(true, true).label(),
+        ];
+        assert_eq!(labels[0], "mononoke@db.example:3306");
+        assert_eq!(labels[3], "mononoke@db.example:3306,ro,rc");
+        let distinct: std::collections::HashSet<_> = labels.iter().collect();
+        assert_eq!(distinct.len(), labels.len());
     }
 
     #[mononoke::test]

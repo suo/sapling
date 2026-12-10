@@ -10,13 +10,17 @@
 //! `MONONOKE_MYSQL_TLS_CA` must name the CA that signed the server
 //! certificate for the TLS test to check verification, and
 //! `MONONOKE_TEST_MYSQL_WRONG_CA` an unrelated CA for it to check rejection.
-//! The read-only server test also needs an account that may set global
-//! variables (`MONONOKE_TEST_MYSQL_ADMIN_USER_SECRET` and
-//! `MONONOKE_TEST_MYSQL_ADMIN_PASSWORD_SECRET`); it makes the whole server
-//! read-only for a moment, so do not run other test binaries beside it.
+//! `MONONOKE_TEST_MYSQL_OTHER_NAME` is a name for the server that is not a
+//! loopback address, to check that it is then verified by default.
+//! Some tests also need an account that may set global variables
+//! (`MONONOKE_TEST_MYSQL_ADMIN_USER_SECRET` and
+//! `MONONOKE_TEST_MYSQL_ADMIN_PASSWORD_SECRET`); they change the whole
+//! server for a moment (read-only, `sql_mode`), so do not run other test
+//! binaries beside them.
 
 use std::collections::HashMap;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -28,7 +32,9 @@ use mysql_async::prelude::Queryable;
 use sql::Connection as SqlConnection;
 use sql_query_telemetry::SqlQueryTelemetry;
 
+use super::ConnectorError;
 use super::MysqlErrorKind;
+use super::check_schema;
 use super::classify;
 use super::create_oss_mysql_connections;
 use super::is_lock_wait_timeout;
@@ -37,6 +43,7 @@ use super::mysql::Settings;
 use super::mysql::build_opts;
 use super::mysql::pool_for;
 use super::mysql::settings;
+use super::mysql::wrap;
 use super::secrets::read_secret;
 use super::should_retry;
 use super::test_db::create_database;
@@ -85,6 +92,14 @@ mononoke_queries! {
     read SelectSession() -> (String, String, String, u64, u64) {
         "SELECT @@session.time_zone, @@session.transaction_isolation, @@collation_connection,
                 @@session.max_execution_time, @@session.transaction_read_only"
+    }
+
+    read SelectSqlMode() -> (String) {
+        "SELECT @@session.sql_mode"
+    }
+
+    read SelectConnectionId() -> (u64) {
+        "SELECT CONNECTION_ID()"
     }
 }
 
@@ -142,6 +157,40 @@ impl Server {
         Ok(key.database)
     }
 
+    /// Connections from a pool with its own limits, where the process-wide
+    /// ones do not suit a test.
+    fn connect_with(&self, database: &str, vars: &[(&str, &str)]) -> Result<SqlConnections> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .chain(std::env::var("MONONOKE_MYSQL_TLS_CA").map(|ca| ("MONONOKE_MYSQL_TLS_CA".to_string(), ca)))
+            .collect();
+        let settings = Settings::from_vars(|name| vars.get(name).cloned())?;
+        let key = self.key(database, false);
+        let (connection, _created) = pool_for(&settings, &key)?;
+        Ok(SqlConnections::new_single(wrap(connection, &key)))
+    }
+
+    /// A connection that may change the server's global settings, if the
+    /// environment names such an account.
+    async fn admin(&self) -> Result<Option<Conn>> {
+        let (Ok(user), Ok(password)) = (
+            std::env::var("MONONOKE_TEST_MYSQL_ADMIN_USER_SECRET"),
+            std::env::var("MONONOKE_TEST_MYSQL_ADMIN_PASSWORD_SECRET"),
+        ) else {
+            eprintln!("MONONOKE_TEST_MYSQL_ADMIN_*_SECRET are not set: skipping");
+            return Ok(None);
+        };
+        let opts = build_opts(
+            settings()?,
+            &self.key("mysql", false),
+            &read_secret("admin user", &user)?,
+            &read_secret("admin password", &password)?,
+            None,
+        )?;
+        Ok(Some(Conn::new(opts).await?))
+    }
+
     async fn connect(&self, database: &str, readonly: bool) -> Result<SqlConnections> {
         create_oss_mysql_connections(
             self.host.clone(),
@@ -175,7 +224,7 @@ async fn queries_round_trip(fb: FacebookInit) -> Result<()> {
     let database = server.database("round_trip")?;
     let connections = server.connect(&database, false).await?;
     let conn = &connections.write_connection;
-    assert_eq!(conn.shard_name(), database);
+    assert!(conn.shard_name().starts_with(&format!("{database}@")));
 
     let hash = vec![0xff_u8; 32];
     let res = InsertRows::query(
@@ -292,7 +341,7 @@ async fn session_settings_and_modes(fb: FacebookInit) -> Result<()> {
     let read_committed = with_read_committed(conn.clone());
     let session = SelectSession::query(&read_committed, telemetry(fb)).await?;
     assert_eq!(session[0].1, "READ-COMMITTED");
-    assert_eq!(read_committed.shard_name(), database);
+    assert_eq!(read_committed.shard_name(), format!("{},rc", conn.shard_name()));
     let session = SelectSession::query(&with_read_committed(read_committed), telemetry(fb)).await?;
     assert_eq!(session[0].1, "READ-COMMITTED");
     let session = SelectSession::query(&conn, telemetry(fb)).await?;
@@ -434,46 +483,243 @@ async fn survives_killed_connections(fb: FacebookInit) -> Result<()> {
     Ok(())
 }
 
+/// How many of these connections the server still has.
+async fn still_connected(admin: &mut Conn, ids: &[u64]) -> Result<usize> {
+    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+    let count: Option<u64> = admin
+        .query_first(format!(
+            "SELECT COUNT(*) FROM information_schema.processlist WHERE id IN ({})",
+            ids.join(", ")
+        ))
+        .await?;
+    Ok(count.unwrap_or(0) as usize)
+}
+
 #[mononoke::fbinit_test]
 async fn read_only_server_is_retryable(fb: FacebookInit) -> Result<()> {
     let Some(server) = Server::from_env() else {
         return Ok(());
     };
-    let (Ok(admin_user), Ok(admin_password)) = (
-        std::env::var("MONONOKE_TEST_MYSQL_ADMIN_USER_SECRET"),
-        std::env::var("MONONOKE_TEST_MYSQL_ADMIN_PASSWORD_SECRET"),
-    ) else {
-        eprintln!("MONONOKE_TEST_MYSQL_ADMIN_*_SECRET are not set: skipping");
+    let Some(mut admin) = server.admin().await? else {
         return Ok(());
     };
     let _exclusive = SERVER_STATE.write().await;
     let database = server.database("failover")?;
-    let connections = server.connect(&database, false).await?;
+    let connections = server.connect_with(&database, &[("MONONOKE_MYSQL_POOL_MAX", "4")])?;
     let conn = &connections.write_connection;
     let insert = |id: u64| async move {
         InsertRows::query(conn, telemetry(fb), &[(&id, &"row".to_string(), &true, &None)]).await
     };
     insert(1).await?;
-
-    let mut admin = Conn::new(build_opts(
-        settings()?,
-        &server.key("mysql", false),
-        &read_secret("admin user", &admin_user)?,
-        &read_secret("admin password", &admin_password)?,
-        None,
-    )?)
-    .await?;
+    // Three connections, idle in the pool by the time the server changes.
+    let held = futures::future::try_join_all((0..3).map(|_| raw_conn(conn))).await?;
+    let mut before = Vec::new();
+    for mut held in held {
+        let id: Option<u64> = held.query_first("SELECT CONNECTION_ID()").await?;
+        before.push(id.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(still_connected(&mut admin, &before).await?, 3);
 
     // What a demoted primary looks like to connections that are already open.
     admin.query_drop("SET GLOBAL read_only = ON").await?;
     let res = insert(2).await;
+    // The pool drops its connections to the read-only server, so that new
+    // ones can reach whatever has taken over.
+    let mut left = 3;
+    for _ in 0..50 {
+        left = still_connected(&mut admin, &before).await?;
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     admin.query_drop("SET GLOBAL read_only = OFF").await?;
     let err = res.unwrap_err();
     assert_eq!(classify(&err), Some(MysqlErrorKind::ReadOnlyServer), "{err:#}");
     assert!(should_retry(&err));
+    assert_eq!(left, 0, "connections to the read-only server were kept");
     assert_eq!(SelectRows::query(conn, telemetry(fb)).await?.len(), 1);
 
     insert(2).await?;
+    let now = SelectConnectionId::query(conn, telemetry(fb)).await?[0].0;
+    assert!(!before.contains(&now));
+    Ok(())
+}
+
+/// The session does not take over what an operator set for the server.
+#[mononoke::fbinit_test]
+async fn sessions_do_not_follow_server_defaults(fb: FacebookInit) -> Result<()> {
+    let Some(server) = Server::from_env() else {
+        return Ok(());
+    };
+    let Some(mut admin) = server.admin().await? else {
+        return Ok(());
+    };
+    let _exclusive = SERVER_STATE.write().await;
+    let saved: Option<(String, String)> = admin
+        .query_first("SELECT @@global.sql_mode, @@global.transaction_isolation")
+        .await?;
+    let (saved_mode, saved_isolation) = saved.unwrap();
+    admin
+        .query_drop(
+            "SET GLOBAL sql_mode = 'NO_BACKSLASH_ESCAPES,ANSI_QUOTES', \
+             GLOBAL transaction_isolation = 'READ-COMMITTED'",
+        )
+        .await?;
+
+    let check = async {
+        // New connections: the database, and so the pool, is new.
+        let database = server.database("defaults")?;
+        let connections = server.connect(&database, false).await?;
+        let conn = &connections.write_connection;
+        let mode = SelectSqlMode::query(conn, telemetry(fb)).await?.remove(0).0;
+        let session = SelectSession::query(conn, telemetry(fb)).await?.remove(0);
+        // A quote and a backslash, the way the query layer writes them.
+        let name = "it's \\ \"quoted\"".to_string();
+        InsertRows::query(conn, telemetry(fb), &[(&1, &name, &true, &None)]).await?;
+        let rows = SelectRows::query(conn, telemetry(fb)).await?;
+        // Too long for VARCHAR(255): an error, not a shorter name.
+        let long = InsertRows::query(conn, telemetry(fb), &[(&2, &"x".repeat(300), &true, &None)]).await;
+        anyhow::Ok((mode, session, name, rows, long))
+    }
+    .await;
+    admin
+        .query_drop(format!(
+            "SET GLOBAL sql_mode = '{saved_mode}', GLOBAL transaction_isolation = '{saved_isolation}'"
+        ))
+        .await?;
+
+    let (mode, session, name, rows, long) = check?;
+    assert!(mode.contains("STRICT_TRANS_TABLES"), "{mode}");
+    assert!(!mode.contains("NO_BACKSLASH_ESCAPES") && !mode.contains("ANSI_QUOTES"), "{mode}");
+    assert_eq!(session.1, "REPEATABLE-READ");
+    assert_eq!(rows, vec![(1, name, true, None)]);
+    let err = long.unwrap_err();
+    assert!(format!("{err:#}").contains("1406"), "{err:#}");
+    Ok(())
+}
+
+fn connector_error(err: &anyhow::Error) -> Option<&ConnectorError> {
+    err.chain().find_map(|cause| cause.downcast_ref())
+}
+
+/// Nothing waits without limit for a connection or for an answer.
+#[mononoke::fbinit_test]
+async fn waiting_is_bounded(fb: FacebookInit) -> Result<()> {
+    let Some(server) = Server::from_env() else {
+        return Ok(());
+    };
+    let _shared = SERVER_STATE.read().await;
+    let database = server.database("limits")?;
+    let connections = server.connect_with(
+        &database,
+        &[
+            ("MONONOKE_MYSQL_POOL_MAX", "1"),
+            ("MONONOKE_MYSQL_POOL_MIN", "0"),
+            ("MONONOKE_MYSQL_CONNECT_TIMEOUT_MS", "400"),
+        ],
+    )?;
+    let conn = &connections.write_connection;
+    InsertRows::query(conn, telemetry(fb), &[(&1, &"one".to_string(), &true, &None)]).await?;
+
+    // The pool's only connection is held by an open transaction.
+    let txn = conn.start_transaction(telemetry(fb)).await?;
+    let start = Instant::now();
+    let err = SelectRows::query(conn, telemetry(fb)).await.unwrap_err();
+    let waited = start.elapsed();
+    assert!(
+        matches!(connector_error(&err), Some(ConnectorError::PoolExhausted { max: 1, .. })),
+        "{err:?}"
+    );
+    assert!(!should_retry(&err));
+    assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(5), "{waited:?}");
+    let err = conn.start_transaction(telemetry(fb)).await.err().unwrap();
+    assert!(connector_error(&err).is_some(), "{err:?}");
+    txn.rollback().await?;
+    // Once it is back, others get it.
+    assert_eq!(SelectRows::query(conn, telemetry(fb)).await?.len(), 1);
+
+    // A write that the server does not answer in time: it waits for a row
+    // another transaction has locked.
+    let database = server.database("deadline")?;
+    let connections = server.connect_with(
+        &database,
+        &[
+            ("MONONOKE_MYSQL_POOL_MAX", "3"),
+            ("MONONOKE_MYSQL_CONNECT_TIMEOUT_MS", "300"),
+            ("MONONOKE_MYSQL_WRITE_TIMEOUT_MS", "500"),
+        ],
+    )?;
+    let conn = &connections.write_connection;
+    InsertRows::query(conn, telemetry(fb), &[(&1, &"one".to_string(), &true, &None)]).await?;
+    let txn = conn.start_transaction(telemetry(fb)).await?;
+    let (txn, _) = UpdateName::query_with_transaction(txn, &1, &"locked".to_string()).await?;
+    let start = Instant::now();
+    let err = UpdateName::query(conn, telemetry(fb), &1, &"late".to_string())
+        .await
+        .unwrap_err();
+    let waited = start.elapsed();
+    assert!(
+        matches!(connector_error(&err), Some(ConnectorError::Deadline { .. })),
+        "{err:?}"
+    );
+    assert!(!should_retry(&err));
+    assert!(waited >= Duration::from_millis(800) && waited < Duration::from_secs(5), "{waited:?}");
+    txn.rollback().await?;
+    Ok(())
+}
+
+/// A store is not opened on a database whose schema is missing or behind.
+#[mononoke::fbinit_test]
+async fn schema_version_is_checked(_fb: FacebookInit) -> Result<()> {
+    let Some(server) = Server::from_env() else {
+        return Ok(());
+    };
+    let _shared = SERVER_STATE.read().await;
+    // The store's SQLite schema: its tables say which migrations it needs.
+    let store = "CREATE TABLE IF NOT EXISTS `bookmarks_update_log` (`id` INTEGER NOT NULL);";
+    let bookkeeping = "CREATE TABLE schema_migrations (schema_group VARCHAR(64) NOT NULL, \
+        version INT NOT NULL, state VARCHAR(16) NOT NULL, PRIMARY KEY (schema_group, version))";
+    let check_store = |label: &'static str, rows: Option<&'static str>, store: &'static str| {
+        let server = &server;
+        async move {
+            let key = server.key(&database_name(label), false);
+            let mut statements = Vec::new();
+            if let Some(rows) = rows {
+                statements.push(bookkeeping.to_string());
+                statements.push(format!("INSERT INTO schema_migrations VALUES {rows}"));
+            }
+            create_database(&key, statements)?;
+            let connections = server.connect(&key.database, false).await?;
+            check_schema(&connections, store).await
+        }
+    };
+    let check = |label, rows| check_store(label, rows, store);
+
+    let err = check("schema_none", None).await.unwrap_err().to_string();
+    assert!(err.contains("does not have the tables of schema group `bookmarks`"), "{err}");
+    let err = check("schema_other", Some("('production', 1, 'applied')")).await.unwrap_err();
+    assert!(err.to_string().contains("does not have the tables of schema group `bookmarks`"));
+    let err = check("schema_old", Some("('bookmarks', 1, 'applied')")).await.unwrap_err().to_string();
+    assert!(
+        err.contains("schema group `bookmarks` is at version 1") && err.contains("expects version"),
+        "{err}"
+    );
+    let err = check(
+        "schema_half",
+        Some("('bookmarks', 1, 'applied'), ('bookmarks', 2, 'applying')"),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("stopped half way"), "{err:#}");
+    check(
+        "schema_ok",
+        Some("('bookmarks', 1, 'applied'), ('bookmarks', 2, 'applied'), ('bookmarks', 3, 'applied')"),
+    )
+    .await?;
+    // A store with tables no migration knows is none of this check's business.
+    check_store("schema_unknown", None, "CREATE TABLE `scratch` (`id` INTEGER);").await?;
     Ok(())
 }
 
@@ -508,6 +754,35 @@ async fn rereads_secrets_for_new_pools(_fb: FacebookInit) -> Result<()> {
     fresh.pool.get_conn().await?.ping().await?;
     let (_, created) = pool_for(settings, &key)?;
     assert!(!created);
+
+    // The replaced pool is closed once nothing uses it any more.
+    let Some(mut admin) = server.admin().await? else {
+        return Ok(());
+    };
+    let id: Option<u64> = fresh.pool.get_conn().await?.query_first("SELECT CONNECTION_ID()").await?;
+    let id = id.unwrap();
+    assert_eq!(still_connected(&mut admin, &[id]).await?, 1);
+    std::fs::write(&user_file, read_secret("admin user", &std::env::var("MONONOKE_TEST_MYSQL_ADMIN_USER_SECRET")?)?)?;
+    std::fs::write(
+        &password_file,
+        read_secret("admin password", &std::env::var("MONONOKE_TEST_MYSQL_ADMIN_PASSWORD_SECRET")?)?,
+    )?;
+    let (rotated, created) = pool_for(settings, &key)?;
+    assert!(created);
+    rotated.pool.get_conn().await?.ping().await?;
+    // Still held by `fresh`: left alone.
+    assert_eq!(still_connected(&mut admin, &[id]).await?, 1);
+    drop(fresh);
+    pool_for(settings, &key)?;
+    let mut left = 1;
+    for _ in 0..50 {
+        left = still_connected(&mut admin, &[id]).await?;
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(left, 0, "the replaced pool kept its connection");
     Ok(())
 }
 
@@ -537,6 +812,27 @@ async fn tls_modes(_fb: FacebookInit) -> Result<()> {
     assert!(connect(vec![mode("disabled")]).await?.is_empty());
     // The server certificate is not signed by a system CA.
     assert!(connect(vec![mode("verify-identity")]).await.is_err());
+
+    // With nothing set, the server is verified unless it is named by a
+    // loopback address: the same server by another name is refused.
+    if let Ok(other_name) = std::env::var("MONONOKE_TEST_MYSQL_OTHER_NAME") {
+        let by_other_name = |vars: Vec<(&'static str, String)>| {
+            let vars: HashMap<&str, String> = vars.into_iter().collect();
+            let settings = Settings::from_vars(|name| vars.get(name).cloned()).unwrap();
+            let mut key = key.clone();
+            key.host = other_name.clone();
+            let opts = build_opts(&settings, &key, &user, &password, None).unwrap();
+            async move { Conn::new(opts).await.map(|_| ()) }
+        };
+        let err = by_other_name(vec![]).await.unwrap_err();
+        assert!(matches!(err, mysql_async::Error::Io(_)), "{err:?}");
+        by_other_name(vec![mode("required")]).await?;
+        if server.host == "127.0.0.1" {
+            assert!(!connect(vec![]).await?.is_empty());
+        }
+    } else {
+        eprintln!("MONONOKE_TEST_MYSQL_OTHER_NAME is not set: not checking the default for other hosts");
+    }
 
     if let Ok(ca) = std::env::var("MONONOKE_MYSQL_TLS_CA") {
         let ca = ("MONONOKE_MYSQL_TLS_CA", ca);

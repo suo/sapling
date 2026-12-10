@@ -1217,7 +1217,7 @@ macro_rules! mononoke_queries {
                         .collect();
 
 
-                    let (fut_stats, (write_res, attempt)) = query_with_retry_no_cache(
+                    let write = query_with_retry_no_cache(
                         |_attempt| [<$name Impl>]::commented_query(
                             connection.sql_connection(),
                             cri_str.as_deref(),
@@ -1229,9 +1229,11 @@ macro_rules! mononoke_queries {
                         &sql_query_tel,
                         granularity,
                         &repo_ids,
-                    )
-                    .try_timed()
-                    .await?;
+                    );
+                    // A write is retried only when that cannot apply it twice.
+                    #[cfg(not(fbcode_build))]
+                    let write = $crate::_macro_internal::as_write(write);
+                    let (fut_stats, (write_res, attempt)) = write.try_timed().await?;
 
                     let opt_tel = write_res.query_telemetry().clone();
 
@@ -1392,7 +1394,7 @@ macro_rules! mononoke_queries {
                     // Check if any parameter is a RepositoryId and pass it to telemetry
                     let repo_ids = $crate::extract_repo_ids_from_queries!($($pname: $ptype; )*);
 
-                    let (fut_stats, (write_res, attempt)) = query_with_retry_no_cache(
+                    let write = query_with_retry_no_cache(
                         |_attempt| [<$name Impl>]::commented_query(
                             connection.sql_connection(),
                             cri_str.as_deref(),
@@ -1404,9 +1406,11 @@ macro_rules! mononoke_queries {
                         &sql_query_tel,
                         granularity,
                         &repo_ids,
-                    )
-                    .try_timed()
-                    .await?;
+                    );
+                    // A write is retried only when that cannot apply it twice.
+                    #[cfg(not(fbcode_build))]
+                    let write = $crate::_macro_internal::as_write(write);
+                    let (fut_stats, (write_res, attempt)) = write.try_timed().await?;
                     let opt_tel = write_res.query_telemetry().clone();
 
                     log_query_telemetry(
@@ -1747,6 +1751,9 @@ where
     T: Send + 'static,
     Fut: Future<Output = Result<T>>,
 {
+    // On stock MySQL, getting a connection and the answer have a limit.
+    #[cfg(not(fbcode_build))]
+    let do_query = |attempt| crate::oss::statement(shard_name, do_query(attempt));
     if justknobs::eval("scm/mononoke:sql_disable_auto_retries", None, None) {
         return Ok((do_query(0).await?, 0));
     }

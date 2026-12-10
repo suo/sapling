@@ -45,6 +45,8 @@ pub trait FbSqlConstruct: SqlConstruct + Sized + Send + Sync + 'static {
             readonly,
         )
         .await?;
+        // MySQL tables are not created here: check that a migration has.
+        sql_ext::oss_mysql::check_schema(&connections, Self::CREATION_QUERY).await?;
         Ok(Self::from_sql_connections(connections))
     }
 }
