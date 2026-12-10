@@ -103,10 +103,15 @@ database (dropped by you afterwards: `mononoke_test_%`):
     export MONONOKE_TEST_MYSQL_SCHEMA_DIR=/tmp/mononoke-test-schemas
     cargo test -p dbbookmarks -p sql_commit_graph_storage ...
 
-The same variables make the integration test harness write an `oss_remote`
-metadata config; with `MONONOKE_TEST_MYSQL_MIGRATE` set to the `migrate.py`
-command line (interpreter and connection options included) each test gets its
-own pair of databases.
+`MONONOKE_TEST_MYSQL_SCHEMA_DIR` is the switch: without it the tests use
+SQLite. Stores whose tests open SQLite themselves are not redirected.
+
+The host, port and secret variables (not the schema directory) also make the
+integration test harness write an `oss_remote` metadata config. With
+`MONONOKE_TEST_MYSQL_MIGRATE` set to the `migrate.py` command line
+(interpreter and connection options included) each test gets its own pair of
+databases. Tests that read or write the SQLite file directly, and fixtures
+that ship one, do not work this way.
 
 ## Changing the schema
 

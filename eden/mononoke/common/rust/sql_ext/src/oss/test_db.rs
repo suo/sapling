@@ -8,20 +8,25 @@
 //! Run the unit tests of SQL-backed stores against a real MySQL server.
 //!
 //! Tests build their stores with `SqlConstruct::with_sqlite_in_memory()`.
-//! When `MONONOKE_TEST_MYSQL_HOST` is set, that call gives each store a fresh
-//! MySQL database instead:
+//! When `MONONOKE_TEST_MYSQL_SCHEMA_DIR` is set, that call gives each store a
+//! fresh MySQL database instead:
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `MONONOKE_TEST_MYSQL_HOST` | server to use; unset means SQLite |
+//! | `MONONOKE_TEST_MYSQL_SCHEMA_DIR` | output of `tools/mysql_schema/prepare_test_schemas.py`; unset means SQLite |
+//! | `MONONOKE_TEST_MYSQL_HOST` | server to use |
 //! | `MONONOKE_TEST_MYSQL_PORT` | default 3306 |
 //! | `MONONOKE_TEST_MYSQL_USER_SECRET`, `MONONOKE_TEST_MYSQL_PASSWORD_SECRET` | `file:///path` references; the user must be allowed to create databases named `mononoke_test_*` |
-//! | `MONONOKE_TEST_MYSQL_SCHEMA_DIR` | output of `tools/mysql_schema/prepare_test_schemas.py` |
 //!
 //! The schema directory maps the SQLite schema a store declares
 //! (`CREATION_QUERY`) to the MySQL statements that create the same tables. A
 //! store without an entry there keeps using SQLite. Databases are not dropped
 //! when a test ends; drop `mononoke_test_%` after a run.
+//!
+//! Servers and tools also create in-memory SQLite stores, for scratch data.
+//! Never set the schema directory for them: the integration test harness
+//! takes the other variables to point a server at MySQL, and leaves this one
+//! out.
 
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -108,11 +113,11 @@ pub fn test_mysql_connections(
     label: &str,
     sqlite_creation_query: &str,
 ) -> Result<Option<SqlConnections>> {
-    let host = match std::env::var("MONONOKE_TEST_MYSQL_HOST") {
-        Ok(host) if !host.is_empty() => host,
+    let schema_dir = match std::env::var("MONONOKE_TEST_MYSQL_SCHEMA_DIR") {
+        Ok(dir) if !dir.is_empty() => dir,
         _ => return Ok(None),
     };
-    let schema_dir = required_var("MONONOKE_TEST_MYSQL_SCHEMA_DIR")?;
+    let host = required_var("MONONOKE_TEST_MYSQL_HOST")?;
     let schema_file = Path::new(&schema_dir).join(format!(
         "{:016x}.sql",
         fnv1a64(sqlite_creation_query.as_bytes())

@@ -34,6 +34,16 @@ pub trait SqlConstruct: Sized + Send + Sync + 'static {
 
     /// Construct an instance from an in-memory SQLite instance
     fn with_sqlite_in_memory() -> Result<Self> {
+        // Tests can be pointed at a MySQL server instead (see `sql_ext::oss_mysql`).
+        #[cfg(not(fbcode_build))]
+        {
+            if let Some(connections) =
+                sql_ext::oss_mysql::test_mysql_connections(Self::LABEL, Self::CREATION_QUERY)?
+            {
+                return Ok(Self::from_sql_connections(connections));
+            }
+        }
+
         let conn = open_sqlite_in_memory()?;
         let database = conn.db_name(0)?;
 
