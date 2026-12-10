@@ -1240,6 +1240,26 @@ struct RawBlobstoreAwsS3 {
   // blobstore.
   5: optional i32 num_concurrent_operations;
 }
+// A blobstore kept in an object store that is selected by URL.
+@rust.Exhaustive
+struct RawBlobstoreObjectStore {
+  // Where the blobs live: gs://bucket/prefix, s3://bucket/prefix,
+  // file:///directory, or memory://name (for tests).
+  1: string url;
+  // Endpoint to use instead of the store's default one, for emulators and
+  // compatible services.
+  2: optional string endpoint;
+  // Region of the bucket, for stores that need one.
+  3: optional string region;
+  // Send unsigned requests and do not look for credentials.
+  4: optional bool anonymous;
+  // Limit the number of concurrent operations.
+  5: optional i32 num_concurrent_operations;
+  // Time allowed for one attempt of one request.
+  6: optional i64 request_timeout_ms;
+  // How many times a request that failed transiently is retried.
+  7: optional i32 max_retries;
+}
 
 // Configuration for a single blobstore. These are intended to be defined in a
 // separate blobstore.toml config file, and then referenced by name from a
@@ -1261,6 +1281,7 @@ union RawBlobstoreConfig {
   // 11: deleted
   12: RawBlobstoreMultiplexedWal multiplexed_wal;
   13: RawBlobstoreAwsS3 aws_s3;
+  14: RawBlobstoreObjectStore object_store;
 }
 
 // A write-only blobstore is one that is not read from in normal operation.

@@ -1884,6 +1884,24 @@ pub enum BlobConfig {
         /// Limit the number of concurrent operations to S3 blobstore.
         num_concurrent_operations: Option<usize>,
     },
+    /// Store in an object store selected by URL
+    ObjectStore {
+        /// Where the blobs live: `gs://bucket/prefix`, `s3://bucket/prefix`,
+        /// `file:///directory` or `memory://name`
+        url: String,
+        /// Endpoint to use instead of the store's default one
+        endpoint: Option<String>,
+        /// Region of the bucket, for stores that need one
+        region: Option<String>,
+        /// Send unsigned requests and do not look for credentials
+        anonymous: bool,
+        /// Limit the number of concurrent operations
+        num_concurrent_operations: Option<usize>,
+        /// Time allowed for one attempt of one request
+        request_timeout: Option<Duration>,
+        /// How many times a request that failed transiently is retried
+        max_retries: Option<u32>,
+    },
 }
 
 impl BlobConfig {
@@ -1895,6 +1913,7 @@ impl BlobConfig {
         match self {
             Disabled | Files { .. } | Sqlite { .. } => true,
             Manifold { .. } | Mysql { .. } | ManifoldWithTtl { .. } | AwsS3 { .. } => false,
+            ObjectStore { url, .. } => url.starts_with("file://") || url.starts_with("memory://"),
             MultiplexedWal { blobstores, .. } => blobstores
                 .iter()
                 .map(|(_, _, config)| config)

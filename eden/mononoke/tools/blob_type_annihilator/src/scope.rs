@@ -109,6 +109,7 @@ pub enum PhysicalStore {
     Mysql { remote: String },
     Files { path: String },
     AwsS3 { bucket: String, region: String },
+    ObjectStore { url: String },
     Disabled,
 }
 
@@ -136,6 +137,9 @@ impl Capability {
             PhysicalStore::AwsS3 { .. } => Capability::Excluded {
                 reason: "retired types were never enabled on AWS S3 storage; not inventoried"
                     .to_string(),
+            },
+            PhysicalStore::ObjectStore { .. } => Capability::Unsupported {
+                reason: "no adapter for URL-configured object stores".to_string(),
             },
             PhysicalStore::Disabled => Capability::Excluded {
                 reason: "administratively disabled blobstore".to_string(),
@@ -354,6 +358,9 @@ fn collect_leaves<'a>(
             bucket: bucket.clone(),
             region: region.name().to_string(),
         }),
+        BlobConfig::ObjectStore { url, .. } => {
+            leaf(PhysicalStore::ObjectStore { url: url.clone() })
+        }
         BlobConfig::MultiplexedWal {
             multiplex_id,
             blobstores,

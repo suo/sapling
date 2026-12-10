@@ -30,6 +30,7 @@ rust_library(
         ":logblob",
         ":multiplexedblob",
         ":multiplexedblob_wal",
+        ":objectstoreblob",
         ":packblob",
         ":prefixblob",
         ":readonlyblob",

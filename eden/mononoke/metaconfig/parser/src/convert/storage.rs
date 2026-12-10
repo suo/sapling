@@ -210,6 +210,21 @@ impl Convert for RawBlobstoreConfig {
                     .map(|x| x.try_into())
                     .transpose()?,
             },
+            RawBlobstoreConfig::object_store(raw) => BlobConfig::ObjectStore {
+                url: raw.url,
+                endpoint: raw.endpoint,
+                region: raw.region,
+                anonymous: raw.anonymous.unwrap_or(false),
+                num_concurrent_operations: raw
+                    .num_concurrent_operations
+                    .map(|x| x.try_into())
+                    .transpose()?,
+                request_timeout: raw
+                    .request_timeout_ms
+                    .map(|ms| u64::try_from(ms).map(Duration::from_millis))
+                    .transpose()?,
+                max_retries: raw.max_retries.map(|x| x.try_into()).transpose()?,
+            },
             RawBlobstoreConfig::UnknownField(f) => {
                 return Err(anyhow!("unsupported blobstore configuration ({f})"));
             }

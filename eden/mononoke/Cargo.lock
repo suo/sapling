@@ -2089,6 +2089,7 @@ dependencies = [
  "mononoke_macros",
  "multiplexedblob",
  "multiplexedblob_wal",
+ "objectstoreblob",
  "packblob",
  "prefixblob",
  "rand_distr",
