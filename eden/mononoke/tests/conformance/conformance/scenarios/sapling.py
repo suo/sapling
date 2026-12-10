@@ -306,9 +306,26 @@ def lazy_fetching(ctx: Context):
     sl.require_plain_checkout(path)
 
 
+# SLAPI refuses repository requests that do not say who is asking.
+CLIENT_INFO = (
+    'X-Client-Info: {"request_info": {"entry_point": "CurlTest", '
+    '"correlator": "conformance"}}'
+)
+
+
 def slapi_probe(ctx: Context, sl: Sl):
     seed = ctx.fixture("sl-seed")
-    return sl.curl(ctx.target.slapi_url.rstrip("/") + f"/{seed.repo.name}/capabilities")
+    url = ctx.target.slapi_url.rstrip("/") + f"/{seed.repo.name}/capabilities"
+    return sl.curl(url, headers=[CLIENT_INFO])
+
+
+def slapi_control(ctx: Context) -> None:
+    """The raw SLAPI request works with a valid login, so a refusal means something."""
+    res = slapi_probe(ctx, ctx.sl)
+    ctx.check(
+        res.status == 200,
+        f"control: SLAPI request with a valid login: {res.describe()}",
+    )
 
 
 def sl_rejected(ctx: Context, who: str) -> None:
@@ -316,6 +333,7 @@ def sl_rejected(ctx: Context, who: str) -> None:
 
     seed = ctx.fixture("sl-seed")
     sl = ctx.sl.as_user(who)
+    slapi_control(ctx)
     expect_challenge(ctx, slapi_probe(ctx, sl), f"SLAPI request as {who}")
     ctx.check(
         sl.clone(seed.repo, "clone", check=False) is None,
@@ -335,11 +353,20 @@ def sl_token_wrong(ctx: Context):
     sl_rejected(ctx, "wrong")
 
 
+@scenario(
+    "sl.auth.token-expired", kind="sl", requires=("token-auth:sapling", "user:expired")
+)
+def sl_token_expired(ctx: Context):
+    """SLAPI with an expired token: 401 with a challenge, and no clone."""
+    sl_rejected(ctx, "expired")
+
+
 @scenario("sl.auth.no-access", kind="sl", requires=("user:noaccess",))
 def sl_no_access(ctx: Context):
     """A user without access to the repository cannot clone it."""
     seed = ctx.fixture("sl-seed")
     sl = ctx.sl.as_user("noaccess")
+    slapi_control(ctx)
     res = slapi_probe(ctx, sl)
     ctx.check(
         res.status in (403, 404), f"SLAPI request without access: {res.describe()}"
