@@ -114,6 +114,9 @@ Metrics (ODS/stats), logging (Scuba), tracing, dashboards, health checks, and pe
 **[6.4 - SCS Reduced Availability Workarounds](6.4-scs-reduced-availability.md)**
 How to work around SCS reduced availability when downstream consequences would be SEV1 or above. Covers immediate mitigation actions, alternative access paths, and guidance for downstream service owners.
 
+**[6.6 - Metrics and Health Endpoints in Open-Source Builds](6.6-metrics-and-health-endpoints.md)**
+The Prometheus metrics and health listener of open-source builds: flags, endpoints, how stats map to metric names, the metrics worth watching, and logs for containers.
+
 ### Appendix A. Future Improvements
 
 **[A.1 - Better Engineering](A.1-better-engineering.md)**

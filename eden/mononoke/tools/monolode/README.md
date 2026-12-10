@@ -11,6 +11,9 @@ A local deployment holds, under one directory: `monolode.json`
 (`name=path` per binary — the shape the integration tests already
 use), `config/`, `configerator/`, `certs/`, `data/`, `run/` (pid and
 bound-address files), `logs/`, and `bin/` for saved binaries.
+Open-source servers also serve Prometheus metrics and health endpoints on a
+loopback port of their own; `monolode status` shows it, and
+`run/<service>.metrics_addr` records it.
 `monolode.json` is only a pointer file: the Deployment and RepoSpecs
 are the source of truth for repos.
 

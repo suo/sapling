@@ -12,6 +12,8 @@ pub mod args;
 mod builder;
 mod extension;
 pub mod monitoring;
+#[cfg(not(fbcode_build))]
+mod ops;
 mod pager;
 mod repos_manager;
 #[cfg(fbcode_build)]

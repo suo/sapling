@@ -73,6 +73,8 @@ use crate::args::parse_config_spec_to_path;
 use crate::extension::AppExtension;
 use crate::extension::AppExtensionBox;
 use crate::extension::BoxedAppExtension;
+#[cfg(not(fbcode_build))]
+use crate::ops::OpsListenerArgs;
 
 pub struct MononokeAppBuilder {
     fb: FacebookInit,
@@ -152,6 +154,11 @@ pub struct EnvironmentArgs {
 
 impl MononokeAppBuilder {
     pub fn new(fb: FacebookInit) -> Self {
+        // Before anything uses a stat: the stats crate keeps the first
+        // backend it sees.
+        #[cfg(not(fbcode_build))]
+        stats_prometheus::register();
+
         MononokeAppBuilder {
             fb,
             extensions: Vec::new(),
@@ -287,6 +294,10 @@ impl MononokeAppBuilder {
 
             app = RuntimeArgs::augment_args_for_update(app);
             app = EnvironmentArgs::augment_args_for_update(app);
+            #[cfg(not(fbcode_build))]
+            {
+                app = OpsListenerArgs::augment_args_for_update(app);
+            }
             for (_type_id, ext) in self.extensions.iter() {
                 app = ext.augment_args(app);
             }
@@ -342,7 +353,10 @@ impl MononokeAppBuilder {
             "A repo filter can't be used on a sharded job: ShardManager decides its repos"
         );
 
-        MononokeApp::new(
+        #[cfg(not(fbcode_build))]
+        let ops_listener_args = OpsListenerArgs::from_arg_matches(&args)?;
+
+        let app = MononokeApp::new(
             self.fb,
             config_mode,
             self.default_service,
@@ -350,7 +364,12 @@ impl MononokeAppBuilder {
             runtime,
             env,
             extension_args.into_iter().collect(),
-        )
+        )?;
+
+        #[cfg(not(fbcode_build))]
+        ops_listener_args.start(app.ready_flag(), app.quiescing_flag())?;
+
+        Ok(app)
     }
 
     fn build_environment(

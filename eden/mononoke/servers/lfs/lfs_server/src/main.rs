@@ -378,6 +378,7 @@ fn main(fb: FacebookInit) -> Result<(), Error> {
                 writer.write_all(bound_addr.as_bytes())?;
                 writer.write_all(b"\n")?;
             }
+            app.ready_flag().set_ready();
 
             let serve = async move {
                 if let Some(tls_acceptor) = tls_acceptor {

@@ -479,6 +479,7 @@ fn main(fb: FacebookInit) -> Result<(), Error> {
                 writer.write_all(bound_addr.as_bytes())?;
                 writer.write_all(b"\n")?;
             }
+            app.ready_flag().set_ready();
 
             if let Some(executor) = args
                 .sharded_executor_args

@@ -379,6 +379,9 @@ impl RepositoryRequestContext {
         let request_context = lfs_ctx
             .request(ctx, repository, host, &headers, method)
             .await?;
+        state
+            .borrow_mut::<RequestContext>()
+            .set_repository_resolved();
 
         // Per-repo config provenance; mutation id is always None until plumbed.
         let source = request_context.repo.repo_config_source();

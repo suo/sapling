@@ -1,0 +1,407 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# Tests for alerts.yml. Run with: promtool test rules alerts_test.yml
+#
+# Samples are 30 seconds apart. Unless a test says otherwise, a failure
+# begins at 10m. An error counter that the server creates on its first error
+# is written "_x20 ...": no sample before 10m.
+
+rule_files: [alerts.yml]
+evaluation_interval: 30s
+
+tests:
+  - name: healthy servers raise no alert
+    interval: 30s
+    input_series:
+      - series: 'up{job="mononoke", instance="a"}'
+        values: '1x80'
+      - series: 'process_start_time_seconds{job="mononoke", instance="a"}'
+        values: '1000x80'
+      - series: 'process_open_fds{job="mononoke", instance="a"}'
+        values: '300x80'
+      - series: 'process_max_fds{job="mononoke", instance="a"}'
+        values: '65536x80'
+      - series: 'mononoke_stats_backend_seconds_since_aggregation{job="mononoke", instance="a"}'
+        values: '0.4x80'
+      - series: 'mononoke_stats_backend_refused_stats_total{job="mononoke", instance="a"}'
+        values: '0x80'
+      - series: 'mononoke_edenapi_request_method_requests_total{job="mononoke", instance="a", method="trees"}'
+        values: '0+300x80'
+      - series: 'mononoke_edenapi_request_method_failure_4xx_total{job="mononoke", instance="a", method="trees"}'
+        values: '0+100x80'
+      # One server error in a thousand requests.
+      - series: 'mononoke_edenapi_request_method_failure_5xx_total{job="mononoke", instance="a", method="trees"}'
+        values: '_x10 1+0.3x70'
+      - series: 'mononoke_git_request_method_requests_total{job="mononoke", instance="a", method="clone"}'
+        values: '0+300x80'
+      - series: 'mononoke_lfs_request_requests_total{job="mononoke", instance="a"}'
+        values: '0+300x80'
+      - series: 'mononoke_scs_server_total_request_start_total{job="mononoke", instance="a"}'
+        values: '0+300x80'
+      - series: 'mononoke_scs_server_total_request_internal_failure_total{job="mononoke", instance="a"}'
+        values: '0x80'
+      - series: 'mononoke_blobstore_get_total{job="mononoke", instance="a", blobstore="main"}'
+        values: '0+3000x80'
+      - series: 'mononoke_blobstore_get_err_total{job="mononoke", instance="a", blobstore="main"}'
+        values: '0x80'
+      - series: 'mononoke_blobstore_put_total{job="mononoke", instance="a", blobstore="main"}'
+        values: '0+30x80'
+      - series: 'mononoke_blobstore_put_err_total{job="mononoke", instance="a", blobstore="main"}'
+        values: '0x80'
+      # A retried query now and then.
+      - series: 'mononoke_sql_telemetry_error_total{job="mononoke", instance="a", shard="main"}'
+        values: '_x10 1+0.5x70'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: MononokeTargetDown, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeTargetsMissing, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeRestarting, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeRuntimeStalled, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeSlapiServerErrors, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeSlapiOutage, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeGitServerErrors, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeGitOutage, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeGitPackfileErrors, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeGitPackfileOutage, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeLfsServerErrors, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeLfsOutage, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeScsInternalErrors, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeScsOutage, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeSlapiSlowRequests, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeGitSlowRequests, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeBlobstoreErrors, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeBlobstoreOutage, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeSqlErrors, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeFileDescriptorsNearLimit, exp_alerts: []}
+      - {eval_time: 40m, alertname: MononokeMetricsRefused, exp_alerts: []}
+
+  # Every git request fails with 5xx for three minutes, then none does.
+  - name: a three minute git outage pages
+    interval: 30s
+    input_series:
+      - series: 'mononoke_git_request_method_requests_total{job="mononoke-git", instance="a", method="ls-refs"}'
+        values: '0+300x80'
+      - series: 'mononoke_git_request_method_failure_5xx_total{job="mononoke-git", instance="a", method="ls-refs"}'
+        values: '_x20 300+300x5 1800x54'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: MononokeGitOutage, exp_alerts: []}
+      - eval_time: 12m30s
+        alertname: MononokeGitOutage
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-git}
+            exp_annotations:
+              summary: "More than half of git requests fail with a server error"
+              description: "100% of git requests to mononoke-git returned 5xx over 2 minutes."
+      - {eval_time: 16m, alertname: MononokeGitOutage, exp_alerts: []}
+      # Too short for the ten minute rule.
+      - {eval_time: 13m, alertname: MononokeGitServerErrors, exp_alerts: []}
+      - {eval_time: 21m, alertname: MononokeGitServerErrors, exp_alerts: []}
+      - {eval_time: 30m, alertname: MononokeGitServerErrors, exp_alerts: []}
+
+  - name: a lasting git outage pages within three minutes
+    interval: 30s
+    input_series:
+      - series: 'mononoke_git_request_method_requests_total{job="mononoke-git", instance="a", method="ls-refs"}'
+        values: '0+300x80'
+      - series: 'mononoke_git_request_method_failure_5xx_total{job="mononoke-git", instance="a", method="ls-refs"}'
+        values: '_x20 300+300x60'
+    alert_rule_test:
+      - {eval_time: 10m30s, alertname: MononokeGitOutage, exp_alerts: []}
+      - eval_time: 12m30s
+        alertname: MononokeGitOutage
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-git}
+            exp_annotations:
+              summary: "More than half of git requests fail with a server error"
+              description: "100% of git requests to mononoke-git returned 5xx over 2 minutes."
+      - {eval_time: 20m, alertname: MononokeGitServerErrors, exp_alerts: []}
+      - eval_time: 21m
+        alertname: MononokeGitServerErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-git}
+            exp_annotations:
+              summary: "More than 5% of git requests fail with a server error"
+              description: "100% of git requests to mononoke-git returned 5xx over 5 minutes."
+
+  # One git request in ten fails: no outage, but it pages after ten minutes.
+  - name: a tenth of git requests failing pages through the ten minute rule
+    interval: 30s
+    input_series:
+      - series: 'mononoke_git_request_method_requests_total{job="mononoke-git", instance="a", method="ls-refs"}'
+        values: '0+300x80'
+      - series: 'mononoke_git_request_method_failure_5xx_total{job="mononoke-git", instance="a", method="ls-refs"}'
+        values: '_x20 30+30x60'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: MononokeGitOutage, exp_alerts: []}
+      - {eval_time: 30m, alertname: MononokeGitOutage, exp_alerts: []}
+      # The five minute rate passes 5% two and a half minutes in.
+      - {eval_time: 21m, alertname: MononokeGitServerErrors, exp_alerts: []}
+      - eval_time: 23m
+        alertname: MononokeGitServerErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-git}
+            exp_annotations:
+              summary: "More than 5% of git requests fail with a server error"
+              description: "10% of git requests to mononoke-git returned 5xx over 5 minutes."
+
+  # With the database or the blobstore failing, SLAPI requests keep their
+  # 200 status and count as failure_mid_response; failure_5xx never appears.
+  - name: a storage failure behind SLAPI pages although no request returns 5xx
+    interval: 30s
+    input_series:
+      - series: 'mononoke_edenapi_request_method_requests_total{job="mononoke-slapi", instance="a", method="bookmarks2"}'
+        values: '0+300x80'
+      - series: 'mononoke_edenapi_request_method_success_total{job="mononoke-slapi", instance="a", method="bookmarks2"}'
+        values: '0+300x80'
+      - series: 'mononoke_edenapi_request_method_failure_mid_response_total{job="mononoke-slapi", instance="a", method="bookmarks2"}'
+        values: '_x20 300+300x60'
+    alert_rule_test:
+      - eval_time: 12m30s
+        alertname: MononokeSlapiOutage
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-slapi}
+            exp_annotations:
+              summary: "More than half of Sapling (SLAPI) requests fail in the server"
+              description: "100% of SLAPI requests to mononoke-slapi returned 5xx or failed after their status line was sent, over 2 minutes."
+      - eval_time: 21m
+        alertname: MononokeSlapiServerErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-slapi}
+            exp_annotations:
+              summary: "More than 5% of Sapling (SLAPI) requests fail in the server"
+              description: "100% of SLAPI requests to mononoke-slapi returned 5xx or failed after their status line was sent, over 5 minutes."
+
+  - name: SLAPI 5xx alone pages
+    interval: 30s
+    input_series:
+      - series: 'mononoke_edenapi_request_method_requests_total{job="mononoke-slapi", instance="a", method="trees"}'
+        values: '0+300x80'
+      - series: 'mononoke_edenapi_request_method_failure_5xx_total{job="mononoke-slapi", instance="a", method="trees"}'
+        values: '_x20 300+300x60'
+    alert_rule_test:
+      - eval_time: 12m30s
+        alertname: MononokeSlapiOutage
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-slapi}
+            exp_annotations:
+              summary: "More than half of Sapling (SLAPI) requests fail in the server"
+              description: "100% of SLAPI requests to mononoke-slapi returned 5xx or failed after their status line was sent, over 2 minutes."
+      - eval_time: 21m
+        alertname: MononokeSlapiServerErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-slapi}
+            exp_annotations:
+              summary: "More than 5% of Sapling (SLAPI) requests fail in the server"
+              description: "100% of SLAPI requests to mononoke-slapi returned 5xx or failed after their status line was sent, over 5 minutes."
+
+  # 3% of requests return 5xx and another 3% fail mid-response: neither is
+  # over the threshold, their sum is.
+  - name: SLAPI 5xx and mid-response failures add up
+    interval: 30s
+    input_series:
+      - series: 'mononoke_edenapi_request_method_requests_total{job="mononoke-slapi", instance="a", method="trees"}'
+        values: '0+300x80'
+      - series: 'mononoke_edenapi_request_method_failure_5xx_total{job="mononoke-slapi", instance="a", method="trees"}'
+        values: '_x20 9+9x60'
+      - series: 'mononoke_edenapi_request_method_failure_mid_response_total{job="mononoke-slapi", instance="a", method="files2"}'
+        values: '_x20 9+9x60'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: MononokeSlapiOutage, exp_alerts: []}
+      - eval_time: 26m
+        alertname: MononokeSlapiServerErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-slapi}
+            exp_annotations:
+              summary: "More than 5% of Sapling (SLAPI) requests fail in the server"
+              description: "6% of SLAPI requests to mononoke-slapi returned 5xx or failed after their status line was sent, over 5 minutes."
+
+  - name: git clones failing while the packfile is sent
+    interval: 30s
+    input_series:
+      - series: 'mononoke_git_request_method_requests_total{job="mononoke-git", instance="a", method="clone"}'
+        values: '0+60x80'
+      - series: 'mononoke_git_request_method_requests_total{job="mononoke-git", instance="a", method="ls-refs"}'
+        values: '0+600x80'
+      - series: 'mononoke_git_request_packfile_read_error_total{job="mononoke-git", instance="a"}'
+        values: '_x20 60+60x60'
+    alert_rule_test:
+      - eval_time: 12m30s
+        alertname: MononokeGitPackfileOutage
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-git}
+            exp_annotations:
+              summary: "More than half of git clones and fetches fail while the packfile is sent"
+              description: "100% of git clones and fetches from mononoke-git failed after their status line was sent, over 2 minutes."
+      - eval_time: 21m
+        alertname: MononokeGitPackfileErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-git}
+            exp_annotations:
+              summary: "More than 5% of git clones and fetches fail while the packfile is sent"
+              description: "100% of git clones and fetches from mononoke-git failed after their status line was sent, over 5 minutes."
+      # These are not 5xx.
+      - {eval_time: 21m, alertname: MononokeGitServerErrors, exp_alerts: []}
+
+  - name: LFS outage
+    interval: 30s
+    input_series:
+      - series: 'mononoke_lfs_request_requests_total{job="mononoke-lfs", instance="a"}'
+        values: '0+300x80'
+      - series: 'mononoke_lfs_request_failure_5xx_total{job="mononoke-lfs", instance="a"}'
+        values: '_x20 300+300x60'
+    alert_rule_test:
+      - eval_time: 12m30s
+        alertname: MononokeLfsOutage
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-lfs}
+            exp_annotations:
+              summary: "More than half of LFS requests fail with a server error"
+              description: "100% of LFS requests to mononoke-lfs returned 5xx over 2 minutes."
+      - eval_time: 21m
+        alertname: MononokeLfsServerErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-lfs}
+            exp_annotations:
+              summary: "More than 5% of LFS requests fail with a server error"
+              description: "100% of LFS requests to mononoke-lfs returned 5xx over 5 minutes."
+
+  - name: SCS outage
+    interval: 30s
+    input_series:
+      - series: 'mononoke_scs_server_total_request_start_total{job="mononoke-scs", instance="a"}'
+        values: '0+300x80'
+      - series: 'mononoke_scs_server_total_request_internal_failure_total{job="mononoke-scs", instance="a"}'
+        values: '0x20 300+300x60'
+    alert_rule_test:
+      - eval_time: 12m30s
+        alertname: MononokeScsOutage
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-scs}
+            exp_annotations:
+              summary: "More than half of source control service requests fail internally"
+              description: "100% of SCS requests to mononoke-scs failed with an internal error over 2 minutes."
+      - eval_time: 21m
+        alertname: MononokeScsInternalErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke-scs}
+            exp_annotations:
+              summary: "More than 5% of source control service requests fail internally"
+              description: "100% of SCS requests to mononoke-scs failed with an internal error over 5 minutes."
+
+  # Every read fails; nothing is written.
+  - name: blobstore reads failing
+    interval: 30s
+    input_series:
+      - series: 'mononoke_blobstore_get_total{job="mononoke", instance="a", blobstore="main"}'
+        values: '0+3000x80'
+      - series: 'mononoke_blobstore_get_err_total{job="mononoke", instance="a", blobstore="main"}'
+        values: '0x20 3000+3000x60'
+      - series: 'mononoke_blobstore_put_total{job="mononoke", instance="a", blobstore="main"}'
+        values: '0x80'
+      - series: 'mononoke_blobstore_put_err_total{job="mononoke", instance="a", blobstore="main"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 12m30s
+        alertname: MononokeBlobstoreOutage
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke, blobstore: main}
+            exp_annotations:
+              summary: "Blobstore main is down"
+              description: "100% of reads and writes of blobstore main from mononoke failed over 2 minutes."
+      - eval_time: 21m
+        alertname: MononokeBlobstoreErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke, blobstore: main}
+            exp_annotations:
+              summary: "Blobstore main is failing"
+              description: "100% of reads and writes of blobstore main from mononoke failed over 5 minutes."
+
+  # Two failed attempts a second against one shard, none against the other.
+  - name: SQL query errors
+    interval: 30s
+    input_series:
+      - series: 'mononoke_sql_telemetry_error_total{job="mononoke", instance="a", shard="main"}'
+        values: '_x20 60+60x60'
+      - series: 'mononoke_sql_telemetry_error_total{job="mononoke", instance="a", shard="other"}'
+        values: '1x80'
+    alert_rule_test:
+      - {eval_time: 14m, alertname: MononokeSqlErrors, exp_alerts: []}
+      - eval_time: 16m
+        alertname: MononokeSqlErrors
+        exp_alerts:
+          - exp_labels: {severity: warning, job: mononoke, shard: main}
+            exp_annotations:
+              summary: "SQL queries against main are failing"
+              description: "mononoke has seen 2 failed SQL query attempts per second against main over 5 minutes."
+
+  - name: a target that cannot be scraped
+    interval: 30s
+    input_series:
+      - series: 'up{job="mononoke", instance="a"}'
+        values: '1x20 0x60'
+      - series: 'up{job="mononoke", instance="b"}'
+        values: '1x80'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: MononokeTargetDown, exp_alerts: []}
+      - eval_time: 16m
+        alertname: MononokeTargetDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke, instance: a}
+            exp_annotations:
+              summary: "Mononoke target a cannot be scraped"
+              description: "Prometheus has not been able to scrape mononoke on a for 5 minutes."
+      - {eval_time: 30m, alertname: MononokeTargetsMissing, exp_alerts: []}
+
+  # Every target leaves service discovery: there is no `up` series to be 0.
+  - name: all targets vanish
+    interval: 30s
+    input_series:
+      - series: 'up{job="mononoke", instance="a"}'
+        values: '1x20 stale'
+      - series: 'up{job="node", instance="a"}'
+        values: '1x80'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: MononokeTargetDown, exp_alerts: []}
+      - {eval_time: 14m, alertname: MononokeTargetsMissing, exp_alerts: []}
+      - eval_time: 16m
+        alertname: MononokeTargetsMissing
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "Prometheus has no Mononoke target"
+              description: "No target of a job matching mononoke.* has been known to Prometheus for 5 minutes."
+
+  # The process answers scrapes and /healthz, but its runtime stopped.
+  - name: a stalled runtime
+    interval: 30s
+    input_series:
+      - series: 'up{job="mononoke", instance="a"}'
+        values: '1x80'
+      - series: 'mononoke_stats_backend_seconds_since_aggregation{job="mononoke", instance="a"}'
+        values: '0.5x20 30+30x60'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: MononokeRuntimeStalled, exp_alerts: []}
+      - eval_time: 13m30s
+        alertname: MononokeRuntimeStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: mononoke, instance: a}
+            exp_annotations:
+              summary: "Mononoke on a is alive but its runtime is stalled"
+              description: "The runtime of mononoke on a last ran its once-a-second stats task 3m 30s ago."
+
+  - name: the series limit is reached
+    interval: 30s
+    input_series:
+      - series: 'mononoke_stats_backend_refused_stats_total{job="mononoke", instance="a"}'
+        values: '0x20 40x60'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: MononokeMetricsRefused, exp_alerts: []}
+      - eval_time: 11m
+        alertname: MononokeMetricsRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, job: mononoke, instance: a}
+            exp_annotations:
+              summary: "Mononoke on a is not exporting some metrics"
+              description: "mononoke on a reached --metrics-max-series, or the part of it that its kind of stat may use; stats created since are not exported. Look for a stat with unbounded names, or raise the limit."

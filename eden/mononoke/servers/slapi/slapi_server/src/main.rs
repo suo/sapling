@@ -47,7 +47,6 @@ use mononoke_app::args::ShutdownTimeoutArgs;
 use mononoke_app::args::TLSArgs;
 use mononoke_app::args::WarmBookmarksCacheExtension;
 use mononoke_app::monitoring::MonitoringAppExtension;
-use mononoke_app::monitoring::ReadyFlagService;
 use openssl::ssl::AlpnError;
 use repo_identity::RepoIdentityRef;
 use scuba_ext::MononokeScubaSampleBuilder;
@@ -305,7 +304,7 @@ fn main(fb: FacebookInit) -> Result<()> {
     let host_port = args.listening_host_port;
     let bound_addr_file = args.bound_address_file;
 
-    let service = ReadyFlagService::new();
+    let service = app.ready_flag();
     let (terminate_sender, terminate_receiver) = oneshot::channel::<()>();
     let will_exit = Arc::new(AtomicBool::new(false));
     let (sm_shutdown_sender, sm_shutdown_receiver) = tokio::sync::oneshot::channel::<bool>();

@@ -4038,6 +4038,7 @@ dependencies = [
  "panichandler",
  "scribe_ext",
  "scuba_ext",
+ "serde_json",
  "tracing",
  "tracing-glog",
  "tracing-log",
@@ -9080,6 +9081,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -12317,6 +12319,7 @@ dependencies = [
  "mononoke_macros",
  "mononoke_repos",
  "mononoke_types",
+ "ops_listener",
  "permission_checker",
  "redactedblobstore",
  "regex",
@@ -12334,6 +12337,7 @@ dependencies = [
  "shutdown_timeout",
  "sql_ext",
  "stats",
+ "stats_prometheus",
  "strum",
  "tls",
  "tokio",
@@ -13573,6 +13577,21 @@ dependencies = [
  "openssl-src",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "ops_listener"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "http 1.6.0",
+ "http-body-util",
+ "hyper 1.11.0",
+ "hyper-util",
+ "mononoke_macros",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -18678,6 +18697,19 @@ dependencies = [
  "stats_traits",
  "tokio",
  "tokio-stream",
+]
+
+[[package]]
+name = "stats_prometheus"
+version = "0.1.0"
+dependencies = [
+ "fbinit",
+ "libc",
+ "mononoke_macros",
+ "regex",
+ "stats",
+ "stats_traits",
+ "tracing",
 ]
 
 [[package]]
