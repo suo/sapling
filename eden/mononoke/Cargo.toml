@@ -33,6 +33,7 @@ members = [
   "blobstore/memblob",
   "blobstore/multiplexedblob",
   "blobstore/multiplexedblob_wal",
+  "blobstore/objectstoreblob",
   "blobstore/packblob",
   "blobstore/packblob/if",
   "blobstore/packblob/if/clients",

@@ -186,6 +186,26 @@ rust_library(
 )
 
 rust_library(
+    name = "objectstoreblob",
+    srcs = glob(["objectstoreblob/src/*.rs"]),
+    autocargo = {"cargo_toml_dir": "objectstoreblob"},
+    test_deps = [
+        "fbsource//third-party/rust:tempfile",
+    ],
+    deps = [
+        "fbsource//third-party/rust:anyhow",
+        "fbsource//third-party/rust:async-trait",
+        "fbsource//third-party/rust:bytes",
+        "fbsource//third-party/rust:futures",
+        "fbsource//third-party/rust:opendal",
+        "fbsource//third-party/rust:tokio",
+        ":blobstore",
+        "//eden/mononoke/common/mononoke_macros:mononoke_macros",
+        "//eden/mononoke/servers/slapi/slapi_server/context:context",
+    ],
+)
+
+rust_library(
     name = "redactedblobstore",
     srcs = glob([
         "redactedblobstore/src/**/*.rs",
