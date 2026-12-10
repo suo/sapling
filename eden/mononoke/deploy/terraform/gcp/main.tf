@@ -16,7 +16,17 @@ locals {
   database_secret_dir = "/etc/mononoke/secrets/database"
   # One zone, or the region.
   cluster_location = coalesce(var.cluster_zone, var.region)
-  application_lb   = var.load_balancer == "application"
+  # A regional cluster's nodes are in three zones unless zones says otherwise.
+  node_zone_count = var.cluster_zone != null ? 1 : length(var.zones) > 0 ? length(var.zones) : 3
+  # Per zone, at creation.
+  node_pool_initial_count = ceil(var.node_count_min / local.node_zone_count)
+  application_lb          = var.load_balancer == "application"
+  internal_lb             = var.load_balancer == "internal"
+  dns_access              = var.control_plane_access == "dns"
+  # Where clients of internal load balancers may come from.
+  internal_client_cidrs = distinct(concat([var.network_cidr, var.pods_cidr], var.internal_client_cidrs))
+  # Which private addresses reach the Kubernetes API's private address.
+  control_plane_private_cidrs = distinct(concat([var.network_cidr, var.pods_cidr], var.control_plane_authorized_cidrs))
   apis = var.enable_apis ? toset([
     "artifactregistry.googleapis.com",
     "cloudkms.googleapis.com",
@@ -53,7 +63,10 @@ resource "time_sleep" "apis" {
 }
 
 # Network: one subnet for nodes with ranges for pods and services, outbound
-# access through NAT, and a peering range for the database's private address.
+# access through NAT unless enable_nat is off, and a peering range for the
+# database's private address. Nodes have no external address: they reach
+# Google's APIs through Private Google Access, which needs the network's
+# default route, and everything else through NAT.
 
 resource "google_compute_network" "this" {
   project                 = var.project
@@ -83,6 +96,8 @@ resource "google_compute_subnetwork" "nodes" {
 }
 
 resource "google_compute_router" "this" {
+  count = var.enable_nat ? 1 : 0
+
   project = var.project
   name    = var.name
   region  = var.region
@@ -90,10 +105,12 @@ resource "google_compute_router" "this" {
 }
 
 resource "google_compute_router_nat" "this" {
+  count = var.enable_nat ? 1 : 0
+
   project                            = var.project
   name                               = var.name
   region                             = var.region
-  router                             = google_compute_router.this.name
+  router                             = google_compute_router.this[0].name
   nat_ip_allocate_option             = "AUTO_ONLY"
   source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
 }
@@ -196,34 +213,86 @@ resource "google_container_cluster" "this" {
   networking_mode = "VPC_NATIVE"
   # Dataplane V2 enforces NetworkPolicy, which the chart relies on.
   datapath_provider = "ADVANCED_DATAPATH"
+  # Internal load balancers made from the chart's Services send only to the
+  # nodes that run a server. Once on, a cluster cannot turn it off.
+  enable_l4_ilb_subsetting = local.internal_lb ? true : null
 
   # The default pool is replaced by the managed one below. Until it is
   # removed it runs one node per zone, which counts against the CPU quota.
   remove_default_node_pool = true
   initial_node_count       = 1
 
+  # That temporary pool runs as the nodes' account as well, not as the
+  # project's default account, which may hold no role.
+  node_config {
+    machine_type    = var.node_machine_type
+    disk_size_gb    = var.node_disk_gb
+    service_account = google_service_account.nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    shielded_instance_config {
+      enable_secure_boot          = true
+      enable_integrity_monitoring = true
+    }
+  }
+
   ip_allocation_policy {
     cluster_secondary_range_name  = "pods"
     services_secondary_range_name = "services"
   }
 
+  # authorized_networks: the API has a public address. dns: a private one
+  # only.
   private_cluster_config {
     enable_private_nodes    = true
-    enable_private_endpoint = false
+    enable_private_endpoint = local.dns_access
     master_ipv4_cidr_block  = var.control_plane_cidr
   }
 
-  # The endpoint has a public address that admits only these ranges, and
-  # not other Google Cloud customers' addresses.
+  # authorized_networks: the public address admits only these ranges, and
+  # not other Google Cloud customers' addresses. dns: the private address
+  # admits the nodes, the pods and the ranges given, and nothing else.
   master_authorized_networks_config {
-    gcp_public_cidrs_access_enabled = false
+    gcp_public_cidrs_access_enabled      = false
+    private_endpoint_enforcement_enabled = local.dns_access ? true : null
 
     dynamic "cidr_blocks" {
-      for_each = var.control_plane_authorized_cidrs
+      for_each = local.dns_access ? local.control_plane_private_cidrs : var.control_plane_authorized_cidrs
 
       content {
         cidr_block = cidr_blocks.value
       }
+    }
+  }
+
+  # dns: kubectl and helm reach the API by the cluster's DNS name, from any
+  # address. Google admits a caller by its IAM identity
+  # (container.clusters.connect) before Kubernetes RBAC sees the request;
+  # client certificates and service account tokens are not accepted there.
+  dynamic "control_plane_endpoints_config" {
+    for_each = local.dns_access ? [1] : []
+
+    content {
+      dns_endpoint_config {
+        allow_external_traffic    = true
+        enable_k8s_certs_via_dns  = false
+        enable_k8s_tokens_via_dns = false
+      }
+
+      ip_endpoints_config {
+        enabled = true
+      }
+    }
+  }
+
+  # No client certificate is issued for the cluster.
+  master_auth {
+    client_certificate_config {
+      issue_client_certificate = false
     }
   }
 
@@ -247,18 +316,28 @@ resource "google_container_cluster" "this" {
   # Container stdout and stderr go to Cloud Logging; system and workload
   # metrics to Cloud Monitoring, with managed Prometheus collection.
   logging_config {
-    enable_components = ["SYSTEM_COMPONENTS", "WORKLOADS"]
+    enable_components = var.cluster_logging_components
   }
 
   monitoring_config {
-    enable_components = ["SYSTEM_COMPONENTS"]
+    enable_components = var.cluster_monitoring_components
 
     managed_prometheus {
       enabled = true
     }
   }
 
-  depends_on = [time_sleep.apis, google_kms_crypto_key_iam_member.cluster_secrets]
+  # Once the default pool is removed the cluster reports a remaining pool's
+  # settings as its own, which would read as a change that replaces it.
+  lifecycle {
+    ignore_changes = [node_config]
+  }
+
+  depends_on = [
+    time_sleep.apis,
+    google_kms_crypto_key_iam_member.cluster_secrets,
+    google_project_iam_member.nodes,
+  ]
 }
 
 resource "google_container_node_pool" "this" {
@@ -266,6 +345,10 @@ resource "google_container_node_pool" "this" {
   name     = "default"
   location = local.cluster_location
   cluster  = google_container_cluster.this.name
+
+  # The autoscaler keeps the pool from shrinking below its minimum but does
+  # not grow it there, so the pool starts with that many.
+  initial_node_count = local.node_pool_initial_count
 
   # Counted over the whole cluster, as on AWS, not per zone.
   autoscaling {
@@ -300,6 +383,11 @@ resource "google_container_node_pool" "this" {
       enable_secure_boot          = true
       enable_integrity_monitoring = true
     }
+  }
+
+  # Only the pool's size at creation; changing it would replace the pool.
+  lifecycle {
+    ignore_changes = [initial_node_count]
   }
 }
 

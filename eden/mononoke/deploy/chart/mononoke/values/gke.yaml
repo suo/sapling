@@ -11,7 +11,9 @@
 # controller, with a Google-managed certificate; it connects to the servers
 # over TLS again, without verifying the certificate in tls.secretName. With
 # "network", a passthrough load balancer per server hands connections to
-# the servers, whose certificate must then be one clients trust.
+# the servers, whose certificate must then be one clients trust. With
+# "internal", the same from inside the network only: pass
+# values/gke-private.yaml after this file.
 
 tls:
   # Any certificate will do behind the application load balancer.
@@ -29,6 +31,12 @@ migrations:
   # database_admin_password_command. The servers' user is made with them.
   secretName: mononoke-database-admin
 
+metrics:
+  # Managed Prometheus has its own kind for alert rules, and no
+  # PrometheusRule.
+  rules:
+    kind: Rules
+
 networkPolicy:
   # Managed Prometheus scrapes from its own namespace, named differently on
   # Autopilot clusters.
@@ -39,7 +47,9 @@ networkPolicy:
             operator: In
             values: [gmp-system, gke-gmp-system]
   egress:
-    # Also the node-local DNS cache, where the cluster runs one.
+    # Also the node-local DNS cache, where the cluster runs one. With
+    # Dataplane V2 it is a pod that queries for the DNS Service are handed
+    # to; without, an address on the node.
     dns:
       - namespaceSelector:
           matchLabels:
@@ -47,6 +57,12 @@ networkPolicy:
         podSelector:
           matchLabels:
             k8s-app: kube-dns
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: node-local-dns
       - ipBlock:
           cidr: 169.254.20.10/32
     # Workload Identity: the pods get their cloud credentials from the
@@ -107,6 +123,9 @@ extraObjects:
   # servers answer, over TLS; a response timeout long enough for a clone;
   # time for requests in flight when a pod leaves; and the request limit.
   - |
+    {{- if and .Values.internalOnly.enabled (or .Values.extraValues.securityPolicy .Values.extraValues.sslPolicy) }}
+    {{- fail "internalOnly: extraValues.securityPolicy and extraValues.sslPolicy configure an application load balancer, which this mode does not have" }}
+    {{- end }}
     {{- if .Values.ingress.enabled }}
     {{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
     {{- $svc := index $.Values.services $name }}

@@ -23,8 +23,13 @@ spec:
 {{- end }}
 {{- if .Values.metrics.rules.content }}
 ---
+{{- if eq .Values.metrics.rules.kind "Rules" }}
+apiVersion: monitoring.googleapis.com/v1
+kind: Rules
+{{- else }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
+{{- end }}
 metadata:
   name: {{ include "mononoke.fullname" . }}
   labels:

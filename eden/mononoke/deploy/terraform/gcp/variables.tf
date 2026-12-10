@@ -64,14 +64,44 @@ variable "control_plane_cidr" {
   default     = "172.16.0.0/28"
 }
 
-variable "control_plane_authorized_cidrs" {
-  description = "Address ranges allowed to reach the Kubernetes API: where kubectl, helm and terraform run. There is no default, because without one nothing can reach the cluster."
-  type        = list(string)
+variable "control_plane_access" {
+  description = "How kubectl and helm reach the Kubernetes API. authorized_networks: at a public address that admits control_plane_authorized_cidrs only. dns: by the cluster's DNS name, from any address, where Google admits a caller by its IAM identity (the permission container.clusters.connect) and Kubernetes RBAC then applies; the API has no public address, and its private one admits the node and pod ranges and control_plane_authorized_cidrs only."
+  type        = string
+  default     = "authorized_networks"
 
   validation {
-    condition     = length(var.control_plane_authorized_cidrs) > 0 && alltrue([for cidr in var.control_plane_authorized_cidrs : can(cidrhost(cidr, 0))])
-    error_message = "Give at least one address range, such as 203.0.113.7/32."
+    condition     = contains(["authorized_networks", "dns"], var.control_plane_access)
+    error_message = "control_plane_access must be authorized_networks or dns."
   }
+}
+
+variable "control_plane_authorized_cidrs" {
+  description = "Address ranges allowed to reach the Kubernetes API by address. With control_plane_access authorized_networks: where kubectl, helm and terraform run; at least one, because nothing else can reach the cluster. With dns: further private ranges for the API's private address, which may be none."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for cidr in var.control_plane_authorized_cidrs : can(cidrhost(cidr, 0))]) && (var.control_plane_access == "dns" || length(var.control_plane_authorized_cidrs) > 0)
+    error_message = "Give at least one address range, such as 203.0.113.7/32, or set control_plane_access to dns."
+  }
+}
+
+variable "enable_nat" {
+  description = "Give nodes and pods a way out to the internet, through Cloud NAT. Off, no router and no NAT gateway are created, and nodes and pods reach Google's APIs only, through Private Google Access: image pulls from Artifact Registry, Workload Identity, Cloud Storage, logging and monitoring keep working, and the database is on a private address. What stops is whatever is fetched from the internet: images from other registries, an import from a public Git host, and the keys of an OIDC issuer outside Google."
+  type        = bool
+  default     = true
+}
+
+variable "cluster_logging_components" {
+  description = "What the cluster sends to Cloud Logging. WORKLOADS is the servers' stdout and stderr."
+  type        = list(string)
+  default     = ["SYSTEM_COMPONENTS", "WORKLOADS"]
+}
+
+variable "cluster_monitoring_components" {
+  description = "What the cluster sends to Cloud Monitoring, beside the metrics that managed Prometheus collects."
+  type        = list(string)
+  default     = ["SYSTEM_COMPONENTS"]
 }
 
 variable "cluster_secrets_encryption" {
@@ -211,6 +241,12 @@ variable "database_storage_gb" {
   default     = 100
 }
 
+variable "database_zone" {
+  description = "The zone the database's primary runs in. Null puts it in cluster_zone, beside a zonal cluster, or leaves the choice to Cloud SQL when the cluster is regional."
+  type        = string
+  default     = null
+}
+
 variable "database_high_availability" {
   description = "Keep a standby in another zone. It doubles the cost of the instance."
   type        = bool
@@ -288,31 +324,47 @@ variable "image_repository_name" {
 }
 
 variable "domain" {
-  description = "Domain the servers are reached under: sl.DOMAIN, git.DOMAIN and lfs.DOMAIN."
+  description = "Domain the servers are reached under: sl.DOMAIN, git.DOMAIN and lfs.DOMAIN. With load_balancer internal the module makes a private DNS zone for it, which answers for every name under the domain inside the network: give the deployment a domain of its own."
   type        = string
 }
 
 variable "dns_zone" {
-  description = "The Cloud DNS managed zone to create the three host names in. Null creates no records: create them yourself from the dns_records output, or the certificate is never issued."
+  description = "The Cloud DNS managed zone to create the three host names in. Null creates no records: create them yourself from the dns_records output, or the certificate is never issued. Not with load_balancer internal, which makes its own zone."
   type        = string
   default     = null
+
+  validation {
+    condition     = var.dns_zone == null || var.load_balancer != "internal"
+    error_message = "With load_balancer internal the module makes a private zone for the domain: leave dns_zone unset."
+  }
 }
 
 variable "load_balancer" {
-  description = "application: one HTTPS load balancer, made by the cluster from the chart's Ingress, ends the clients' TLS and connects to the servers over TLS again. network: one passthrough load balancer per server, made by the cluster from the chart's Services; the servers end TLS with a certificate you supply."
+  description = "application: one HTTPS load balancer, made by the cluster from the chart's Ingress, ends the clients' TLS and connects to the servers over TLS again. network: one passthrough load balancer per server, made by the cluster from the chart's Services; the servers end TLS with a certificate you supply. internal: as network, but each load balancer has a private address of the node subnet and no other, and the host names are in a private DNS zone that only this network sees: the servers are reached from inside the network only."
   type        = string
   default     = "application"
 
   validation {
-    condition     = contains(["application", "network"], var.load_balancer)
-    error_message = "load_balancer must be application or network."
+    condition     = contains(["application", "network", "internal"], var.load_balancer)
+    error_message = "load_balancer must be application, network or internal."
   }
 }
 
 variable "load_balancer_rate_limit" {
-  description = "Requests one client address may make per minute through the application load balancer; more are answered 429. Behind that load balancer the servers cannot tell clients apart, so their own limit on failed logins is off and this stands in for it. 0 sets no limit."
+  description = "Requests one client address may make per minute through the application load balancer; more are answered 429. Behind that load balancer the servers cannot tell clients apart, so their own limit on failed logins is off and this stands in for it. 0 sets no limit. Not used with load_balancer network or internal: clients keep their addresses there, and the servers' own limit applies."
   type        = number
   default     = 3000
+}
+
+variable "internal_client_cidrs" {
+  description = "With load_balancer internal: further address ranges that may reach the servers, beside the node and pod ranges: other subnets of the network, and networks connected to it."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for cidr in var.internal_client_cidrs : can(cidrhost(cidr, 0))])
+    error_message = "Give address ranges, such as 10.20.0.0/16."
+  }
 }
 
 variable "enable_apis" {

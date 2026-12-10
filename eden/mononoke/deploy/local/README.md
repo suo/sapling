@@ -107,3 +107,10 @@ differs from a cluster.
 local/podman-play.sh up
 local/podman-play.sh down
 ```
+
+## Reaching a private deployment
+
+`kube-tunnel.py` is not for this machine's servers: it carries connections
+from a machine outside a private deployment's network to its servers,
+through the Kubernetes API. The operator README has its use, under "Test
+from outside the network".

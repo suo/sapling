@@ -53,6 +53,9 @@ check local local -f "$values/local.yaml"
 check gke gke -f "$values/gke.yaml" -f "$values/example-terraform-gke.json"
 check gke-network gke -f "$values/gke.yaml" -f "$values/example-terraform-gke-network.json"
 check gke-small gke -f "$values/gke.yaml" -f "$values/small.yaml" -f "$values/example-terraform-gke.json"
+check gke-private gke -f "$values/gke.yaml" -f "$values/gke-private.yaml" -f "$values/example-terraform-gke-private.json"
+check gke-private-small gke -f "$values/gke.yaml" -f "$values/gke-private.yaml" -f "$values/small.yaml" \
+    -f "$values/example-terraform-gke-private.json"
 check eks eks -f "$values/eks.yaml" -f "$values/example-terraform-eks.json"
 check eks-network eks -f "$values/eks.yaml" -f "$values/example-terraform-eks-network.json"
 
@@ -85,9 +88,66 @@ for name in before:
 print("a changed bundle gives each of the 3 servers a ConfigMap of another name, which rolls them")
 PYTHON
 
+# The private mode renders nothing that would have an external address: an
+# internal load balancer per server on its reserved private address, no
+# Ingress and nothing of an application load balancer, and servers that end
+# the clients' TLS and limit failed logins themselves.
+python3 - "$out/gke-private.yaml" << 'PYTHON'
+import re, sys
+
+documents = [d for d in open(sys.argv[1]).read().split("\n---") if re.search(r"(?m)^kind:", d)]
+kinds = [re.search(r"(?m)^kind: (\S+)", d).group(1) for d in documents]
+for kind in ("Ingress", "BackendConfig", "FrontendConfig", "ManagedCertificate"):
+    if kind in kinds:
+        sys.exit(f"the private mode renders a {kind}")
+services = [d for d, kind in zip(documents, kinds) if kind == "Service"]
+if len(services) != 3:
+    sys.exit(f"expected three Services, found {len(services)}")
+for service in services:
+    name = re.search(r"(?m)^  name: (\S+)", service).group(1)
+    for words in (
+        "type: LoadBalancer",
+        "networking.gke.io/load-balancer-type: Internal",
+        "externalTrafficPolicy: Local",
+    ):
+        if words not in service:
+            sys.exit(f"{name}: no `{words}`")
+    address = re.search(r'(?m)^  loadBalancerIP: "(10\.10\.0\.\d+)"$', service)
+    if not address:
+        sys.exit(f"{name}: no reserved private address")
+    if "0.0.0.0/0" in service or "10.10.0.0/20" not in service:
+        sys.exit(f"{name}: loadBalancerSourceRanges are not the network's ranges")
+deployments = [d for d, kind in zip(documents, kinds) if kind == "Deployment"]
+for deployment in deployments:
+    name = re.search(r"(?m)^  name: (\S+)", deployment).group(1)
+    if "--auth-behind-tls-proxy" in deployment or "--tls-certificate" not in deployment:
+        sys.exit(f"{name}: does not end the clients' TLS itself")
+policies = [d for d, kind in zip(documents, kinds) if kind == "NetworkPolicy" and "port: service" in d]
+if len(policies) != 3 or any("0.0.0.0/0" in p or "cidr: 10.10.0.0/20" not in p for p in policies):
+    sys.exit("the serving ports are not limited to the network's ranges")
+print("gke-private: 3 internal load balancers on reserved addresses, no Ingress, TLS at the servers")
+PYTHON
+
+# The alert rules take the kind the cluster's monitoring has: Rules of
+# Google's managed Prometheus on GKE, a PrometheusRule elsewhere.
+alerts="$here/../../observability/prometheus/alerts.yml"
+if [ -f "$alerts" ]; then
+    rules_kind() {
+        # shellcheck disable=SC2086
+        helm template mononoke "$chart" --namespace mononoke $example "$@" \
+            --set-file metrics.rules.content="$alerts" --show-only templates/monitoring.yaml |
+            awk '/^kind:/ {printf "%s ", $2}'
+    }
+    kinds="$(rules_kind -f "$out/gke.bundle.json" -f "$values/gke.yaml" -f "$values/example-terraform-gke.json")"
+    kinds="$kinds$(rules_kind -f "$out/eks.bundle.json" -f "$values/eks.yaml" -f "$values/example-terraform-eks.json")"
+    [ "$kinds" = "Rules PrometheusRule " ] || { echo "alert rules render as: $kinds" >&2; exit 1; }
+    echo "alert rules: Rules of managed Prometheus on GKE, a PrometheusRule on EKS"
+fi
+
 # What the chart must refuse, each with the words its message must have.
 gke="-f $out/gke.bundle.json -f $values/gke.yaml -f $values/example-terraform-gke.json"
 network="-f $out/gke.bundle.json -f $values/gke.yaml -f $values/example-terraform-gke-network.json"
+private="-f $out/gke.bundle.json -f $values/gke.yaml -f $values/gke-private.yaml -f $values/example-terraform-gke-private.json"
 refused=0
 refuse() {
     words=$1
@@ -134,6 +194,26 @@ refuse() {
     refuse "specifications of the schema" $gke $example --set pending.authArgs=x
     refuse "specifications of the schema" $gke $example --set migrations.serverPrivileges="ALL; DROP"
     refuse "Does not match pattern" $gke $example --set bootstrap.defaultBranch='main; rm'
+
+    # The private mode, with what belongs to a load balancer it does not have.
+    refuse "internalOnly: an Ingress" $private $example --set ingress.enabled=true
+    refuse "internalOnly: tls.mode loadBalancer" $private $example --set tls.mode=loadBalancer
+    refuse "configure an application load balancer" $private $example --set extraValues.securityPolicy=mononoke
+    refuse "configure an application load balancer" $private $example --set extraValues.sslPolicy=mononoke
+    refuse "internalOnly needs the annotation" $private $example \
+        --set 'services.gitServer.service.annotations.networking\.gke\.io/load-balancer-type=External'
+    refuse "internalOnly needs the annotation" $private $example \
+        --set 'services.lfsServer.service.annotations.networking\.gke\.io/load-balancer-type=null'
+    refuse "internalOnly.serviceAnnotations is empty" $private $example --set internalOnly.serviceAnnotations=null
+    refuse "admits every address" $private $example --set-json 'networkPolicy.ingressFrom=[{"ipBlock":{"cidr":"0.0.0.0/0"}}]'
+    refuse "limit failed logins by client address" $private $example --set services.gitServer.service.externalTrafficPolicy=Cluster
+    refuse "publicly known token" $private $example --set development.token.enabled=true
+    # The private values file with what Terraform outputs for the other
+    # kinds of load balancer.
+    refuse "internalOnly" -f "$out/gke.bundle.json" -f "$values/gke.yaml" -f "$values/gke-private.yaml" \
+        -f "$values/example-terraform-gke.json" $example
+    refuse "internalOnly" -f "$out/gke.bundle.json" -f "$values/gke.yaml" -f "$values/gke-private.yaml" \
+        -f "$values/example-terraform-gke-network.json" $example
 }
 echo "$refused unsafe or broken inputs refused"
 echo "manifests are in $out"

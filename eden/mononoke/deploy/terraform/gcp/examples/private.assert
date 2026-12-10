@@ -1,0 +1,52 @@
+  # Asserted by ../check.sh on a mocked apply of private.tfvars: nothing the
+  # module makes has an external address, or a name the internet resolves.
+
+  assert {
+    condition     = length(google_compute_global_address.ingress) == 0 && length(google_compute_address.service) == 0 && google_compute_global_address.service_networking.address_type == "INTERNAL"
+    error_message = "private.tfvars must reserve no external address."
+  }
+
+  assert {
+    condition     = length(google_compute_address.internal) == 3 && alltrue([for address in google_compute_address.internal : address.address_type == "INTERNAL"])
+    error_message = "private.tfvars must put each server on a private address."
+  }
+
+  assert {
+    condition     = length(google_compute_managed_ssl_certificate.this) == 0 && length(google_compute_ssl_policy.this) == 0 && length(google_compute_security_policy.this) == 0
+    error_message = "private.tfvars must create nothing of an application load balancer."
+  }
+
+  assert {
+    condition     = length(google_dns_record_set.hostnames) == 0 && google_dns_managed_zone.private[0].visibility == "private"
+    error_message = "private.tfvars must keep the host names in a private zone."
+  }
+
+  assert {
+    condition     = length(google_compute_router.this) == 0 && length(google_compute_router_nat.this) == 0
+    error_message = "private.tfvars must create no NAT gateway, which has external addresses."
+  }
+
+  assert {
+    condition     = google_container_cluster.this.private_cluster_config[0].enable_private_nodes && google_container_cluster.this.private_cluster_config[0].enable_private_endpoint && google_container_cluster.this.master_authorized_networks_config[0].private_endpoint_enforcement_enabled && !google_container_cluster.this.master_authorized_networks_config[0].gcp_public_cidrs_access_enabled
+    error_message = "private.tfvars must give neither the nodes nor the Kubernetes API a public address."
+  }
+
+  assert {
+    condition     = google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].allow_external_traffic && !google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].enable_k8s_certs_via_dns && !google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].enable_k8s_tokens_via_dns
+    error_message = "private.tfvars must admit operators at the DNS endpoint by IAM identity only."
+  }
+
+  assert {
+    condition     = output.cluster_dns_endpoint != null && output.cluster_endpoint == output.cluster_dns_endpoint && endswith(output.kubeconfig_command, " --dns-endpoint")
+    error_message = "private.tfvars must point kubectl at the DNS endpoint."
+  }
+
+  assert {
+    condition     = !google_sql_database_instance.this.settings[0].ip_configuration[0].ipv4_enabled && google_storage_bucket.blobs.public_access_prevention == "enforced"
+    error_message = "private.tfvars must keep the database and the bucket private."
+  }
+
+  assert {
+    condition     = output.helm_values.internalOnly.enabled && !output.helm_values.ingress.enabled && alltrue([for name, service in output.helm_values.services : service.service.annotations["networking.gke.io/load-balancer-type"] == "Internal"])
+    error_message = "private.tfvars must tell the chart to make internal load balancers only."
+  }

@@ -7,6 +7,20 @@ stock `git` and `sl`.
 A token is a password. Keep it out of files other users can read, out of
 URLs and out of command lines, where it ends up in shell history and logs.
 
+## A certificate from a private CA
+
+Where the servers' certificate comes from the deployment's own certificate
+authority, its operator hands out the CA's certificate, `ca.crt`. Tell each
+client where it is, once; without that the client refuses the servers.
+
+```sh
+# git, and git-lfs, which reads git's setting
+git config --global http.https://git.example.com/.sslCAInfo /path/to/ca.crt
+git config --global http.https://lfs.example.com/.sslCAInfo /path/to/ca.crt
+```
+
+For `sl`, uncomment `[web]` and `cacerts` in `saplingrc`.
+
 ## git
 
 The token is the password; the user name can be anything. Let git keep it
@@ -86,6 +100,9 @@ Limits of the client, not of the deployment:
   cannot push a merge commit to a server with token login. Rebase instead.
 - Sapling's LFS client cannot send the token: do not turn LFS on for repos
   that `sl` users work in.
+- `sl` stops with `abort: fetching username` when the user it runs as has no
+  entry in the user database, as in a container started with an arbitrary
+  user id. Give that id an entry in `/etc/passwd`.
 
 If the servers' certificate comes from a private CA, `git` needs
 `http.sslCAInfo` set to the CA bundle, and `sl` the `[web]` section that

@@ -432,6 +432,34 @@ the cache and 512Mi for the program itself.
 {{- end }}
 {{- end }}
 
+{{- /* A deployment that must not be reachable from the internet. */}}
+{{- if .Values.internalOnly.enabled }}
+{{- if .Values.ingress.enabled }}
+{{- fail "internalOnly: an Ingress is an application load balancer in front of the servers, which this mode does not have; set ingress.enabled to false" }}
+{{- end }}
+{{- if eq .Values.tls.mode "loadBalancer" }}
+{{- fail "internalOnly: tls.mode loadBalancer is for servers behind a load balancer that ends the clients' TLS; in this mode clients connect to the servers, so tls.mode must be server" }}
+{{- end }}
+{{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
+{{- $svc := index $.Values.services $name }}
+{{- if and $svc.enabled (eq $svc.service.type "LoadBalancer") }}
+{{- if not $.Values.internalOnly.serviceAnnotations }}
+{{- fail "internalOnly.serviceAnnotations is empty: name the annotations that make this cloud create an internal load balancer, as values/gke-private.yaml does" }}
+{{- end }}
+{{- range $annotation, $value := $.Values.internalOnly.serviceAnnotations }}
+{{- if ne (toString (index (default dict $svc.service.annotations) $annotation)) (toString $value) }}
+{{- fail (printf "services.%s.service: internalOnly needs the annotation %s: %s on a Service of type LoadBalancer; it is what gives the load balancer a private address and no other" $name $annotation $value) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $peer := .Values.networkPolicy.ingressFrom }}
+{{- if has (dig "ipBlock" "cidr" "" $peer) (list "0.0.0.0/0" "::/0") }}
+{{- fail "internalOnly: networkPolicy.ingressFrom admits every address; name the ranges of the network that clients come from" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{- /* The database and its migration. */}}
 {{- if and .Values.development.mysql.enabled (eq .Values.migrations.mode "hook") }}
 {{- fail "development.mysql is created with the release, after a pre-install hook would need it: use migrations.mode initContainer" }}

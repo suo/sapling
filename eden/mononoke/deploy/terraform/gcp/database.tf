@@ -4,6 +4,10 @@
 # One password for the user that owns the schema, one for the servers' user.
 # Ephemeral: generated in memory on each run and written only when the
 # password's version variable changes, so no state file ever holds them.
+locals {
+  database_zone = var.database_zone != null ? var.database_zone : var.cluster_zone
+}
+
 ephemeral "random_password" "database_admin" {
   length  = 32
   special = false
@@ -30,6 +34,15 @@ resource "google_sql_database_instance" "this" {
     disk_size         = var.database_storage_gb
     disk_autoresize   = true
     user_labels       = var.labels
+
+    # Beside a zonal cluster by default: every query crosses zones otherwise.
+    dynamic "location_preference" {
+      for_each = local.database_zone == null ? [] : [local.database_zone]
+
+      content {
+        zone = location_preference.value
+      }
+    }
 
     # Deleting an instance deletes its backups with it unless told otherwise.
     deletion_protection_enabled = var.database_deletion_protection
@@ -78,6 +91,11 @@ resource "google_sql_database_instance" "this" {
   # planned, before anything else is touched.
   lifecycle {
     prevent_destroy = true
+
+    precondition {
+      condition     = local.database_zone == null || startswith(coalesce(local.database_zone, "-"), "${var.region}-")
+      error_message = "database_zone must be a zone of the region."
+    }
   }
 
   depends_on = [google_service_networking_connection.this]

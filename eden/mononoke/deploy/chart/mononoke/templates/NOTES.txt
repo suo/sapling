@@ -15,6 +15,12 @@ The servers trust that the load balancer is the only way to their serving ports
 (networkPolicy.ingressFrom) and do not limit failed logins themselves: limit requests
 at the load balancer.
 {{- end }}
+{{- if .Values.internalOnly.enabled }}
+
+internalOnly is on: the servers are reached from inside the network only, at the
+addresses of their Services (kubectl -n {{ .Release.Namespace }} get svc). From anywhere else,
+use kubectl port-forward.
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 
 The network policies do nothing on a cluster that does not enforce NetworkPolicy.

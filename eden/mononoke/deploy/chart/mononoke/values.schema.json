@@ -382,6 +382,9 @@
           "properties": {
             "content": {
               "type": "string"
+            },
+            "kind": {
+              "enum": ["PrometheusRule", "Rules"]
             }
           }
         },
@@ -667,6 +670,21 @@
           "type": "object"
         }
       }
+    },
+    "internalOnly": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "serviceAnnotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
     }
   },
   "definitions": {
@@ -727,6 +745,9 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 65535
+            },
+            "loadBalancerIP": {
+              "type": "string"
             }
           }
         },

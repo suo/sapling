@@ -1,11 +1,16 @@
 # Backup, restore and incidents
 
-**None of this has been run.** There was no cloud account when it was
-written. It is put together from the modules in `terraform/`, the servers'
-source and the clouds' documentation as remembered. Run it once against a
-scratch project, with a repository you can afford to lose, before real
-repositories go in, and correct this file from what you see. The commands
-are for Google Cloud; the last section says what differs on AWS.
+**One part of this has been run, once:** the restore of the database to a
+point in time, on Google Cloud, as the drill at the end of that section,
+on a deployment with test data. The clone was verified and served; it was
+not handed to Terraform. Never run: that hand-over (step 4), a restore of
+objects in the bucket, the loss of the instance, and anything on AWS.
+Those parts are put together from the modules in `terraform/`, the
+servers' source and the clouds' documentation as remembered. Run the drill
+against your own deployment, with a repository you can afford to lose,
+before real repositories go in, and correct this file from what you see.
+The commands are for Google Cloud; the last section says what differs on
+AWS.
 
 ## What is kept
 
@@ -83,9 +88,21 @@ an attacker's push.
 
    ```sh
    kubectl -n mononoke scale deployment -l app.kubernetes.io/instance=mononoke --replicas=0
+   kubectl -n mononoke wait --for=delete pod --timeout=10m \
+       -l 'app.kubernetes.io/instance=mononoke,app.kubernetes.io/component in (mononoke,git-server,lfs-server)'
    ```
 
-2. Choose the time T, in UTC, just before the damage.
+   The pods serve for their shutdown time first, and take pushes in it: a
+   minute, and for a `git_server` with requests in flight up to five more.
+   Wait for them to be gone.
+
+2. Choose the time T, in UTC, just before the damage. T cannot be later
+   than the latest time the instance can be recovered to, which trails the
+   present by minutes (seven, at one reading):
+
+   ```sh
+   gcloud sql instances get-latest-recovery-time mononoke --project PROJECT
+   ```
 
 3. Make a new instance as of T. Point-in-time recovery does not rewind an
    instance; it clones it, under a new name and address.
@@ -93,13 +110,21 @@ an attacker's push.
    ```sh
    gcloud sql instances clone mononoke mononoke-restored \
        --point-in-time 2026-12-09T10:00:00Z --project PROJECT
+   gcloud sql instances describe mononoke-restored --project PROJECT \
+       --format='value(state,ipAddresses[0].ipAddress)'
    ```
 
-   The clone has the databases, the users and their passwords as of T.
+   The clone has the databases, the users and their passwords as of T: a
+   push made half a minute before T was in it, and nothing from after T.
+   It has a new private address from the same range and no public one,
+   and the source's settings, its deletion protection and its backup
+   settings among them. It costs what the source costs for as long as it
+   exists. Cloning a database of 30 MB took eight and a half minutes.
 
 4. Hand the clone to Terraform in place of the old instance. The old one is
    not deleted: it leaves Terraform's state and stays, protected, until you
-   have verified the restore and delete it by hand.
+   have verified the restore and delete it by hand
+   ([Delete an instance](#delete-an-instance)).
 
    ```sh
    cd terraform/gcp
@@ -128,8 +153,12 @@ an attacker's push.
    input, render, and `helm upgrade` with `--set
    services.mononoke.replicas=0` and the same for `gitServer` and
    `lfsServer`, so that the config and the network policy change while the
-   servers stay down. The migration hook runs against the clone and finds
-   the schema in place.
+   servers stay down. The address is in three places: the config's
+   database host, the chart's `database.host`, and
+   `networkPolicy.egress.database`, without which no pod reaches the
+   clone. The migration hook runs against the clone and finds the schema
+   in place: its log says "at version" for each schema, and "applied" for
+   none.
 
 6. Verify every repo before anyone can write, with the repo lifecycle
    runbook's oracle (`eden/mononoke/docs/6.7-repository-lifecycle.md`), as
@@ -146,6 +175,8 @@ an attacker's push.
    A pass means every bookmark's commits, files and derived data load from
    the bucket: the database at T and the bucket fit. A failure names what
    is missing; restore that object's version (below) and verify again.
+   In the drill a repo of a few commits took 15 seconds and one of 2,000
+   commits a minute and a half.
 
 7. Start the servers: `helm upgrade` without the replica overrides.
 
@@ -159,6 +190,54 @@ backup onto the same instance (`gcloud sql backups list --instance
 mononoke`, then `gcloud sql backups restore ID --restore-instance
 mononoke`): the address stays, nothing in Terraform or the config changes,
 and steps 1, 6, 7 and 8 are all there is. You lose up to a day.
+
+### Delete an instance
+
+The instance you restored from, once the restore has held for as long as
+you want a way back; or a clone you do not keep. Name it with care: the
+commands do not ask.
+
+```sh
+gcloud sql instances describe INSTANCE --project PROJECT \
+    --format='value(name,createTime,ipAddresses[0].ipAddress)'
+gcloud sql instances patch INSTANCE --no-deletion-protection --project PROJECT
+gcloud sql instances delete INSTANCE --project PROJECT
+gcloud sql backups list --project PROJECT     # also those of deleted instances
+```
+
+The delete takes the final backup that the instance's settings ask for,
+kept `database_final_backup_retention_days`; a request to delete without
+one is refused. The instance's automated backups stay as well, for their
+own retention.
+
+### A restore drill
+
+The restore above without keeping its result: the clone is verified and
+served, then the deployment goes back to the instance it had, and the
+clone is deleted. Terraform is not touched and nothing pushed is lost. It
+is an outage while it runs: 15 minutes from stopping the servers to
+serving the restored data in the one run so far, with a database of 30 MB,
+of which the clone took eight and a half.
+
+1. Note a repo's refs (`git ls-remote`), push something, note T, wait a
+   few minutes, and push something you will recognise: the damage.
+2. Steps 1 to 3 above, once T can be recovered to.
+3. Step 5 by hand, as Terraform does not know the clone: render the config
+   input with the clone's address as the database host, and `helm upgrade`
+   with the bundle, the three `replicas=0` overrides, and
+
+   ```sh
+   --set database.host=ADDRESS \
+   --set-json 'networkPolicy.egress.database=[{"ipBlock":{"cidr":"ADDRESS/32"}}]'
+   ```
+
+4. Steps 6 and 7 with the same values. The repo's refs must be those you
+   noted, with the push from before T and without the damage, and a clone
+   of it must pass `git fsck`.
+5. Go back: `helm upgrade` with the values the deployment had. It replaces
+   every server pod, so none remembers the clone's data. The damage is
+   there again; what was pushed to the clone is not.
+6. Delete the clone, as above.
 
 ## Restore objects in the bucket
 
