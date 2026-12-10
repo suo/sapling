@@ -191,6 +191,12 @@ a repository. They are off by default and must stay off with this schema;
 before turning them on, replace the unique key by a plain index in a new
 migration and turn the guard knobs of the same family on.
 
+A database that ran with concurrent writers before that key existed may
+hold an id twice. The migration that adds the key then fails with a
+duplicate entry and changes nothing; find the rows with
+`SELECT repo_id, id, COUNT(*) FROM bookmarks_update_log GROUP BY repo_id, id HAVING COUNT(*) > 1`,
+give all but one of each a new id above the largest, and run `apply` again.
+
 ### What is not in MySQL
 
 Only the metadata config has the `oss_remote` variant. The ephemeral store

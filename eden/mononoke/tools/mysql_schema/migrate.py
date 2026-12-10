@@ -270,11 +270,16 @@ def run_apply(conn, database, groups, migrations, lock_timeout):
                         try:
                             cur.execute(statement)
                         except Exception as e:
+                            recorded = (
+                                f"Statements 1 to {number - 1} are recorded as applied"
+                                if number > 1
+                                else "None of its statements is recorded as applied"
+                            )
                             raise MigrationError(
                                 f"{group} -> {database}: migration {m.version} ({m.name}) failed at statement "
                                 f"{number} of {len(statements)}: {e}\n"
                                 f"statement:\n{statement}\n"
-                                f"Statements 1 to {number - 1} are recorded as applied. Fix the cause (the file "
+                                f"{recorded}. Fix the cause (the file "
                                 f"may be changed from statement {number} on) and run `apply` again. If statement "
                                 f"{number} did take effect, record it: "
                                 f"resolve {group}={database} {m.version} {number}"
