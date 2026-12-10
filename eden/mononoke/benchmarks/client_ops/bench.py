@@ -461,6 +461,8 @@ class Bench:
             server.stop()
 
     repo_kinds: dict[str, str] = {}
+    # Set when an operation failed without ending its scenario.
+    failed = False
     # The main bookmark of an sl repo when it is not `main`.
     sl_bookmarks: dict[str, str] = {}
     # Servers whose usage the current scenario's rows report.
@@ -735,21 +737,25 @@ class Bench:
         return row
 
     def clone(self, scenario, op, repo, head, *flags, params=None):
-        """Clone and check that the clone is at `head`."""
+        """Clone and check that the clone is at `head`. A clone that fails is
+        recorded as failed and the scenario goes on."""
         dest = self.work / "clones" / f"{repo}-{op}-{len(self.results)}"
         row = self.measure(
             scenario,
             op,
             self.git_argv("clone", "--quiet", *flags, self.git_url(repo), str(dest)),
             params=params,
+            check=False,
         )
         got = self.run(self.git_argv("-C", str(dest), "rev-parse", "HEAD"), check=False)
         got = got.stdout.decode().strip()
-        if got != head:
+        if row["exit"] == 0 and got != head:
             row["exit"] = 1
             row["error"] = f"the clone is at {got[:60]!r}, not at {head}"
+        if row["exit"] != 0:
+            self.failed = True
+            log(f"{op} FAILED: {row['error'][-300:]}")
             self.save()
-            raise RuntimeError(f"{op}: {row['error']}")
         return row, dest
 
     def clone_set(self, scenario, repo, head, params, label=""):
@@ -1300,7 +1306,7 @@ def main() -> None:
         bench.stop_all()
         bench.save()
     print(markdown(bench.results))
-    sys.exit(1 if failed else 0)
+    sys.exit(1 if failed or bench.failed else 0)
 
 
 if __name__ == "__main__":
