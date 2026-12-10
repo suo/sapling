@@ -1,0 +1,167 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+# Alert rules for Mononoke servers scraped from their metrics listener
+# (--metrics-host-port). They assume the scrape jobs match job=~"mononoke.*";
+# adjust the selector and the thresholds to the deployment.
+#
+# Check with: promtool check rules alerts.yml
+
+groups:
+  - name: mononoke-availability
+    rules:
+      - alert: MononokeTargetDown
+        expr: up{job=~"mononoke.*"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Mononoke target {{ $labels.instance }} cannot be scraped"
+          description: "Prometheus has not been able to scrape {{ $labels.job }} on {{ $labels.instance }} for 5 minutes."
+
+      - alert: MononokeRestarting
+        expr: changes(process_start_time_seconds{job=~"mononoke.*"}[30m]) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "Mononoke on {{ $labels.instance }} keeps restarting"
+          description: "{{ $labels.job }} on {{ $labels.instance }} started {{ $value }} times in 30 minutes."
+
+  - name: mononoke-requests
+    rules:
+      - alert: MononokeSlapiServerErrors
+        expr: |
+          sum by (job) (rate(mononoke_edenapi_request_method_failure_5xx_total{job=~"mononoke.*"}[5m]))
+            / sum by (job) (rate(mononoke_edenapi_request_method_requests_total{job=~"mononoke.*"}[5m]))
+            > 0.05
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 5% of Sapling (SLAPI) requests fail with a server error"
+          description: "{{ $value | humanizePercentage }} of SLAPI requests to {{ $labels.job }} returned 5xx over 5 minutes."
+
+      - alert: MononokeGitServerErrors
+        expr: |
+          sum by (job) (rate(mononoke_git_request_method_failure_5xx_total{job=~"mononoke.*"}[5m]))
+            / sum by (job) (rate(mononoke_git_request_method_requests_total{job=~"mononoke.*"}[5m]))
+            > 0.05
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 5% of git requests fail with a server error"
+          description: "{{ $value | humanizePercentage }} of git requests to {{ $labels.job }} returned 5xx over 5 minutes."
+
+      - alert: MononokeSlapiFailedResponses
+        expr: |
+          sum by (job) (rate(mononoke_edenapi_request_method_failure_mid_response_total{job=~"mononoke.*"}[5m]))
+            / sum by (job) (rate(mononoke_edenapi_request_method_requests_total{job=~"mononoke.*"}[5m]))
+            > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of Sapling (SLAPI) responses fail after their status line was sent"
+          description: "{{ $value | humanizePercentage }} of SLAPI responses from {{ $labels.job }} started with a success status and then carried an error. These do not count as 5xx."
+
+      - alert: MononokeGitPackfileErrors
+        expr: |
+          sum by (job) (rate(mononoke_git_request_packfile_read_error_total{job=~"mononoke.*"}[5m]))
+            / sum by (job) (rate(mononoke_git_request_method_requests_total{job=~"mononoke.*", method=~"clone|pull"}[5m]))
+            > 0.05
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 5% of git clones and fetches fail while the packfile is sent"
+          description: "{{ $value | humanizePercentage }} of git clones and fetches from {{ $labels.job }} failed after their status line was sent. These do not count as 5xx."
+
+      - alert: MononokeLfsServerErrors
+        expr: |
+          sum by (job) (rate(mononoke_lfs_request_failure_5xx_total{job=~"mononoke.*"}[5m]))
+            / sum by (job) (rate(mononoke_lfs_request_requests_total{job=~"mononoke.*"}[5m]))
+            > 0.05
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 5% of LFS requests fail with a server error"
+          description: "{{ $value | humanizePercentage }} of LFS requests to {{ $labels.job }} returned 5xx over 5 minutes."
+
+      - alert: MononokeScsInternalErrors
+        expr: |
+          sum by (job) (rate(mononoke_scs_server_total_request_internal_failure_total{job=~"mononoke.*"}[5m]))
+            / sum by (job) (rate(mononoke_scs_server_total_request_start_total{job=~"mononoke.*"}[5m]))
+            > 0.05
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 5% of source control service requests fail internally"
+          description: "{{ $value | humanizePercentage }} of SCS requests to {{ $labels.job }} failed with an internal error over 5 minutes."
+
+      - alert: MononokeSlapiSlowRequests
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, method, le) (rate(mononoke_edenapi_request_method_duration_ms_bucket{job=~"mononoke.*"}[10m]))
+          ) > 30000
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SLAPI method {{ $labels.method }} is slow"
+          description: "The 95th percentile of {{ $labels.method }} on {{ $labels.job }} has been above 30 seconds for 15 minutes."
+
+      - alert: MononokeGitSlowRequests
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, method, le) (rate(mononoke_git_request_method_duration_ms_bucket{job=~"mononoke.*"}[10m]))
+          ) > 300000
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Git method {{ $labels.method }} is slow"
+          description: "The 95th percentile of git {{ $labels.method }} on {{ $labels.job }} has been above 5 minutes for 15 minutes."
+
+  - name: mononoke-storage
+    rules:
+      - alert: MononokeBlobstoreErrors
+        expr: |
+          (
+            sum by (job, blobstore) (rate(mononoke_blobstore_get_err_total{job=~"mononoke.*"}[5m]))
+            + sum by (job, blobstore) (rate(mononoke_blobstore_put_err_total{job=~"mononoke.*"}[5m]))
+          )
+            / (
+              sum by (job, blobstore) (rate(mononoke_blobstore_get_total{job=~"mononoke.*"}[5m]))
+              + sum by (job, blobstore) (rate(mononoke_blobstore_put_total{job=~"mononoke.*"}[5m]))
+            )
+            > 0.01
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Blobstore {{ $labels.blobstore }} is failing"
+          description: "{{ $value | humanizePercentage }} of reads and writes of blobstore {{ $labels.blobstore }} from {{ $labels.job }} failed over 5 minutes."
+
+  - name: mononoke-process
+    rules:
+      - alert: MononokeFileDescriptorsNearLimit
+        expr: process_open_fds{job=~"mononoke.*"} / process_max_fds{job=~"mononoke.*"} > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Mononoke on {{ $labels.instance }} is close to its file descriptor limit"
+          description: "{{ $labels.job }} on {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its file descriptors."
+
+      - alert: MononokeMetricsSeriesDropped
+        expr: increase(mononoke_stats_backend_dropped_series_total{job=~"mononoke.*"}[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Mononoke on {{ $labels.instance }} stopped exporting new metrics"
+          description: "{{ $labels.job }} on {{ $labels.instance }} reached --metrics-max-series; stats created since are not exported. Look for a stat with unbounded names, or raise the limit."
