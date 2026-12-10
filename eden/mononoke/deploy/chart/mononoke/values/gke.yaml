@@ -41,7 +41,9 @@ networkPolicy:
             operator: In
             values: [gmp-system, gke-gmp-system]
   egress:
-    # Also the node-local DNS cache, where the cluster runs one.
+    # Also the node-local DNS cache, where the cluster runs one. With
+    # Dataplane V2 it is a pod that queries for the DNS Service are handed
+    # to; without, an address on the node.
     dns:
       - namespaceSelector:
           matchLabels:
@@ -49,6 +51,12 @@ networkPolicy:
         podSelector:
           matchLabels:
             k8s-app: kube-dns
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: node-local-dns
       - ipBlock:
           cidr: 169.254.20.10/32
     # Workload Identity: the pods get their cloud credentials from the
