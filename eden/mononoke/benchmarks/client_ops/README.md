@@ -39,14 +39,16 @@ deployment.
 
 | Scenario | What it runs |
 |---|---|
-| `git-push-ladder` | For N in `--push-sizes`: a new repository, a first push of `--files` files, then N commits in one push, then a full, a shallow and a blobless clone. |
+| `git-push-ladder` | For N in `--push-sizes`: a new repository, a first push of `--files` files, then N commits in one push, then a full, a shallow and a blobless clone. With `--cold-clones`, the three clones again, each from a server that has just restarted. |
 | `git-push-split` | The same `--split-total` commits as 1, 10 and 100 pushes. |
 | `git-push-shapes` | One commit touching `--many-files` files; a directory of `--wide-entries` files added, then edited; a `--large-file-mb` file; then the three clones. |
 | `sl` | `sl push --to main` of stacks of `--sl-stack-sizes` commits, `sl clone` cold and warm, `sl pull`, `sl goto`. |
 | `git-large` | A repository of `--large-commits` commits and `--large-files` files, imported with `gitimport`; clones (full, shallow, blobless) right after a server restart and again warm; a push of `--fetch-commits` commits; `git fetch` into a full and a shallow clone. |
 | `sl-large` | The same repository through `sl clone`, `sl push`, `sl pull`. |
 | `git-concurrent` | `--clients` clients at once: full clones and shallow clones of one repository, twice each, then a first push and a push of `--concurrent-push-commits` commits to a repository per client. |
+| `git-push-stream` | `--clients` clients, each with a branch of its own in one repository, push one small commit after the other for `--stream-seconds`. Reports the pushes' p50, p90 and maximum, and lists every push of `--stream-slow-seconds` or more with its time. |
 | `idle` | Nothing for a minute: what the servers do unasked. |
+| `hold` | Keeps the servers up for work by hand. `hold.json` in the work directory has the git command, the URL and the environment of a client; removing it ends the scenario. |
 
 ## Output
 
@@ -64,32 +66,41 @@ row has:
   advertised the new head.
 - `request_counters`: SQL reads and writes summed over the requests the
   operation made, from the request log (`--scuba-log-file`).
-- `process_counters`: blobstore gets, puts and presence checks, from the
-  servers' Prometheus endpoint when the binaries have
-  `--metrics-host-port`. They count calls into the blobstore, before any
-  cache.
+- `process_counters`: from the servers' Prometheus endpoint when the
+  binaries have `--metrics-host-port`. Blobstore gets, puts and presence
+  checks (calls into the blobstore, before any cache); single-bookmark
+  reads; with MySQL, statements and connections taken per database, failed
+  queries by name, retried attempts and lost races; with an object store,
+  its requests with their mean time, and the time spent waiting for one of
+  its request slots.
 - `proxies`: with `--proxy-control NAME=URL`, the requests each
   `latency_proxy.py` saw during the operation, which are the round trips
-  that reached the backend, and the most connections open at once.
+  that reached the backend, the connections opened, and the most open at
+  once.
 
 A clone that does not end at the expected commit is recorded as failed.
 
 ## Modelling remote storage
 
-`latency_proxy.py` is a TCP proxy that delays the first byte of every
-request burst by a fixed or random time, and counts the bursts:
+`latency_proxy.py` is a TCP proxy that holds every request, and if asked
+every response, for a fixed or random time, and counts the requests and
+the connections:
 
-    latency_proxy.py --listen 13306 --upstream DB_HOST:3306 --delay-ms 1 --control 13307
-    latency_proxy.py --listen 19000 --upstream STORE_HOST:9000 --delay-ms 20-50 --control 19001 --log requests.log
+    latency_proxy.py --listen 13306 --upstream DB_HOST:3306 --delay-ms 1 --response-delay-ms 1 --control 13307
+    latency_proxy.py --listen 19000 --upstream STORE_HOST:9000 --delay-ms 15-25 \
+        --method-delay-ms PUT=80-100 --control 19001 --log requests.log
 
 Point `--mysql` and `--blobstore-endpoint` at the proxies and pass
 `--proxy-control mysql=http://127.0.0.1:13307 --proxy-control
-blob=http://127.0.0.1:19001`. The delay is added once per round trip, in
-the request direction; concurrent round trips on separate connections are
-delayed independently. For HTTP the log has one line per request with its
-method and path, which is how to see which blobs an operation reads one
-after another. The object store must be reached over plain HTTP for the
-proxy to see requests; a TLS connection is delayed per write burst.
+blob=http://127.0.0.1:19001`. A round trip costs the request delay plus
+the response delay, and a new connection one of each before anything
+passes; concurrent round trips on separate connections are delayed
+independently. `--method-delay-ms` gives HTTP requests of one method their
+own delay, since an object store answers a write more slowly than a read.
+For HTTP the log has one line per request with its method and path, which
+is how to see which blobs an operation reads one after another. The object
+store must be reached over plain HTTP for the proxy to see requests; on a
+TLS connection (MySQL) it sees bursts of bytes, which is one per statement.
 
 ## Server settings
 
@@ -97,6 +108,21 @@ proxy to see requests; a TLS connection is delayed per write burst.
 (pin the servers, to model a pod's CPU limit), `--knobs FILE` (a JustKnobs
 file to run with), `--knob NAME=VALUE` (overrides in it), `--server-arg`,
 `--git-server-arg`, `--slapi-arg`, `--env`.
+
+To run the servers as a chart deployment does, rather than as Monolode's
+defaults do:
+
+- `--disable-bookmark-cache-warming`: refs are read from the database.
+- `--token-login`: git clients log in with a token; the servers run with
+  `--disable-mtls --auth-token-file`.
+- `--preset-option git:pushrebase.casefolding_check=false`: the repo
+  config the chart renders for git repositories. With the check on, every
+  push also derives the case-conflict manifests of its commits.
+- `--blobstore-option num_concurrent_operations=N`: a setting of the
+  object store.
+- `--idle-repos N`: N more empty repositories, for what the servers do per
+  repository whether it is used or not.
+- `--env MONONOKE_MYSQL_TLS_MODE=required --env MONONOKE_MYSQL_POOL_MAX=10`.
 
 ## Examples
 
