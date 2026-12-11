@@ -30,6 +30,7 @@ pub use self::errors::ConnectorError;
 pub use self::errors::MysqlErrorKind;
 pub use self::errors::as_write;
 pub use self::errors::classify;
+pub use self::errors::is_conflict;
 pub use self::errors::is_lock_wait_timeout;
 pub use self::errors::should_retry;
 pub use self::mysql::backoff_after_contention;

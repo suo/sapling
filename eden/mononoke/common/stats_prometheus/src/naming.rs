@@ -95,6 +95,23 @@ pub const LABEL_RULES: &[LabelRule] = &[
         template: "mononoke.sql_telemetry.{shard*}.error",
         metric: "mononoke.sql_telemetry.error",
     },
+    // Failed attempts that are tried again, and lost races between writers.
+    LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.retried.query.{query}",
+        metric: "mononoke.sql_telemetry.query.retried",
+    },
+    LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.retried",
+        metric: "mononoke.sql_telemetry.retried",
+    },
+    LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.conflict.query.{query}",
+        metric: "mononoke.sql_telemetry.query.conflict",
+    },
+    LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.conflict",
+        metric: "mononoke.sql_telemetry.conflict",
+    },
     LabelRule {
         template: "mononoke.sql_telemetry.{shard*}.success.query.{query}",
         metric: "mononoke.sql_telemetry.query.success",
@@ -632,6 +649,26 @@ mod tests {
             "sql.mysql_ffi.mononoke.get_connection_ms",
             "mononoke_sql_mysql_ffi_get_connection_ms",
             &[("database", "mononoke")],
+        );
+        check(
+            "mononoke.sql_telemetry.bookmarks@db.example:3306.retried",
+            "mononoke_sql_telemetry_retried",
+            &[("shard", "bookmarks@db.example:3306")],
+        );
+        check(
+            "mononoke.sql_telemetry.main.retried.query.SelectBookmark",
+            "mononoke_sql_telemetry_query_retried",
+            &[("shard", "main"), ("query", "SelectBookmark")],
+        );
+        check(
+            "mononoke.sql_telemetry.main.conflict",
+            "mononoke_sql_telemetry_conflict",
+            &[("shard", "main")],
+        );
+        check(
+            "mononoke.sql_telemetry.main.conflict.query.AddBookmarkLog",
+            "mononoke_sql_telemetry_query_conflict",
+            &[("shard", "main"), ("query", "AddBookmarkLog")],
         );
         check(
             "mononoke.sql_telemetry.main.success.instance.primary",

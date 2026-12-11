@@ -127,6 +127,19 @@ pub fn should_retry(err: &anyhow::Error) -> bool {
     }
 }
 
+/// Whether `err` says that the statement lost against a concurrent one: it
+/// was the victim of a deadlock, or the row it inserts is there already.
+/// Callers expect these where writers race, and try again or go on.
+pub fn is_conflict(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<MysqlError>())
+        .is_some_and(|err| match err {
+            // ER_LOCK_DEADLOCK, ER_DUP_ENTRY
+            MysqlError::Server(server) => matches!(server.code, 1213 | 1062),
+            _ => false,
+        })
+}
+
 /// Whether MySQL gave up waiting for a row lock (errno 1205). Not generally
 /// retryable: only retry a transaction that is safe to repeat.
 pub fn is_lock_wait_timeout(err: &anyhow::Error) -> bool {
@@ -210,6 +223,16 @@ mod tests {
         assert_eq!(classify(&err), Some(MysqlErrorKind::Deadlock));
         assert!(should_retry(&err));
         assert!(!is_lock_wait_timeout(&err));
+    }
+
+    #[mononoke::test]
+    fn conflicts() {
+        assert!(is_conflict(&server_error(1213)));
+        assert!(is_conflict(&server_error(1062).context("while adding a log entry")));
+        // A lock that was not released in time is not a lost race.
+        assert!(!is_conflict(&server_error(1205)));
+        assert!(!is_conflict(&io_error(io::ErrorKind::BrokenPipe)));
+        assert!(!is_conflict(&anyhow!("Duplicate entry")));
     }
 
     #[mononoke::test]
