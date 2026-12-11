@@ -135,6 +135,14 @@ impl SqlPhasesStore {
             return Ok(());
         }
         STATS::add_many.add_value(1);
+        // InnoDB locks the rows in the order they are listed: one order
+        // for every writer, or two that overlap can deadlock.
+        #[cfg(not(fbcode_build))]
+        let csids = {
+            let mut csids = csids;
+            csids.sort_unstable();
+            csids
+        };
         let phases: Vec<_> = csids
             .iter()
             .map(|csid| (&repoid, csid, &SqlPhase(Phase::Public)))
