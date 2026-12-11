@@ -20,6 +20,7 @@ use anyhow::Error;
 use anyhow::Result;
 use anyhow::anyhow;
 use mononoke_macros::mononoke;
+use stats::prelude::*;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -34,6 +35,39 @@ const RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
 /// Failed requests are logged no more often than this, so that a store
 /// that is down does not fill the log.
 const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+define_stats_struct! {
+    RequestStats("mononoke.objectstore.{}", store: String),
+    // One attempt at a request, from the moment it had a slot to its answer.
+    get_ms: quantile_stat(Average, Count; P 50, P 99; Duration::from_mins(1)),
+    put_ms: quantile_stat(Average, Count; P 50, P 99; Duration::from_mins(1)),
+    is_present_ms: quantile_stat(Average, Count; P 50, P 99; Duration::from_mins(1)),
+    unlink_ms: quantile_stat(Average, Count; P 50, P 99; Duration::from_mins(1)),
+    enumerate_ms: quantile_stat(Average, Count; P 50, P 99; Duration::from_mins(1)),
+    // What an attempt waited for one of the slots.
+    slot_wait_ms: quantile_stat(Average, Count; P 50, P 99; Duration::from_mins(1)),
+    // Failed attempts that were sent again, and attempts that got no answer in time.
+    retries: timeseries(Rate, Sum),
+    timeouts: timeseries(Rate, Sum),
+}
+
+impl RequestStats {
+    fn answered(&self, what: &str, took: Duration) {
+        let stat = match what {
+            "get" => &self.get_ms,
+            "put" => &self.put_ms,
+            "is_present" => &self.is_present_ms,
+            "unlink" => &self.unlink_ms,
+            "enumerate" => &self.enumerate_ms,
+            _ => return,
+        };
+        stat.add_value(millis(took));
+    }
+}
+
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
 
 /// Told about time lost to waiting, for per-request accounting.
 pub(crate) trait Observer: Clone + Send + 'static {
@@ -64,6 +98,7 @@ pub(crate) struct Requester {
     request_timeout: Duration,
     max_retries: u32,
     failure_log: Arc<Mutex<FailureLog>>,
+    stats: Arc<RequestStats>,
 }
 
 /// Which failed requests get a line in the log.
@@ -112,7 +147,8 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 impl Requester {
-    pub fn new(client: ObjectClient, options: &ObjectStoreOptions) -> Self {
+    /// `name` labels the store in the stats.
+    pub fn new(client: ObjectClient, options: &ObjectStoreOptions, name: &str) -> Self {
         let permits = options.num_concurrent_operations();
         Self {
             client,
@@ -122,6 +158,7 @@ impl Requester {
             request_timeout: options.request_timeout(),
             max_retries: options.max_retries(),
             failure_log: Arc::default(),
+            stats: Arc::new(RequestStats::new(name.to_string())),
         }
     }
 
@@ -131,12 +168,12 @@ impl Requester {
     }
 
     /// Run `request` until it succeeds, fails in a way that will not go away,
-    /// or has been retried `max_retries` times. `what` and `key` only label
-    /// the error.
+    /// or has been retried `max_retries` times. `what` names the kind of
+    /// request in the stats and, with `key`, in the error.
     pub async fn run<T, F, Fut>(
         &self,
         observer: &impl Observer,
-        what: &str,
+        what: &'static str,
         key: &str,
         policy: Policy,
         request: F,
@@ -148,7 +185,8 @@ impl Requester {
     {
         let mut retries = 0;
         loop {
-            let attempt = self.attempt(observer.clone(), policy, request(self.client.clone()));
+            let attempt =
+                self.attempt(observer.clone(), what, policy, request(self.client.clone()));
             let failure = match attempt.await {
                 Ok(value) => return Ok(value),
                 Err(failure) => failure,
@@ -156,7 +194,10 @@ impl Requester {
             let retryable = match failure.kind {
                 FailureKind::Permanent => false,
                 FailureKind::Transient => true,
-                FailureKind::TimedOut => policy.retry_timeouts,
+                FailureKind::TimedOut => {
+                    self.stats.timeouts.add_value(1);
+                    policy.retry_timeouts
+                }
             };
             if !retryable || retries >= self.max_retries {
                 let error = failure.error.context(format!(
@@ -176,6 +217,7 @@ impl Requester {
                 return Err(error);
             }
             let delay = retry_delay(retries);
+            self.stats.retries.add_value(1);
             observer.retrying(delay);
             tokio::time::sleep(delay).await;
             retries += 1;
@@ -187,6 +229,7 @@ impl Requester {
     async fn attempt<T, Fut>(
         &self,
         observer: impl Observer,
+        what: &'static str,
         policy: Policy,
         request: Fut,
     ) -> Result<T, ClientError>
@@ -195,6 +238,7 @@ impl Requester {
         Fut: Future<Output = Result<T, ClientError>> + Send + 'static,
     {
         let semaphore = self.semaphore.clone();
+        let stats = self.stats.clone();
         let (permits, queue_timeout) = (self.permits, self.queue_timeout);
         let task = async move {
             let start = Instant::now();
@@ -217,17 +261,22 @@ impl Requester {
                     });
                 }
             };
-            observer.waited_for_permit(start.elapsed());
-            let Some(limit) = policy.timeout else {
-                return request.await;
+            let waited = start.elapsed();
+            observer.waited_for_permit(waited);
+            stats.slot_wait_ms.add_value(millis(waited));
+            let sent = Instant::now();
+            let result = match policy.timeout {
+                None => request.await,
+                Some(limit) => match tokio::time::timeout(limit, request).await {
+                    Ok(result) => result,
+                    Err(_) => Err(ClientError {
+                        kind: FailureKind::TimedOut,
+                        error: anyhow!("no response within {limit:?}"),
+                    }),
+                },
             };
-            match tokio::time::timeout(limit, request).await {
-                Ok(result) => result,
-                Err(_) => Err(ClientError {
-                    kind: FailureKind::TimedOut,
-                    error: anyhow!("no response within {limit:?}"),
-                }),
-            }
+            stats.answered(what, sent.elapsed());
+            result
         };
         let mut task = AbortOnDrop(mononoke::spawn_task(task));
         match (&mut task.0).await {
@@ -280,7 +329,7 @@ mod tests {
 
     fn requester(options: ObjectStoreOptions) -> Requester {
         let client = ObjectClient::new(&Location::parse("memory://").unwrap(), &options).unwrap();
-        Requester::new(client, &options)
+        Requester::new(client, &options, "memory")
     }
 
     fn failure(kind: FailureKind) -> ClientError {

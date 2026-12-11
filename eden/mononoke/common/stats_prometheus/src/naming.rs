@@ -86,6 +86,11 @@ pub const LABEL_RULES: &[LabelRule] = &[
         template: "mononoke.blobstore.{blobstore*}.{@stat}",
         metric: "mononoke.blobstore.{stat}",
     },
+    // Requests to an object store, by store.
+    LabelRule {
+        template: "mononoke.objectstore.{store*}.{@stat}",
+        metric: "mononoke.objectstore.{stat}",
+    },
     // SQL queries, by shard and query.
     LabelRule {
         template: "mononoke.sql_telemetry.{shard*}.error.query.{query}",
@@ -669,6 +674,16 @@ mod tests {
             "mononoke.sql_telemetry.main.conflict.query.AddBookmarkLog",
             "mononoke_sql_telemetry_query_conflict",
             &[("shard", "main"), ("query", "AddBookmarkLog")],
+        );
+        check(
+            "mononoke.objectstore.gs.some.bucket.put_ms",
+            "mononoke_objectstore_put_ms",
+            &[("store", "gs.some.bucket")],
+        );
+        check(
+            "mononoke.objectstore.file.slot_wait_ms",
+            "mononoke_objectstore_slot_wait_ms",
+            &[("store", "file")],
         );
         check(
             "mononoke.sql_telemetry.main.success.instance.primary",

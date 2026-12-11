@@ -208,6 +208,7 @@ rust_library(
         "fbsource//third-party/rust:tracing",
         "fbsource//third-party/rust:url",
         ":blobstore",
+        "//common/rust/shed/stats:stats",
         "//eden/mononoke/common/mononoke_macros:mononoke_macros",
         "//eden/mononoke/servers/slapi/slapi_server/context:context",
     ],
