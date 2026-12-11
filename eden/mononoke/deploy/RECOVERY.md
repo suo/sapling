@@ -297,7 +297,9 @@ Suspect more than that, in this order:
    log has every branch move. Data access logs for the bucket are off
    unless you turned them on in the project.
 3. **Find the extent.** Which identities, since when, from where. Compare
-   each repo's branches with what its users have locally.
+   each repo's branches with what its users have locally. A client of a
+   published deployment shows the address of its network's endpoint, not
+   its own (README, "Publish to networks with no route to this one").
 4. **Rotate everything** the attacker could have read: both database
    passwords (README, "Rotate a secret", with `replace`), the servers' TLS
    key, every user token (mint new ones; old entries stay deleted), and
