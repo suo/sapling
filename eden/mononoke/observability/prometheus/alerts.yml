@@ -278,11 +278,13 @@ groups:
           summary: "Blobstore {{ $labels.blobstore }} is down"
           description: "{{ $value | humanizePercentage }} of reads and writes of blobstore {{ $labels.blobstore }} from {{ $labels.job }} failed over 2 minutes."
 
-      # Failed attempts at SQL queries, retried ones included. The servers do
-      # not count the queries that succeed in every code path, so this is a
-      # rate, not a share: set the threshold from what the deployment shows
-      # when healthy. Request failures page through the rules above; this
-      # says where to look.
+      # SQL queries that failed for good. Attempts that the servers try again
+      # and races between writers that one of them loses are counted apart
+      # (..._retried_total, ..._conflict_total): a busy server has those all
+      # the time. The servers do not count the queries that succeed in every
+      # code path, so this is a rate, not a share: set the threshold from
+      # what the deployment shows when healthy. Request failures page through
+      # the rules above; this says where to look.
       - alert: MononokeSqlErrors
         expr: sum by (job, shard) (rate(mononoke_sql_telemetry_error_total{job=~"mononoke.*"}[5m])) > 0.1
         for: 5m
@@ -290,7 +292,19 @@ groups:
           severity: warning
         annotations:
           summary: "SQL queries against {{ $labels.shard }} are failing"
-          description: "{{ $labels.job }} has seen {{ $value | humanize }} failed SQL query attempts per second against {{ $labels.shard }} over 5 minutes."
+          description: "{{ $labels.job }} has seen {{ $value | humanize }} failed SQL queries per second against {{ $labels.shard }} over 5 minutes."
+
+      # Attempts that failed and were tried again: connections that broke, a
+      # server that was away or read-only, deadlocks. Each one delays its
+      # request, by seconds when the server was away. Clients see no error.
+      - alert: MononokeSqlRetries
+        expr: sum by (job, shard) (rate(mononoke_sql_telemetry_retried_total{job=~"mononoke.*"}[5m])) > 0.5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SQL queries against {{ $labels.shard }} keep being retried"
+          description: "{{ $labels.job }} has retried {{ $value | humanize }} SQL query attempts per second against {{ $labels.shard }} over 5 minutes. The servers log each kind of error as a warning."
 
   - name: mononoke-process
     rules:

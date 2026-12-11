@@ -5,3 +5,4 @@
 mononoke_edenapi_request_method_failure_5xx_total   servers/slapi/slapi_service/src/middleware/ods.rs
 mononoke_lfs_request_failure_5xx_total              servers/lfs/lfs_server/src/middleware/ods.rs
 mononoke_scs_server_method_overload_errors_total    servers/scs/scs_methods/src/oss.rs
+mononoke_sql_telemetry_retried_total                common/rust/sql_ext/src/telemetry.rs

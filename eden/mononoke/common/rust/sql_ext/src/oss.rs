@@ -10,6 +10,7 @@ mod errors;
 #[cfg(test)]
 mod live_tests;
 mod mysql;
+mod retry;
 mod schema_check;
 mod secrets;
 #[cfg(any(test, mononoke_test_mysql))]
@@ -29,6 +30,7 @@ pub use self::errors::ConnectorError;
 pub use self::errors::MysqlErrorKind;
 pub use self::errors::as_write;
 pub use self::errors::classify;
+pub use self::errors::is_conflict;
 pub use self::errors::is_lock_wait_timeout;
 pub use self::errors::should_retry;
 pub use self::mysql::backoff_after_contention;
@@ -38,6 +40,7 @@ pub use self::mysql::database_name;
 pub use self::mysql::note_query_error;
 pub use self::mysql::statement;
 pub use self::mysql::with_read_committed;
+pub use self::retry::retry;
 #[cfg(mononoke_test_mysql)]
 pub use self::test_db::test_mysql_connections;
 pub use self::widths::ColumnLimits;

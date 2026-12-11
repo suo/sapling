@@ -86,6 +86,11 @@ pub const LABEL_RULES: &[LabelRule] = &[
         template: "mononoke.blobstore.{blobstore*}.{@stat}",
         metric: "mononoke.blobstore.{stat}",
     },
+    // Requests to an object store, by store.
+    LabelRule {
+        template: "mononoke.objectstore.{store*}.{@stat}",
+        metric: "mononoke.objectstore.{stat}",
+    },
     // SQL queries, by shard and query.
     LabelRule {
         template: "mononoke.sql_telemetry.{shard*}.error.query.{query}",
@@ -94,6 +99,23 @@ pub const LABEL_RULES: &[LabelRule] = &[
     LabelRule {
         template: "mononoke.sql_telemetry.{shard*}.error",
         metric: "mononoke.sql_telemetry.error",
+    },
+    // Failed attempts that are tried again, and lost races between writers.
+    LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.retried.query.{query}",
+        metric: "mononoke.sql_telemetry.query.retried",
+    },
+    LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.retried",
+        metric: "mononoke.sql_telemetry.retried",
+    },
+    LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.conflict.query.{query}",
+        metric: "mononoke.sql_telemetry.query.conflict",
+    },
+    LabelRule {
+        template: "mononoke.sql_telemetry.{shard*}.conflict",
+        metric: "mononoke.sql_telemetry.conflict",
     },
     LabelRule {
         template: "mononoke.sql_telemetry.{shard*}.success.query.{query}",
@@ -632,6 +654,36 @@ mod tests {
             "sql.mysql_ffi.mononoke.get_connection_ms",
             "mononoke_sql_mysql_ffi_get_connection_ms",
             &[("database", "mononoke")],
+        );
+        check(
+            "mononoke.sql_telemetry.bookmarks@db.example:3306.retried",
+            "mononoke_sql_telemetry_retried",
+            &[("shard", "bookmarks@db.example:3306")],
+        );
+        check(
+            "mononoke.sql_telemetry.main.retried.query.SelectBookmark",
+            "mononoke_sql_telemetry_query_retried",
+            &[("shard", "main"), ("query", "SelectBookmark")],
+        );
+        check(
+            "mononoke.sql_telemetry.main.conflict",
+            "mononoke_sql_telemetry_conflict",
+            &[("shard", "main")],
+        );
+        check(
+            "mononoke.sql_telemetry.main.conflict.query.AddBookmarkLog",
+            "mononoke_sql_telemetry_query_conflict",
+            &[("shard", "main"), ("query", "AddBookmarkLog")],
+        );
+        check(
+            "mononoke.objectstore.gs.some.bucket.put_ms",
+            "mononoke_objectstore_put_ms",
+            &[("store", "gs.some.bucket")],
+        );
+        check(
+            "mononoke.objectstore.file.slot_wait_ms",
+            "mononoke_objectstore_slot_wait_ms",
+            &[("store", "file")],
         );
         check(
             "mononoke.sql_telemetry.main.success.instance.primary",

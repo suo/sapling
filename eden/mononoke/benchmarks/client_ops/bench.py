@@ -26,6 +26,7 @@ import signal
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -54,6 +55,25 @@ METRICS = {
     "mononoke_blobstore_get_total": "blob_gets",
     "mononoke_blobstore_put_total": "blob_puts",
     "mononoke_blobstore_is_present_total": "blob_is_present",
+    "mononoke_dbbookmarks_get_bookmark_total": "bookmark_gets",
+    "mononoke_sql_telemetry_error_total": "sql_errors",
+    "mononoke_sql_telemetry_retried_total": "sql_retried",
+    "mononoke_sql_telemetry_conflict_total": "sql_conflicts",
+    "mononoke_objectstore_put_ms_sum": "store_put_ms",
+    "mononoke_objectstore_put_ms_count": "store_puts",
+    "mononoke_objectstore_get_ms_sum": "store_get_ms",
+    "mononoke_objectstore_get_ms_count": "store_gets",
+    "mononoke_objectstore_slot_wait_ms_sum": "store_slot_wait_ms",
+    "mononoke_objectstore_retries_total": "store_retries",
+}
+# Failed query attempts, by query.
+SQL_ERRORS_BY_QUERY = "mononoke_sql_telemetry_query_error_total"
+# Per database: the one for bookmarks, and the main one.
+SQL_METRICS = {
+    "mononoke_sql_mysql_ffi_get_connection_ms_count": "sql_conn_gets",
+    "mononoke_sql_mysql_ffi_get_connection_ms_sum": "sql_conn_get_ms",
+    "mononoke_sql_mysql_ffi_raw_query_ms_count": "sql_queries",
+    "mononoke_sql_mysql_ffi_raw_query_ms_sum": "sql_query_ms",
 }
 
 
@@ -147,9 +167,19 @@ class Server:
             if line.startswith("#") or not line.strip():
                 continue
             name = re.split(r"[{ ]", line, maxsplit=1)[0]
+            value = float(line.rsplit(" ", 1)[1])
             if name in METRICS:
                 key = METRICS[name]
-                totals[key] = totals.get(key, 0.0) + float(line.rsplit(" ", 1)[1])
+                totals[key] = totals.get(key, 0.0) + value
+            elif name == SQL_ERRORS_BY_QUERY:
+                query = re.search(r'query="([^"]*)"', line)
+                key = f"sql_errors.{query.group(1) if query else '?'}"
+                totals[key] = totals.get(key, 0.0) + value
+            elif name in SQL_METRICS:
+                database = re.search(r'database="([^"]*)"', line)
+                which = "bookmarks" if database and "bookmarks" in database.group(1) else "main"
+                key = f"{SQL_METRICS[name]}.{which}"
+                totals[key] = totals.get(key, 0.0) + value
         return totals
 
     def scuba_offset(self) -> int:
@@ -194,6 +224,8 @@ class Bench:
         self.git = shlex.split(args.git)
         self.sl = shlex.split(args.sl)
         self.proxies = dict(p.split("=", 1) for p in args.proxy_control)
+        self.token_file = self.work / "tokens.json"
+        self.token = None
 
     # -- deployment ------------------------------------------------------
 
@@ -275,6 +307,26 @@ class Bench:
         )
         self.patch_storage()
         self.patch_knobs()
+        if self.args.token_login:
+            self.set_up_token_login()
+
+    def set_up_token_login(self) -> None:
+        """A token for the client, its entry for the servers, and its user in the ACLs."""
+        minted = subprocess.run(
+            [str(self.bin / "admin"), *self.common_args(), "--cache-mode=disabled",
+             "token", "mint", "--user", "bench", "--json"],
+            env=self.tool_env(), stdin=subprocess.DEVNULL, capture_output=True, check=True,
+        )
+        minted = json.loads(minted.stdout)
+        self.token_file.write_text(json.dumps({"tokens": [minted["entry"]]}))
+        self.token = minted["token"]
+        path = self.dep / "acls.json"
+        acls = json.loads(path.read_text())
+        for group in acls.values():
+            for acl in group.values():
+                for members in acl.get("actions", {}).values():
+                    members.append("USER:bench")
+        path.write_text(json.dumps(acls, indent=2))
 
     def patch_storage(self) -> None:
         a = self.args
@@ -315,6 +367,9 @@ class Bench:
                     config["region"] = a.blobstore_region
                 if a.blobstore_anonymous:
                     config["anonymous"] = True
+                for item in a.blobstore_option:
+                    key, _, value = item.partition("=")
+                    config[key] = json.loads(value)
                 return {"object_store": config}
 
             storage["blobstore"] = store("blobs")
@@ -322,6 +377,15 @@ class Bench:
         elif a.blobstore == "sqlite":
             data = self.dep / "data"
             storage["blobstore"] = {"blob_sqlite": {"path": str(data / "blobs")}}
+        for item in a.preset_option:
+            # PRESET:dotted.key=JSON, e.g. git:pushrebase.casefolding_check=false
+            target, _, value = item.partition("=")
+            preset, _, dotted = target.partition(":")
+            node = deployment["presets"][preset]
+            *parents, leaf = dotted.split(".")
+            for key in parents:
+                node = node.setdefault(key, {})
+            node[leaf] = json.loads(value)
         path.write_text(json.dumps(deployment, indent=1))
 
     def patch_knobs(self) -> None:
@@ -383,6 +447,9 @@ class Bench:
             ]
         if a.disable_bookmark_cache_warming:
             argv.append("--disable-bookmark-cache-warming")
+        if a.token_login:
+            argv += ["--disable-mtls", "--auth-token-file", str(self.token_file),
+                     "--auth-failed-login-limit", "0"]
         if self.has_flag(binary, "--metrics-host-port"):
             argv += [
                 "--metrics-host-port",
@@ -404,7 +471,10 @@ class Bench:
         return ctx
 
     def http_ok(self, url: str) -> bool:
-        request = urllib.request.Request(url, headers={"x-client-info": CLIENT_INFO})
+        headers = {"x-client-info": CLIENT_INFO}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        request = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=10, context=self.tls_context()) as r:
                 return r.status == 200
@@ -510,14 +580,16 @@ class Bench:
 
     def git_argv(self, *args: str) -> list[str]:
         certs = self.dep / "certs"
+        if self.token:
+            login = ["-c", f"http.extraHeader=Authorization: Bearer {self.token}"]
+        else:
+            login = ["-c", f"http.sslCert={certs / 'client0.crt'}",
+                     "-c", f"http.sslKey={certs / 'client0.key'}"]
         return [
             *self.git,
             "-c",
             f"http.sslCAInfo={certs / 'root-ca.crt'}",
-            "-c",
-            f"http.sslCert={certs / 'client0.crt'}",
-            "-c",
-            f"http.sslKey={certs / 'client0.key'}",
+            *login,
             "-c",
             "user.name=Bench Mark",
             "-c",
@@ -608,12 +680,15 @@ class Bench:
         self,
         scenario: str,
         op: str,
-        argv: list[str],
+        argv: list[str] | None = None,
         cwd: Path | None = None,
         params: dict | None = None,
         settle: bool = True,
         check: bool = True,
+        work=None,
     ) -> dict:
+        """Run a command, or `work()` (which returns an exit code), and record
+        what the servers did meanwhile."""
         servers = [
             s for s in self.servers.values() if s.proc is not None and s.name in self.active
         ]
@@ -624,7 +699,11 @@ class Bench:
         offsets = {s.name: s.scuba_offset() for s in servers}
         proxy0 = self.proxy_stats("/reset-peak")
         began = time.monotonic()
-        proc = self.run(argv, cwd=cwd, check=False)
+        if work is not None:
+            returncode, output = work(), b""
+        else:
+            proc = self.run(argv, cwd=cwd, check=False)
+            returncode, output = proc.returncode, proc.stdout
         wall = time.monotonic() - began
         cpu_at_return = sum(s.cpu_seconds() - cpu0[s.name] for s in servers)
         settle_s = self.wait_idle(servers) if settle else 0.0
@@ -633,7 +712,7 @@ class Bench:
             "op": op,
             "params": params or {},
             "wall_s": round(wall, 3),
-            "exit": proc.returncode,
+            "exit": returncode,
             "server_cpu_s": round(cpu_at_return, 2),
             "server_cpu_settled_s": round(
                 sum(s.cpu_seconds() - cpu0[s.name] for s in servers), 2
@@ -657,6 +736,8 @@ class Bench:
             name: {
                 "requests": proxy1[name].get("requests", 0)
                 - proxy0.get(name, {}).get("requests", 0),
+                "connections": proxy1[name].get("connections", 0)
+                - proxy0.get(name, {}).get("connections", 0),
                 "injected_delay_s": round(
                     proxy1[name].get("injected_delay_s", 0)
                     - proxy0.get(name, {}).get("injected_delay_s", 0),
@@ -670,8 +751,8 @@ class Bench:
         self.results.append(row)
         log(self.format_row(row))
         self.save()
-        if proc.returncode != 0:
-            tail = proc.stdout.decode(errors="replace")[-2000:]
+        if returncode != 0:
+            tail = output.decode(errors="replace")[-2000:]
             row["error"] = tail
             if check:
                 raise RuntimeError(f"{op} failed:\n{tail}")
@@ -697,7 +778,41 @@ class Bench:
         for name, stats in proxies.items():
             text += f", {name} round trips {stats['requests']}"
             if stats.get("peak_open_connections"):
-                text += f" (peak {stats['peak_open_connections']} connections)"
+                text += (
+                    f" ({stats.get('connections', 0)} new connections, "
+                    f"peak {stats['peak_open_connections']})"
+                )
+        if "bookmark_gets" in counters:
+            text += f", bookmark reads {counters['bookmark_gets']}"
+        for which in ("bookmarks", "main"):
+            gets = counters.get(f"sql_conn_gets.{which}")
+            if gets:
+                text += (
+                    f", {which} db: {gets} connections taken in "
+                    f"{counters.get(f'sql_conn_get_ms.{which}', 0)} ms, "
+                    f"{counters.get(f'sql_queries.{which}', 0)} queries in "
+                    f"{counters.get(f'sql_query_ms.{which}', 0)} ms"
+                )
+        if counters.get("sql_errors"):
+            by_query = ", ".join(
+                f"{key.split('.', 1)[1]} {value}"
+                for key, value in sorted(counters.items())
+                if key.startswith("sql_errors.") and value
+            )
+            text += f", failed queries {counters['sql_errors']} ({by_query})"
+        if counters.get("sql_retried") or counters.get("sql_conflicts"):
+            text += (
+                f", retried query attempts {counters.get('sql_retried', 0)}, "
+                f"lost races {counters.get('sql_conflicts', 0)}"
+            )
+        if counters.get("store_puts") or counters.get("store_gets"):
+            puts, gets = counters.get("store_puts", 0), counters.get("store_gets", 0)
+            text += (
+                f", object store: {puts} writes of {counters.get('store_put_ms', 0) / max(puts, 1):.0f} ms, "
+                f"{gets} reads of {counters.get('store_get_ms', 0) / max(gets, 1):.0f} ms, "
+                f"waits for a slot {counters.get('store_slot_wait_ms', 0) / max(puts + gets, 1):.0f} ms each, "
+                f"{counters.get('store_retries', 0)} retries"
+            )
         return text
 
     def save(self) -> None:
@@ -758,13 +873,17 @@ class Bench:
             self.save()
         return row, dest
 
-    def clone_set(self, scenario, repo, head, params, label=""):
-        self.clone(scenario, f"clone{label}", repo, head, params=params)
-        self.clone(scenario, f"clone-depth1{label}", repo, head, "--depth=1", params=params)
-        self.clone(
-            scenario, f"clone-blobless{label}", repo, head, "--filter=blob:none",
-            params=params,
-        )
+    def clone_set(self, scenario, repo, head, params, label="", restart=False):
+        """A full, a shallow and a blobless clone; with `restart`, each from a
+        server that has just started."""
+        for op, flags in (
+            ("clone", []),
+            ("clone-depth1", ["--depth=1"]),
+            ("clone-blobless", ["--filter=blob:none"]),
+        ):
+            if restart:
+                self.restart_git(repo, head)
+            self.clone(scenario, f"{op}{label}", repo, head, *flags, params=params)
 
     def restart_git(self, repo: str, head: str) -> None:
         """Restart the git server and wait until it advertises `head`."""
@@ -786,6 +905,8 @@ class Bench:
             row = self.push(scenario, "push", corpus, repo, params=params)
             row["visible_after_s"] = round(self.visible_after(repo, corpus.head()), 2)
             self.clone_set(scenario, repo, corpus.head(), params)
+            if self.args.cold_clones:
+                self.clone_set(scenario, repo, corpus.head(), params, label="-cold", restart=True)
 
     def scenario_git_push_split(self) -> None:
         scenario = "git-push-split"
@@ -941,6 +1062,85 @@ class Bench:
             ]),
             params={"clients": n, "commits": self.args.concurrent_push_commits},
         )
+
+    def scenario_git_push_stream(self) -> None:
+        """Clients that each push small commits to a branch of their own in
+        one repository, one push after the other, for --stream-seconds."""
+        scenario = "git-push-stream"
+        a = self.args
+        n = a.clients
+        repo = "stream"
+        self.create_repo(repo, "git")
+        corpus = self.corpus(repo, "stream")
+        corpus.initial(a.files)
+        self.push(scenario, "push-initial", corpus, repo, params={"files": a.files})
+        pushes: list[dict] = []
+        heads: dict[int, str] = {}
+
+        def client(i: int, deadline: float) -> None:
+            clone = self.work / "clones" / f"stream-client{i}"
+            self.run(self.git_argv("init", "--quiet", "-b", "main", str(clone)))
+            seq = 0
+            while time.monotonic() < deadline:
+                seq += 1
+                for f in range(a.stream_files):
+                    (clone / f"f{f}-{seq % 50}.txt").write_text(
+                        f"client {i} push {seq} file {f} {time.time_ns()}\n"
+                    )
+                self.run(self.git_argv("-C", str(clone), "add", "-A"))
+                self.run(self.git_argv("-C", str(clone), "commit", "--quiet", "-m",
+                                       f"client {i} push {seq}"))
+                at = time.time()
+                began = time.monotonic()
+                proc = self.run(
+                    self.git_argv("-C", str(clone), "push", "--quiet", self.git_url(repo),
+                                  f"HEAD:refs/heads/client{i}"),
+                    check=False,
+                )
+                pushes.append({
+                    "client": i, "seq": seq, "at": round(at, 3),
+                    "seconds": round(time.monotonic() - began, 3), "exit": proc.returncode,
+                })
+                if proc.returncode != 0:
+                    time.sleep(1)
+            head = self.run(self.git_argv("-C", str(clone), "rev-parse", "HEAD"))
+            heads[i] = head.stdout.decode().strip()
+
+        def work() -> int:
+            deadline = time.monotonic() + a.stream_seconds
+            threads = [threading.Thread(target=client, args=(i, deadline)) for i in range(n)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            return 0 if pushes and all(p["exit"] == 0 for p in pushes) else 1
+
+        row = self.measure(
+            scenario, f"stream-x{n}", work=work, check=False,
+            params={"clients": n, "seconds": a.stream_seconds, "files_per_push": a.stream_files},
+        )
+        times = sorted(p["seconds"] for p in pushes)
+        if times:
+            row["pushes"] = len(times)
+            row["failed_pushes"] = sum(1 for p in pushes if p["exit"] != 0)
+            row["push_p50_s"] = times[len(times) // 2]
+            row["push_p90_s"] = times[int(len(times) * 0.9)]
+            row["push_max_s"] = times[-1]
+            row["slow_pushes"] = [p for p in pushes if p["seconds"] >= a.stream_slow_seconds]
+            log(
+                f"{scenario}: {len(times)} pushes, {row['failed_pushes']} failed, "
+                f"p50 {row['push_p50_s']} s, p90 {row['push_p90_s']} s, max {row['push_max_s']} s, "
+                f"{len(row['slow_pushes'])} of {a.stream_slow_seconds} s or more"
+            )
+        # Every client's last push is what its branch is at.
+        out = self.run(self.git_argv("ls-remote", self.git_url(repo)), check=False).stdout.decode()
+        refs = dict(line.split("\t")[::-1] for line in out.splitlines() if "\t" in line)
+        wrong = [i for i, head in heads.items() if refs.get(f"refs/heads/client{i}") != head]
+        if wrong or len(heads) != n:
+            row["exit"] = 1
+            row["error"] = f"branches not at their client's head: {wrong}"
+            self.failed = True
+        self.save()
 
     def gitimport(self, scenario: str, corpus: Corpus, repo: str, params: dict) -> dict:
         """Import a git repository directly into the blobstore and metadata."""
@@ -1161,15 +1361,33 @@ class Bench:
             self.create_repo("idle", "git")
         self.measure("idle", "idle-60s", ["sleep", "60"], settle=False)
 
+    def scenario_hold(self) -> None:
+        """Keep the servers up for experiments by hand: `hold.json` in the
+        work directory has what a client needs; remove it to go on."""
+        repo = "hold"
+        self.create_repo(repo, "git")
+        hold = self.work / "hold.json"
+        hold.write_text(json.dumps({
+            "git": self.git_argv(),
+            "url": self.git_url(repo),
+            "env": self.tool_env(),
+            "pids": {name: server.pid for name, server in self.servers.items()},
+        }, indent=1))
+        deadline = time.monotonic() + self.args.hold_seconds
+        while hold.exists() and time.monotonic() < deadline:
+            time.sleep(1)
+
     SCENARIOS = {
         "git-push-ladder": (scenario_git_push_ladder, ("git",)),
         "git-push-split": (scenario_git_push_split, ("git",)),
         "git-push-shapes": (scenario_git_push_shapes, ("git",)),
         "git-large": (scenario_git_large, ("git",)),
         "git-concurrent": (scenario_git_concurrent, ("git",)),
+        "git-push-stream": (scenario_git_push_stream, ("git",)),
         "sl": (scenario_sl, ("slapi",)),
         "sl-large": (scenario_sl_large, ("slapi",)),
         "idle": (scenario_idle, ("git", "slapi")),
+        "hold": (scenario_hold, ("git",)),
     }
 
 
@@ -1243,12 +1461,29 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--blobstore-region")
     g.add_argument("--blobstore-anonymous", action="store_true")
     g.add_argument("--blobstore", choices=("files", "sqlite"), default="files")
+    g.add_argument(
+        "--blobstore-option", action="append", default=[], metavar="KEY=JSON",
+        help="further setting of the object store, e.g. num_concurrent_operations=400",
+    )
     g = p.add_argument_group("servers")
     g.add_argument("--cache-mode", default="disabled")
     g.add_argument("--cache-size-gb", type=float)
     g.add_argument("--runtime-threads", type=int)
     g.add_argument("--taskset", metavar="CPUS", help="pin the servers to these CPUs")
     g.add_argument("--disable-bookmark-cache-warming", action="store_true")
+    g.add_argument(
+        "--token-login", action="store_true",
+        help="clients log in with a token instead of a client certificate (git scenarios)",
+    )
+    g.add_argument(
+        "--preset-option", action="append", default=[], metavar="PRESET:KEY=JSON",
+        help="repo config of the git or hg repositories, e.g. "
+        "git:pushrebase.casefolding_check=false",
+    )
+    g.add_argument(
+        "--cold-clones", action="store_true",
+        help="git-push-ladder: clone again, each time after a restart of the server",
+    )
     g.add_argument("--server-arg", action="append", default=[])
     g.add_argument("--git-server-arg", action="append", default=[])
     g.add_argument("--slapi-arg", action="append", default=[])
@@ -1272,7 +1507,21 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--large-commits", type=int, default=50000)
     g.add_argument("--large-files", type=int, default=100000)
     g.add_argument("--fetch-commits", type=int, default=100)
-    g.add_argument("--clients", type=int, default=16, help="clients at once in git-concurrent")
+    g.add_argument(
+        "--clients", type=int, default=16,
+        help="clients at once in git-concurrent and git-push-stream",
+    )
+    g.add_argument("--hold-seconds", type=float, default=3600)
+    g.add_argument(
+        "--idle-repos", type=int, default=0,
+        help="further empty git repositories the servers load besides the ones under test",
+    )
+    g.add_argument("--stream-seconds", type=float, default=120)
+    g.add_argument("--stream-files", type=int, default=3, help="files changed per push")
+    g.add_argument(
+        "--stream-slow-seconds", type=float, default=5,
+        help="pushes at least this slow are listed with their time",
+    )
     g.add_argument("--concurrent-commits", type=int, default=300)
     g.add_argument("--concurrent-push-commits", type=int, default=10)
     g.add_argument("--import-concurrency", type=int, default=20)
@@ -1294,6 +1543,12 @@ def main() -> None:
         for name in needed:
             took = bench.start(name, wait_repos=False)
             log(f"{name} server up in {took:.1f} s")
+        if args.idle_repos:
+            # A deployment with more repositories than the ones under test.
+            for i in range(args.idle_repos):
+                bench.create_repo(f"idle{i}", "git")
+            for name in needed:
+                bench.restart(name)
         for name in args.scenario:
             log(f"scenario {name}")
             bench.active = Bench.SCENARIOS[name][1]

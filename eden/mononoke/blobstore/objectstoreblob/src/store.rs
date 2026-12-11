@@ -197,9 +197,10 @@ impl ObjectStoreBlob {
             .with_context(|| format!("in the options of object store {location}"))?;
         let client = ObjectClient::new(&location, &options)
             .with_context(|| format!("opening object store {location}"))?;
+        let requester = Requester::new(client, &options, &location.counter_name());
         Ok(Self {
             location,
-            requester: Requester::new(client, &options),
+            requester,
             put_behaviour,
             list_page_size: options.list_page_size(),
             presence: Arc::default(),

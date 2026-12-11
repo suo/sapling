@@ -13613,6 +13613,7 @@ dependencies = [
  "futures 0.3.34",
  "mononoke_macros",
  "opendal",
+ "stats",
  "tempfile",
  "tokio",
  "tracing",

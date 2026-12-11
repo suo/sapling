@@ -164,7 +164,7 @@ pub fn log_query_error(
         tracing::error!("Failed to log error to MononokeXDBTelemetry logger: {log_err:?}");
     }
     #[cfg(not(fbcode_build))]
-    error_stats::count(shard_name, query_name);
+    error_stats::record(shard_name, query_name, err, attempt, will_retry);
 
     let mut scuba = match setup_error_logging(
         sql_query_tel,
@@ -1177,10 +1177,29 @@ define_stats! {
 }
 
 /// Failed query attempts by shard and query, for builds that have no
-/// telemetry logger to send them to.
+/// telemetry logger to send them to: counted, and written to the log.
+///
+/// They are counted as one of three kinds, so that a rate of failures can
+/// be told from what a busy server does all the time:
+/// - `retried`: the query layer tries the statement again;
+/// - `conflict`: not tried again by the query layer, but the statement lost
+///   against a concurrent one (a deadlock, a row that is there already),
+///   which callers expect where writers race;
+/// - `error`: any other failed attempt. The caller gets the error.
+///
+/// A retried attempt is logged as a warning, since its caller never hears
+/// of it; an error at debug level.
 #[cfg(not(fbcode_build))]
 mod error_stats {
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use std::time::Instant;
+
     use stats::prelude::*;
+
+    /// Each kind gets a line in the log no more often than this, so that a
+    /// database that is down does not fill it.
+    const LOG_INTERVAL: Duration = Duration::from_secs(1);
 
     define_stats! {
         prefix = "mononoke.sql_telemetry";
@@ -1189,10 +1208,87 @@ mod error_stats {
             "{}.error.query.{}", (shard_name: String, query_name: String);
             Rate, Sum
         ),
+        retried: dynamic_timeseries("{}.retried", (shard_name: String); Rate, Sum),
+        retried_query: dynamic_timeseries(
+            "{}.retried.query.{}", (shard_name: String, query_name: String);
+            Rate, Sum
+        ),
+        conflict: dynamic_timeseries("{}.conflict", (shard_name: String); Rate, Sum),
+        conflict_query: dynamic_timeseries(
+            "{}.conflict.query.{}", (shard_name: String, query_name: String);
+            Rate, Sum
+        ),
     }
 
-    pub(super) fn count(shard_name: &str, query_name: &str) {
-        STATS::error.add_value(1, (shard_name.to_string(),));
-        STATS::error_query.add_value(1, (shard_name.to_string(), query_name.to_string()));
+    /// Which failed attempts get a line in the log.
+    struct FailureLog {
+        logged_at: Option<Instant>,
+        /// Failures since then that got no line.
+        passed_over: u64,
+    }
+
+    impl FailureLog {
+        const fn new() -> Self {
+            Self {
+                logged_at: None,
+                passed_over: 0,
+            }
+        }
+
+        /// Whether to log a failure now. If so, returns how many went
+        /// unlogged since the last line.
+        fn turn(&mut self) -> Option<u64> {
+            if self.logged_at.is_some_and(|at| at.elapsed() < LOG_INTERVAL) {
+                self.passed_over += 1;
+                return None;
+            }
+            self.logged_at = Some(Instant::now());
+            Some(std::mem::take(&mut self.passed_over))
+        }
+    }
+
+    static ERROR_LOG: Mutex<FailureLog> = Mutex::new(FailureLog::new());
+    static RETRIED_LOG: Mutex<FailureLog> = Mutex::new(FailureLog::new());
+
+    pub(super) fn record(
+        shard_name: &str,
+        query_name: &str,
+        err: &anyhow::Error,
+        attempt: usize,
+        will_retry: bool,
+    ) {
+        let shard = || (shard_name.to_string(),);
+        let query = || (shard_name.to_string(), query_name.to_string());
+        let (log, outcome) = if will_retry {
+            STATS::retried.add_value(1, shard());
+            STATS::retried_query.add_value(1, query());
+            (&RETRIED_LOG, "it will be tried again")
+        } else if crate::oss::is_conflict(err) {
+            // Too frequent, and too ordinary, for the log.
+            STATS::conflict.add_value(1, shard());
+            STATS::conflict_query.add_value(1, query());
+            return;
+        } else {
+            STATS::error.add_value(1, shard());
+            STATS::error_query.add_value(1, query());
+            (&ERROR_LOG, "it is not tried again")
+        };
+        let turn = log.lock().expect("lock poisoned").turn();
+        if let Some(others) = turn {
+            let unlogged = match others {
+                0 => String::new(),
+                others => format!(" ({others} more such failures were not logged)"),
+            };
+            let line = format!(
+                "SQL query {query_name} on {shard_name} failed on attempt {attempt}; {outcome}{unlogged}: {err:#}"
+            );
+            if will_retry {
+                // Nothing else will say that this happened.
+                tracing::warn!("{line}");
+            } else {
+                // The caller has the error, and reports it or hands it on.
+                tracing::debug!("{line}");
+            }
+        }
     }
 }
