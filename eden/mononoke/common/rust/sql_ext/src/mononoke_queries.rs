@@ -34,6 +34,7 @@ use crate::TelemetryGranularity;
 use crate::telemetry::log_consistent_read_query_error;
 use crate::telemetry::log_query_error;
 
+#[cfg(fbcode_build)]
 const RETRY_ATTEMPTS: usize = 2;
 
 // This wraps around rust/shed/sql::queries, check that macro: https://fburl.com/code/semq9xm3
@@ -1825,25 +1826,43 @@ where
     if justknobs::eval("scm/mononoke:sql_disable_auto_retries", None, None) {
         return Ok((do_query(0).await?, 0));
     }
-    let (res, attempt) = retry(do_query, Duration::from_secs(10))
-        .exponential_backoff(1.2)
-        .jitter(Duration::from_secs(5))
-        .max_attempts(RETRY_ATTEMPTS)
-        .retry_if(|_attempt, e| should_retry_mysql_query(e))
-        .inspect_err(|attempt, e| {
-            log_query_error(
-                sql_query_tel,
-                e,
-                granularity,
-                repo_ids,
-                query_name,
-                shard_name,
-                attempt,
-                attempt < RETRY_ATTEMPTS && should_retry_mysql_query(e),
-            )
-        })
-        .await?;
-    Ok((res, attempt))
+    // On stock MySQL the wait before another attempt follows the error.
+    #[cfg(not(fbcode_build))]
+    return crate::oss::retry(do_query, |attempt, e, will_retry| {
+        log_query_error(
+            sql_query_tel,
+            e,
+            granularity,
+            repo_ids,
+            query_name,
+            shard_name,
+            attempt,
+            will_retry,
+        )
+    })
+    .await;
+    #[cfg(fbcode_build)]
+    {
+        let (res, attempt) = retry(do_query, Duration::from_secs(10))
+            .exponential_backoff(1.2)
+            .jitter(Duration::from_secs(5))
+            .max_attempts(RETRY_ATTEMPTS)
+            .retry_if(|_attempt, e| should_retry_mysql_query(e))
+            .inspect_err(|attempt, e| {
+                log_query_error(
+                    sql_query_tel,
+                    e,
+                    granularity,
+                    repo_ids,
+                    query_name,
+                    shard_name,
+                    attempt,
+                    attempt < RETRY_ATTEMPTS && should_retry_mysql_query(e),
+                )
+            })
+            .await?;
+        Ok((res, attempt))
+    }
 }
 
 pub async fn query_with_retry<T, Fut>(
