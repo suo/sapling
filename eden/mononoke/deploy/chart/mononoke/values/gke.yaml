@@ -166,3 +166,40 @@ extraObjects:
     spec:
       sslPolicy: {{ .Values.extraValues.sslPolicy }}
     {{- end }}
+  # Publishing (publish.enabled, with values/gke-private.yaml): a service
+  # attachment for each server's internal load balancer, which the cluster
+  # turns into a Private Service Connect service attachment. A consumer is
+  # accepted by project, and the servers see the NAT subnet's addresses:
+  # they do not read the PROXY protocol.
+  - |
+    {{- if .Values.publish.enabled }}
+    {{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
+    {{- $svc := index $.Values.services $name }}
+    {{- if $svc.enabled }}
+    ---
+    apiVersion: networking.gke.io/v1
+    kind: ServiceAttachment
+    metadata:
+      name: {{ include "mononoke.fullname" $ }}-{{ $kind.component }}
+      labels:
+        {{- include "mononoke.labels" $ | nindent 4 }}
+        app.kubernetes.io/component: {{ $kind.component }}
+    spec:
+      connectionPreference: {{ $.Values.publish.connectionPreference }}
+      natSubnets:
+        {{- toYaml (index $.Values.publish.natSubnets $name) | nindent 4 }}
+      proxyProtocol: false
+      {{- if not (kindIs "invalid" $.Values.publish.reconcileConnections) }}
+      reconcileConnections: {{ $.Values.publish.reconcileConnections }}
+      {{- end }}
+      resourceRef:
+        kind: Service
+        name: {{ include "mononoke.fullname" $ }}-{{ $kind.component }}
+      consumerAllowList:
+        {{- range $consumer := $.Values.publish.consumers }}
+        - project: {{ $consumer.project | quote }}
+          connectionLimit: {{ $consumer.connectionLimit | int64 }}
+        {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- end }}

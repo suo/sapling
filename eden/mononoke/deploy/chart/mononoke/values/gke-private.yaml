@@ -18,6 +18,14 @@ internalOnly:
   serviceAnnotations:
     networking.gke.io/load-balancer-type: Internal
 
+# Publishing the servers to networks that have no route to this one
+# (publish.enabled, from Terraform with psc_consumer_projects): a consumer's
+# endpoint may be open to every region of its network, which works only
+# with a load balancer that is open to every region too.
+publish:
+  serviceAnnotations:
+    networking.gke.io/internal-load-balancer-allow-global-access: "true"
+
 tls:
   mode: server
   # tls.crt and tls.key for sl.DOMAIN, git.DOMAIN and lfs.DOMAIN, and the
@@ -30,7 +38,9 @@ ingress:
 
 # From Terraform (helm_values): the reserved private address of each Service
 # (loadBalancerIP), and the ranges clients may come from
-# (loadBalancerSourceRanges, and networkPolicy.ingressFrom).
+# (loadBalancerSourceRanges, and networkPolicy.ingressFrom). When the
+# servers are published, also the annotation that publish.serviceAnnotations
+# asks for, the NAT subnets and the consumers.
 #
 # externalTrafficPolicy Local keeps the client's address, which the servers'
 # limit on failed logins counts by. To let clients in other regions of the

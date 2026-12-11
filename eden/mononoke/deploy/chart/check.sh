@@ -2,7 +2,9 @@
 # Render the example config bundles, then lint and render the chart for each
 # environment and load balancer kind, with the values the Terraform modules
 # output for it, and validate the manifests against the Kubernetes schemas
-# when kubeconform is on PATH. Then make sure the chart refuses what it must.
+# when kubeconform is on PATH: the cluster's own kinds, a schema of this
+# directory for the kind the public catalogue has an older form of, and the
+# catalogue for the rest. Then make sure the chart refuses what it must.
 #
 #   deploy/chart/check.sh [OUTPUT_DIR]
 set -eu
@@ -39,6 +41,7 @@ check() {
     if command -v kubeconform > /dev/null; then
         kubeconform -strict -summary -kubernetes-version "$kube_version" \
             -schema-location default \
+            -schema-location "$here/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
             -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
             "$out/$name.yaml" > "$out/$name.kubeconform.log" ||
             { cat "$out/$name.kubeconform.log" >&2; exit 1; }
@@ -56,6 +59,8 @@ check gke-small gke -f "$values/gke.yaml" -f "$values/small.yaml" -f "$values/ex
 check gke-private gke -f "$values/gke.yaml" -f "$values/gke-private.yaml" -f "$values/example-terraform-gke-private.json"
 check gke-private-small gke -f "$values/gke.yaml" -f "$values/gke-private.yaml" -f "$values/small.yaml" \
     -f "$values/example-terraform-gke-private.json"
+check gke-private-published gke -f "$values/gke.yaml" -f "$values/gke-private.yaml" \
+    -f "$values/example-terraform-gke-private-published.json"
 check eks eks -f "$values/eks.yaml" -f "$values/example-terraform-eks.json"
 check eks-network eks -f "$values/eks.yaml" -f "$values/example-terraform-eks-network.json"
 
@@ -97,7 +102,7 @@ import re, sys
 
 documents = [d for d in open(sys.argv[1]).read().split("\n---") if re.search(r"(?m)^kind:", d)]
 kinds = [re.search(r"(?m)^kind: (\S+)", d).group(1) for d in documents]
-for kind in ("Ingress", "BackendConfig", "FrontendConfig", "ManagedCertificate"):
+for kind in ("Ingress", "BackendConfig", "FrontendConfig", "ManagedCertificate", "ServiceAttachment"):
     if kind in kinds:
         sys.exit(f"the private mode renders a {kind}")
 services = [d for d, kind in zip(documents, kinds) if kind == "Service"]
@@ -128,6 +133,85 @@ if len(policies) != 3 or any("0.0.0.0/0" in p or "cidr: 10.10.0.0/20" not in p f
 print("gke-private: 3 internal load balancers on reserved addresses, no Ingress, TLS at the servers")
 PYTHON
 
+# Published: a service attachment for each server's Service, for the named
+# projects only, each on a NAT subnet of its own, which the Service's load
+# balancer and the network policy admit; nothing else differs from the
+# private mode.
+python3 - "$out/gke-private.yaml" "$out/gke-private-published.yaml" << 'PYTHON'
+import re, sys
+
+
+def documents(path):
+    found = {}
+    for document in open(path).read().split("\n---"):
+        kind = re.search(r"(?m)^kind: (\S+)", document)
+        if kind:
+            name = re.search(r"(?m)^  name: (\S+)", document).group(1)
+            found[kind.group(1), name] = document
+    return found
+
+
+private, published = documents(sys.argv[1]), documents(sys.argv[2])
+attachments = {name: d for (kind, name), d in published.items() if kind == "ServiceAttachment"}
+servers = {name: d for (kind, name), d in published.items() if kind == "Service"}
+if sorted(attachments) != sorted(servers) or len(attachments) != 3:
+    sys.exit(f"attachments {sorted(attachments)} are not one per Service {sorted(servers)}")
+if set(published) - set(private) != {("ServiceAttachment", name) for name in attachments} or set(private) - set(published):
+    sys.exit("publishing adds or removes objects other than the three attachments")
+subnets = set()
+for name, attachment in attachments.items():
+    spec = attachment.split("\nspec:\n", 1)[1]
+    if spec.split("\n  resourceRef:\n")[1].split("\n  consumerAllowList:")[0] != f"    kind: Service\n    name: {name}":
+        sys.exit(f"{name}: does not publish the Service of its name")
+    for words in ("  connectionPreference: ACCEPT_MANUAL\n", "  proxyProtocol: false\n", "  reconcileConnections: true\n"):
+        if words not in spec:
+            sys.exit(f"{name}: no `{words.strip()}`")
+    if "consumerRejectList" in spec or "ACCEPT_AUTOMATIC" in spec:
+        sys.exit(f"{name}: accepts consumers other than by its list")
+    allowed = re.findall(r'(?m)^    - project: "([^"]+)"\n      connectionLimit: (\d+)$', spec)
+    if allowed != [("consumer-project-a", "4"), ("consumer-project-b", "2")]:
+        sys.exit(f"{name}: allows {allowed}")
+    own = re.findall(r"(?m)^    - (\S+)$", spec.split("  natSubnets:\n")[1].split("  proxyProtocol:")[0])
+    if len(own) != 1 or own[0] in subnets:
+        sys.exit(f"{name}: NAT subnets {own} are not one of its own")
+    subnets.add(own[0])
+    service = servers[name]
+    if 'networking.gke.io/internal-load-balancer-allow-global-access: "true"' not in service:
+        sys.exit(f"{name}: its load balancer is not open to all regions")
+    ranges = re.findall(r"(?m)^    - (\d+\.\d+\.\d+\.\d+/\d+)$", service)
+    if len(ranges) != 3 or ranges[:2] != ["10.10.0.0/20", "10.12.0.0/16"] or not ranges[2].startswith("10.14."):
+        sys.exit(f"{name}: loadBalancerSourceRanges {ranges}")
+    policy = published["NetworkPolicy", name]
+    if f"cidr: {ranges[2]}" not in policy or "0.0.0.0/0" in policy:
+        sys.exit(f"{name}: the network policy does not admit its NAT subnet, or admits everything")
+
+
+def without_publishing(document):
+    document = re.sub(r'(?m)^    networking\.gke\.io/internal-load-balancer-allow-global-access: "true"\n', "", document)
+    document = re.sub(r"(?m)^ *- 10\.14\.\d+\.0/24\n", "", document)
+    return re.sub(r"(?m)^ *- ipBlock:\n *cidr: 10\.14\.\d+\.0/24\n", "", document)
+
+
+for key, document in private.items():
+    if without_publishing(published[key]) != document:
+        sys.exit(f"{key}: publishing changes more than the annotation and the admitted ranges")
+print("gke-private-published: 3 service attachments, accepted by project, each on its own NAT subnet; nothing else changes")
+PYTHON
+
+# The step before publishing an installed deployment: the published values
+# with publish.enabled off give the Services what attachments need, and no
+# attachment yet.
+# shellcheck disable=SC2086
+helm template mononoke "$chart" --namespace mononoke $example -f "$out/gke.bundle.json" \
+    -f "$values/gke.yaml" -f "$values/gke-private.yaml" -f "$values/example-terraform-gke-private-published.json" \
+    --set publish.enabled=false > "$out/gke-private-before-publishing.yaml"
+if grep -q '^kind: ServiceAttachment' "$out/gke-private-before-publishing.yaml" ||
+    [ "$(grep -c 'internal-load-balancer-allow-global-access: "true"' "$out/gke-private-before-publishing.yaml")" != 3 ]; then
+    echo "publish.enabled=false on the published values: attachments, or Services not open to all regions" >&2
+    exit 1
+fi
+echo "gke-private-published with publish.enabled=false: the 3 Services are ready for attachments, and there are none"
+
 # The alert rules take the kind the cluster's monitoring has: Rules of
 # Google's managed Prometheus on GKE, a PrometheusRule elsewhere.
 alerts="$here/../../observability/prometheus/alerts.yml"
@@ -148,6 +232,7 @@ fi
 gke="-f $out/gke.bundle.json -f $values/gke.yaml -f $values/example-terraform-gke.json"
 network="-f $out/gke.bundle.json -f $values/gke.yaml -f $values/example-terraform-gke-network.json"
 private="-f $out/gke.bundle.json -f $values/gke.yaml -f $values/gke-private.yaml -f $values/example-terraform-gke-private.json"
+published="-f $out/gke.bundle.json -f $values/gke.yaml -f $values/gke-private.yaml -f $values/example-terraform-gke-private-published.json"
 refused=0
 refuse() {
     words=$1
@@ -214,6 +299,31 @@ refuse() {
         -f "$values/example-terraform-gke.json" $example
     refuse "internalOnly" -f "$out/gke.bundle.json" -f "$values/gke.yaml" -f "$values/gke-private.yaml" \
         -f "$values/example-terraform-gke-network.json" $example
+
+    # Publishing, and what it must come with.
+    consumers='publish.consumers=[{"project":"consumer-project-a","connectionLimit":4}]'
+    refuse "publish needs internalOnly" $network $example --set publish.enabled=true --set-json "$consumers"
+    refuse "publish needs internalOnly" $gke $example --set publish.enabled=true --set-json "$consumers"
+    refuse "publish needs internalOnly" $published $example --set internalOnly.enabled=false
+    refuse "it must be ACCEPT_MANUAL" $published $example --set publish.connectionPreference=ACCEPT_AUTOMATIC
+    refuse "publish.consumers is empty" $published $example --set-json 'publish.consumers=[]'
+    refuse "publish.consumers is empty" $private $example --set publish.enabled=true
+    refuse "names consumer-project-a twice" $published $example --set-json \
+        'publish.consumers=[{"project":"consumer-project-a","connectionLimit":4},{"project":"consumer-project-a","connectionLimit":2}]'
+    refuse "publish.natSubnets.gitServer is empty" $published $example --set-json 'publish.natSubnets.gitServer=[]'
+    refuse "a NAT subnet serves one service attachment" $published $example \
+        --set-json 'publish.natSubnets.gitServer=["mononoke-psc-mononoke"]'
+    refuse "publish needs a Service of type LoadBalancer" $published $example \
+        --set services.lfsServer.service.type=ClusterIP
+    refuse "internalOnly needs the annotation" $published $example \
+        --set 'services.gitServer.service.annotations.networking\.gke\.io/load-balancer-type=External'
+    refuse "publish needs the annotation" $published $example \
+        --set 'services.gitServer.service.annotations.networking\.gke\.io/internal-load-balancer-allow-global-access=false'
+    refuse "specifications of the schema" $published $example --set-json \
+        'publish.consumers=[{"project":"consumer-project-a","connectionLimit":0}]'
+    refuse "specifications of the schema" $published $example --set-json 'publish.consumers=[{"project":"consumer-project-a"}]'
+    refuse "specifications of the schema" $published $example --set publish.connectionPreference=ACCEPT_ALL
+    refuse "specifications of the schema" $published $example --set publish.proxyProtocol=true
 }
 echo "$refused unsafe or broken inputs refused"
 echo "manifests are in $out"

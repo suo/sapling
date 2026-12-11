@@ -1,0 +1,157 @@
+{
+  "database": {
+    "bookmarksName": "mononoke_bookmarks",
+    "host": "10.20.0.3",
+    "name": "mononoke",
+    "port": 3306,
+    "secretName": "mononoke-database",
+    "tlsMode": "required"
+  },
+  "extraValues": {
+    "securityPolicy": "",
+    "sslPolicy": ""
+  },
+  "image": {
+    "repository": "us-central1-docker.pkg.dev/example-project/mononoke/mononoke"
+  },
+  "ingress": {
+    "annotations": {},
+    "enabled": false,
+    "hosts": {
+      "gitServer": "git.scm.example.com",
+      "lfsServer": "lfs.scm.example.com",
+      "mononoke": "sl.scm.example.com"
+    }
+  },
+  "internalOnly": {
+    "enabled": true,
+    "serviceAnnotations": {
+      "networking.gke.io/load-balancer-type": "Internal"
+    }
+  },
+  "migrations": {
+    "secretName": "mononoke-database-admin"
+  },
+  "networkPolicy": {
+    "egress": {
+      "database": [
+        {
+          "ipBlock": {
+            "cidr": "10.20.0.3/32"
+          }
+        }
+      ]
+    },
+    "ingressFrom": [
+      {
+        "ipBlock": {
+          "cidr": "10.10.0.0/20"
+        }
+      },
+      {
+        "ipBlock": {
+          "cidr": "10.12.0.0/16"
+        }
+      },
+      {
+        "ipBlock": {
+          "cidr": "10.14.0.0/24"
+        }
+      },
+      {
+        "ipBlock": {
+          "cidr": "10.14.1.0/24"
+        }
+      },
+      {
+        "ipBlock": {
+          "cidr": "10.14.2.0/24"
+        }
+      }
+    ]
+  },
+  "publish": {
+    "consumers": [
+      {
+        "connectionLimit": 4,
+        "project": "consumer-project-a"
+      },
+      {
+        "connectionLimit": 2,
+        "project": "consumer-project-b"
+      }
+    ],
+    "enabled": true,
+    "natSubnets": {
+      "gitServer": [
+        "mononoke-psc-git-server"
+      ],
+      "lfsServer": [
+        "mononoke-psc-lfs-server"
+      ],
+      "mononoke": [
+        "mononoke-psc-mononoke"
+      ]
+    }
+  },
+  "serviceAccount": {
+    "annotations": {
+      "iam.gke.io/gcp-service-account": "mononoke@example-project.iam.gserviceaccount.com"
+    },
+    "name": "mononoke"
+  },
+  "services": {
+    "gitServer": {
+      "service": {
+        "annotations": {
+          "networking.gke.io/internal-load-balancer-allow-global-access": "true",
+          "networking.gke.io/load-balancer-type": "Internal"
+        },
+        "externalTrafficPolicy": "Local",
+        "loadBalancerIP": "10.10.0.11",
+        "loadBalancerSourceRanges": [
+          "10.10.0.0/20",
+          "10.12.0.0/16",
+          "10.14.1.0/24"
+        ],
+        "type": "LoadBalancer"
+      }
+    },
+    "lfsServer": {
+      "publicUrl": "https://lfs.scm.example.com/",
+      "service": {
+        "annotations": {
+          "networking.gke.io/internal-load-balancer-allow-global-access": "true",
+          "networking.gke.io/load-balancer-type": "Internal"
+        },
+        "externalTrafficPolicy": "Local",
+        "loadBalancerIP": "10.10.0.12",
+        "loadBalancerSourceRanges": [
+          "10.10.0.0/20",
+          "10.12.0.0/16",
+          "10.14.2.0/24"
+        ],
+        "type": "LoadBalancer"
+      }
+    },
+    "mononoke": {
+      "service": {
+        "annotations": {
+          "networking.gke.io/internal-load-balancer-allow-global-access": "true",
+          "networking.gke.io/load-balancer-type": "Internal"
+        },
+        "externalTrafficPolicy": "Local",
+        "loadBalancerIP": "10.10.0.10",
+        "loadBalancerSourceRanges": [
+          "10.10.0.0/20",
+          "10.12.0.0/16",
+          "10.14.0.0/24"
+        ],
+        "type": "LoadBalancer"
+      }
+    }
+  },
+  "tls": {
+    "mode": "server"
+  }
+}

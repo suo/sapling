@@ -384,7 +384,10 @@
               "type": "string"
             },
             "kind": {
-              "enum": ["PrometheusRule", "Rules"]
+              "enum": [
+                "PrometheusRule",
+                "Rules"
+              ]
             }
           }
         },
@@ -682,6 +685,81 @@
           "type": "object",
           "additionalProperties": {
             "type": "string"
+          }
+        }
+      }
+    },
+    "publish": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "serviceAnnotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "connectionPreference": {
+          "enum": [
+            "ACCEPT_MANUAL",
+            "ACCEPT_AUTOMATIC"
+          ]
+        },
+        "consumers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "project",
+              "connectionLimit"
+            ],
+            "properties": {
+              "project": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9.:-]*[a-z0-9]$"
+              },
+              "connectionLimit": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        "reconcileConnections": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "natSubnets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mononoke": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "gitServer": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "lfsServer": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
           }
         }
       }
