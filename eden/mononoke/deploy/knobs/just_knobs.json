@@ -296,7 +296,7 @@
     "scm/mononoke:scs_factory_queue_for_method": 0,
     "scm/mononoke:scs_method_sampling_rate": 0,
     "scm/mononoke:scs_other_methods_sampling_rate": 1,
-    "scm/mononoke:scs_override_repo_objects_count": 0,
+    "scm/mononoke:scs_override_repo_objects_count": 1,
     "scm/mononoke:scs_popular_methods_sampling_rate": 1000,
     "scm/mononoke:scs_rebase_stack_max_commits": 1000,
     "scm/mononoke:scs_rebase_stack_max_paths": 100000,
