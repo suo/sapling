@@ -48,7 +48,7 @@ fails on the flag, command or config it does not know.
 
 | Change | What the deployment uses | Where it is set |
 |---|---|---|
-| Object store blobstore | The blobstore config `object_store`: a `url` (`gs://`, `s3://`), and `region` or `endpoint` where needed. Credentials come from the pod's cloud identity. | `storage.object_store` in the config input |
+| Object store blobstore | The blobstore config `object_store`: a `url` (`gs://`, `s3://`), and `region` or `endpoint` where needed; `num_concurrent_operations` for its requests in flight ([Sizing](#sizing)). Credentials come from the pod's cloud identity. | `storage.object_store` in the config input |
 | MySQL connector and schema | The `oss_remote` metadata config with `file://` references to mounted credentials; two databases, as the bookmarks tables cannot share one with the rest; the tree's migration tool (`tools/mysql_schema`), which the tools image carries and `mononoke-migrate` runs. | `storage.metadata.mysql` in the config input; `database` and `migrations` in `values.yaml` |
 | Token login | `--auth-token-file`, `--auth-oidc-config`, `--auth-behind-tls-proxy` and the other `--auth-*` flags; `--disable-mtls` on all three servers; `admin token mint`. | `auth` and `tls` in `values.yaml` |
 | Metrics and health listener | `--metrics-host-port`, serving `/metrics`, `/healthz` and `/readyz` on a port of its own; `--log-format json`. | `metrics` and `common.logFormat` in `values.yaml` |
@@ -790,7 +790,9 @@ describe its issuers under `auth.oidc` in the values.
 3. `helm upgrade ... --set image.digest=NEW ... --atomic`. The hook
    migrates the schema, then each Deployment replaces its pods one at a
    time. A pod leaving service gets time to drain: 20 s for `mononoke` and
-   `lfs_server`, up to 5 min of requests in flight for `git_server`.
+   `lfs_server`, up to 5 min of requests in flight for `git_server`. Done
+   once on a cluster, with six clients pushing throughout: a minute and a
+   half, no push failed, and none took more than 3 s.
 4. `helm rollback` returns to the previous images and config, whose
    ConfigMap is still there. It does not undo schema changes, so a
    migration must leave the previous revision working.
@@ -798,14 +800,16 @@ describe its issuers under `auth.oidc` in the values.
 ## Sizing
 
 The defaults are sized for tens of users and repositories of up to a few
-GB. The figures below come from the tree's benchmark
+GB. Most figures below come from the tree's benchmark
 (`eden/mononoke/benchmarks/client_ops`), run on one machine: servers held
 to 4 CPUs, MySQL with 1 ms and an S3-compatible store with 20 to 50 ms of
-latency added to every round trip, one run per configuration. Nothing here
-was measured on a real cloud, with more than one replica, or for LFS, and
-the servers ran with their own copy of the refs
-(`common.bookmarkCacheWarming`), which the chart leaves off. Estimates are
-marked.
+latency added to every round trip, one run per configuration, and the
+servers with their own copy of the refs (`common.bookmarkCacheWarming`),
+which the chart leaves off. Those marked *on Cloud Storage* were measured
+on a deployment of this chart: the small profile, one pod of each server
+on nodes of 2 vCPUs, the bucket in the cluster's region. Two pods of each
+were run there to see what a pod or a node lost costs, not for load.
+Nothing was measured for LFS or on S3. Estimates are marked.
 
 **Server pods**
 
@@ -832,7 +836,27 @@ marked.
   itself a server starts one for every CPU of the node, which on a large
   node doubled the CPU time and more than doubled the memory of the same
   pushes.
-- *Replicas.* Two of each, for availability, not for load.
+- *Replicas.* Two of each, for availability, not for load: six clients
+  pushed no faster through two `git_server` pods than through one. The
+  chart keeps the two pods of a server on different nodes
+  (`common.topologySpread`) and gives each server a disruption budget of
+  one pod (`podDisruptionBudget`), so a node drain, and a cluster
+  autoscaler that removes a node, take one pod of a server at a time. On a
+  cluster, with six clients pushing: a node drain, a rolling restart and
+  the kill of each `git_server` pod in turn failed no push, and the other
+  pod served while a replacement started (6 s after a kill, a minute and a
+  half after the drain, which had to wait for a new node). With one
+  replica the same kill failed the pushes of 5 s. A ref changed through
+  one pod was read through the other at once: no stale read in 576 by
+  `git` and `sl`.
+- *Nodes for two replicas.* The pods of one rollout must sit on different
+  nodes, and a rollout adds its new pods before it removes the old. With
+  the sizes of `values/small.yaml`, two replicas of each fit two nodes of
+  2 vCPU and 8 GB at rest and not during a rollout: the new pods waited
+  for a third node, the rollout took four minutes where one replica takes
+  one, and the autoscaler removed a node again a quarter of an hour later,
+  moving a pod of two servers as it did. Give the node pool that room, or
+  expect a rollout to take as long as a node takes to arrive.
 
 **Database**
 
@@ -858,8 +882,11 @@ marked.
   one; 135 per commit for an import, or 1.35 million for 10,000 commits.
 - Estimate for 50 users, each with 20 pushes of 5 commits a day, and a few
   cold clones: 200,000 writes and well under a million reads a day. That
-  is a few requests a second on average, with bursts up to the 2,800 a
-  second that one pod can issue.
+  is a few requests a second on average, with bursts of what one pod
+  issues during a large push: 1,000 to 1,400 a second on Cloud Storage,
+  2,000 for seconds at a time.
+- On Cloud Storage, from a server in the bucket's region, a write took
+  55 ms and a read 20 ms when few ran at once.
 - Stored bytes are tens of times the size of the Git pack, in many small
   objects: 6.56 GB in 6.1 million objects for a pack of 179 MiB. Use the
   standard storage class: colder ones bill a minimum size and a fee for
@@ -868,12 +895,39 @@ marked.
 **What gives first as load grows**
 
 1. *The object store's limit on requests in flight*: 100 per blobstore
-   and process (`num_concurrent_operations` under `storage.object_store`
-   in the config input). Sixteen first pushes at once took 42 s each,
-   against 3.3 s alone, with the CPUs a third used. Large operations queue
-   behind each other, and small ones behind them. Raising the limit moves
-   it to the object store's own rate limits; more pods add capacity, each
-   with an empty cache.
+   and process, or `num_concurrent_operations` under
+   `storage.object_store` in the config input. A pushed commit makes about
+   36 writes, and a large push queues them behind the limit; other
+   requests to that pod queue behind the push. On Cloud Storage, with the
+   `git_server` pod on a node of 2 vCPUs:
+
+   | Requests in flight | 100 | 200 | 400 |
+   |---|---|---|---|
+   | Push of 1,000 commits | 30 to 33 s | 25 to 26 s | 24 s |
+   | Push of 3,000 commits | 86 to 97 s | 77 to 83 s | 70 s |
+   | First push of 1,000 files | 5.9 to 6.9 s | 3.5 to 5.0 s | 3.4 s |
+   | Writes a second in the large pushes | 1,050 to 1,180 | 1,220 to 1,300 | 1,420 |
+   | One write | 65 to 75 ms | 94 to 113 ms | 152 ms |
+   | A request's wait for a slot | 630 to 770 ms | 360 to 460 ms | 210 ms |
+   | CPUs the server used | 1.0 | 1.1, at times 1.7 | 1.2, at times 1.7 |
+
+   At 100 the limit is what holds a large push back. Above it the gain
+   shrinks: a write takes longer the more run at once, and the server
+   needs a CPU for every 1,100 writes a second. The store refused a few
+   writes at every setting, one in 3,500 to one in 18,000, with 429 and
+   rarely 503, during large pushes and hardly ever in a stream of small
+   ones; the servers send those again and no push failed. Five minutes of
+   large pushes on end made the refusals neither rarer nor more frequent.
+   The server's memory did not follow the limit: 310 to 325 MB after the
+   three pushes at each.
+
+   200 is a good value where pushes of thousands of commits matter. Above
+   it, give the server more CPUs, or add pods, each with an empty cache.
+   A small push gains nothing: its writes come one after the other, and
+   the median push of one commit took 0.82 to 0.86 s at 100 and at 200.
+   Watch `mononoke_objectstore_slot_wait_ms` (the queue),
+   `mononoke_objectstore_put_ms` (the store) and
+   `mononoke_objectstore_retries_total` (its refusals).
 2. *Memory of `git_server` under concurrent large pushes.* A few people
    pushing large binaries at once reach the limit before anything else is
    busy. The pod is killed, and every push in flight on it fails.
@@ -881,7 +935,13 @@ marked.
    every repository that falls out of the cache, the first requests run at
    the speed of no cache: 11 to 46 s for the 10,000-commit repository, and
    minutes at 100,000 files (a cold `sl clone` reads 444 files a second).
-   With two replicas a client meets it twice.
+   With two replicas a client meets it twice. On Cloud Storage, a full
+   clone of a repository of 1,000 commits took 4.1 s from a pod started
+   minutes before and 0.7 s from the pod that had taken the push (2,000
+   object reads and 260 queries, against no read and 7 queries); the
+   commits and trees of one of 3,000 commits took 13.6 s against 0.4 s
+   (6,000 reads, 750 queries). Every new pod starts so: after a rollout,
+   a drained node, or a node that the autoscaler removed.
 
 After those: the database's connection limit, if pods are added without
 lowering `poolMax`; and, with `common.bookmarkCacheWarming`, the polling of
