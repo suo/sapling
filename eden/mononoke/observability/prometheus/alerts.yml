@@ -304,7 +304,7 @@ groups:
           severity: warning
         annotations:
           summary: "SQL queries against {{ $labels.shard }} keep being retried"
-          description: "{{ $labels.job }} has retried {{ $value | humanize }} SQL query attempts per second against {{ $labels.shard }} over 5 minutes. The servers' logs have the errors."
+          description: "{{ $labels.job }} has retried {{ $value | humanize }} SQL query attempts per second against {{ $labels.shard }} over 5 minutes. The servers log each kind of error as a warning."
 
   - name: mononoke-process
     rules:

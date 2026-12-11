@@ -1186,6 +1186,9 @@ define_stats! {
 ///   against a concurrent one (a deadlock, a row that is there already),
 ///   which callers expect where writers race;
 /// - `error`: any other failed attempt. The caller gets the error.
+///
+/// A retried attempt is logged as a warning, since its caller never hears
+/// of it; an error at debug level.
 #[cfg(not(fbcode_build))]
 mod error_stats {
     use std::sync::Mutex;
@@ -1276,9 +1279,16 @@ mod error_stats {
                 0 => String::new(),
                 others => format!(" ({others} more such failures were not logged)"),
             };
-            tracing::warn!(
+            let line = format!(
                 "SQL query {query_name} on {shard_name} failed on attempt {attempt}; {outcome}{unlogged}: {err:#}"
             );
+            if will_retry {
+                // Nothing else will say that this happened.
+                tracing::warn!("{line}");
+            } else {
+                // The caller has the error, and reports it or hands it on.
+                tracing::debug!("{line}");
+            }
         }
     }
 }

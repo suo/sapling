@@ -357,7 +357,7 @@ tests:
           - exp_labels: {severity: warning, job: mononoke, shard: main}
             exp_annotations:
               summary: "SQL queries against main keep being retried"
-              description: "mononoke has retried 1 SQL query attempts per second against main over 5 minutes. The servers' logs have the errors."
+              description: "mononoke has retried 1 SQL query attempts per second against main over 5 minutes. The servers log each kind of error as a warning."
 
   - name: a target that cannot be scraped
     interval: 30s
