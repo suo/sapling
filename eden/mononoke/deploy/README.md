@@ -807,9 +807,9 @@ latency added to every round trip, one run per configuration, and the
 servers with their own copy of the refs (`common.bookmarkCacheWarming`),
 which the chart leaves off. Those marked *on Cloud Storage* were measured
 on a deployment of this chart: the small profile, one pod of each server
-on nodes of 2 vCPUs, the bucket in the cluster's region. Nothing was
-measured with more than one replica, for LFS, or on S3. Estimates are
-marked.
+on nodes of 2 vCPUs, the bucket in the cluster's region. Two pods of each
+were run there to see what a pod or a node lost costs, not for load.
+Nothing was measured for LFS or on S3. Estimates are marked.
 
 **Server pods**
 
@@ -836,7 +836,27 @@ marked.
   itself a server starts one for every CPU of the node, which on a large
   node doubled the CPU time and more than doubled the memory of the same
   pushes.
-- *Replicas.* Two of each, for availability, not for load.
+- *Replicas.* Two of each, for availability, not for load: six clients
+  pushed no faster through two `git_server` pods than through one. The
+  chart keeps the two pods of a server on different nodes
+  (`common.topologySpread`) and gives each server a disruption budget of
+  one pod (`podDisruptionBudget`), so a node drain, and a cluster
+  autoscaler that removes a node, take one pod of a server at a time. On a
+  cluster, with six clients pushing: a node drain, a rolling restart and
+  the kill of each `git_server` pod in turn failed no push, and the other
+  pod served while a replacement started (6 s after a kill, a minute and a
+  half after the drain, which had to wait for a new node). With one
+  replica the same kill failed the pushes of 5 s. A ref changed through
+  one pod was read through the other at once: no stale read in 576 by
+  `git` and `sl`.
+- *Nodes for two replicas.* The pods of one rollout must sit on different
+  nodes, and a rollout adds its new pods before it removes the old. With
+  the sizes of `values/small.yaml`, two replicas of each fit two nodes of
+  2 vCPU and 8 GB at rest and not during a rollout: the new pods waited
+  for a third node, the rollout took four minutes where one replica takes
+  one, and the autoscaler removed a node again a quarter of an hour later,
+  moving a pod of two servers as it did. Give the node pool that room, or
+  expect a rollout to take as long as a node takes to arrive.
 
 **Database**
 
@@ -915,7 +935,13 @@ marked.
    every repository that falls out of the cache, the first requests run at
    the speed of no cache: 11 to 46 s for the 10,000-commit repository, and
    minutes at 100,000 files (a cold `sl clone` reads 444 files a second).
-   With two replicas a client meets it twice.
+   With two replicas a client meets it twice. On Cloud Storage, a full
+   clone of a repository of 1,000 commits took 4.1 s from a pod started
+   minutes before and 0.7 s from the pod that had taken the push (2,000
+   object reads and 260 queries, against no read and 7 queries); the
+   commits and trees of one of 3,000 commits took 13.6 s against 0.4 s
+   (6,000 reads, 750 queries). Every new pod starts so: after a rollout,
+   a drained node, or a node that the autoscaler removed.
 
 After those: the database's connection limit, if pods are added without
 lowering `poolMax`; and, with `common.bookmarkCacheWarming`, the polling of
