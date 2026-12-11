@@ -111,6 +111,18 @@ output "dns_records" {
   value       = { for key, hostname in local.hostnames : hostname => local.addresses[key] }
 }
 
+output "psc_nat_subnets" {
+  description = "With psc_consumer_projects: the NAT subnet of each server's service attachment, and its range, which connections through that attachment arrive from. Null when nothing is published."
+  value = local.published ? {
+    for key, subnet in google_compute_subnetwork.psc_nat : key => { name = subnet.name, cidr = subnet.ip_cidr_range }
+  } : null
+}
+
+output "service_attachments_command" {
+  description = "With psc_consumer_projects: command that prints the URI of each server's service attachment, which a consumer connects an endpoint to. The cluster makes the attachments from the chart's objects, so they exist once the chart is installed, and Terraform never knows them. Null when nothing is published."
+  value       = local.published ? "kubectl -n ${var.kubernetes_namespace} get serviceattachments.networking.gke.io -o custom-columns=NAME:.metadata.name,URI:.status.serviceAttachmentURL" : null
+}
+
 output "certificate" {
   description = "The certificate the load balancer presents; null when the servers end the clients' TLS (load_balancer network and internal), with a certificate you supply."
   value       = local.application_lb ? google_compute_managed_ssl_certificate.this[0].name : null
@@ -174,13 +186,37 @@ locals {
     for key, hostname in local.hostnames : key => {
       type                  = "LoadBalancer"
       externalTrafficPolicy = "Local"
-      annotations           = local.internal_service_annotations
+      annotations           = merge(local.internal_service_annotations, local.published_service_annotations)
       loadBalancerIP        = google_compute_address.internal[key].address
-      # The cluster opens its firewall to these ranges only.
-      loadBalancerSourceRanges = local.internal_client_cidrs
+      # The cluster opens its firewall to these ranges only. Connections
+      # through a server's service attachment arrive from its NAT subnet.
+      loadBalancerSourceRanges = concat(local.internal_client_cidrs, local.published ? [local.psc_nat_cidrs[key]] : [])
     } if local.internal_lb
   }
   service_values = merge(local.services_application, local.services_network, local.services_internal)
+
+  # Published servers: endpoints that consumers open to all regions of
+  # their networks need a load balancer that is open to all regions too.
+  published_service_annotations = {
+    for key, value in {
+      "networking.gke.io/internal-load-balancer-allow-global-access" = "true"
+    } : key => value if local.published
+  }
+
+  # The chart makes a service attachment for each server from these: who
+  # may connect, and the NAT subnet of each.
+  publish_values = {
+    for key in ["publish"] : key => {
+      enabled = true
+      consumers = [
+        for project in sort(keys(var.psc_consumer_projects)) :
+        { project = project, connectionLimit = var.psc_consumer_projects[project] }
+      ]
+      natSubnets = {
+        for server, subnet in google_compute_subnetwork.psc_nat : server => [subnet.name]
+      }
+    } if local.published
+  }
 
   # With internal load balancers the chart is told to refuse whatever would
   # give a server an external address.
@@ -195,8 +231,8 @@ locals {
 }
 
 output "helm_values" {
-  description = "Values for the Helm chart, to pass after values/gke.yaml (and values/gke-private.yaml with load_balancer internal)."
-  value = merge(local.internal_only_values, {
+  description = "Values for the Helm chart, to pass after values/gke.yaml (and values/gke-private.yaml with load_balancer internal). With psc_consumer_projects they also tell the chart to publish the servers."
+  value = merge(local.internal_only_values, local.publish_values, {
     image = {
       repository = "${var.region}-docker.pkg.dev/${var.project}/${google_artifact_registry_repository.images.repository_id}/mononoke"
     }
@@ -226,8 +262,9 @@ output "helm_values" {
       # Who may reach the serving ports. application: Google's front ends
       # and health checkers. network: clients keep their own addresses.
       # internal: they do too, and come from inside the network.
+      # Published: also the NAT subnets of the service attachments.
       ingressFrom = [
-        for cidr in(local.application_lb ? ["130.211.0.0/22", "35.191.0.0/16"] : local.internal_lb ? local.internal_client_cidrs : ["0.0.0.0/0"]) :
+        for cidr in(local.application_lb ? ["130.211.0.0/22", "35.191.0.0/16"] : local.internal_lb ? concat(local.internal_client_cidrs, local.published ? [for server in ["mononoke", "gitServer", "lfsServer"] : local.psc_nat_cidrs[server]] : []) : ["0.0.0.0/0"]) :
         { ipBlock = { cidr = cidr } }
       ]
       egress = {

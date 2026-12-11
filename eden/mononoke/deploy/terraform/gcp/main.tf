@@ -25,6 +25,13 @@ locals {
   dns_access              = var.control_plane_access == "dns"
   # Where clients of internal load balancers may come from.
   internal_client_cidrs = distinct(concat([var.network_cidr, var.pods_cidr], var.internal_client_cidrs))
+  # Whether the servers are published to other networks.
+  published = local.internal_lb && length(var.psc_consumer_projects) > 0
+  # The NAT range of each server's service attachment: the first three
+  # quarters of psc_nat_cidr, in this order.
+  psc_nat_cidrs = {
+    for index, key in ["mononoke", "gitServer", "lfsServer"] : key => cidrsubnet(var.psc_nat_cidr, 2, index)
+  }
   # Which private addresses reach the Kubernetes API's private address.
   control_plane_private_cidrs = distinct(concat([var.network_cidr, var.pods_cidr], var.control_plane_authorized_cidrs))
   apis = var.enable_apis ? toset([
@@ -92,6 +99,28 @@ resource "google_compute_subnetwork" "nodes" {
   secondary_ip_range {
     range_name    = "services"
     ip_cidr_range = var.services_cidr
+  }
+}
+
+# Published servers: connections through a server's service attachment
+# arrive from addresses of its NAT subnet, one address for each endpoint
+# that a consumer has connected. A NAT subnet serves one attachment and
+# nothing else.
+resource "google_compute_subnetwork" "psc_nat" {
+  for_each = local.published ? local.psc_nat_cidrs : {}
+
+  project       = var.project
+  name          = "${var.name}-psc-${local.components[each.key]}"
+  region        = var.region
+  network       = google_compute_network.this.id
+  ip_cidr_range = each.value
+  purpose       = "PRIVATE_SERVICE_CONNECT"
+
+  lifecycle {
+    precondition {
+      condition     = sum(concat([0], values(var.psc_consumer_projects))) <= pow(2, 32 - tonumber(split("/", each.value)[1])) - 4
+      error_message = "The limits of psc_consumer_projects add up to more endpoints than a NAT subnet has addresses: each server's subnet is a quarter of psc_nat_cidr, less four addresses. Give psc_nat_cidr a larger range, or lower the limits."
+    }
   }
 }
 

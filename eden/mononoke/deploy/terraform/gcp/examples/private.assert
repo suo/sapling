@@ -47,6 +47,11 @@
   }
 
   assert {
+    condition     = length(google_compute_subnetwork.psc_nat) == 0 && !can(output.helm_values.publish)
+    error_message = "private.tfvars must publish the servers to no other network."
+  }
+
+  assert {
     condition     = output.helm_values.internalOnly.enabled && !output.helm_values.ingress.enabled && alltrue([for name, service in output.helm_values.services : service.service.annotations["networking.gke.io/load-balancer-type"] == "Internal"])
     error_message = "private.tfvars must tell the chart to make internal load balancers only."
   }
