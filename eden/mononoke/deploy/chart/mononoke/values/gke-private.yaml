@@ -69,7 +69,9 @@ services:
 # networkPolicy.ingressFrom, from Terraform, lists address ranges. A range
 # admits clients outside the cluster; pods of this cluster are admitted by
 # a selector instead. To let the pods of a namespace in, pass a file after
-# Terraform's that repeats its ranges and adds the namespace:
+# Terraform's that repeats its ranges and adds the namespace. When the
+# servers are published, its ranges include the NAT subnets: a file that
+# leaves them out shuts every consumer out.
 #
 #   networkPolicy:
 #     ingressFrom:

@@ -560,12 +560,20 @@ creates an endpoint for it: an address of its own that leads to that
 attachment and nowhere else. There are three attachments, one for each
 server, and a consumer needs an endpoint for each.
 
-None of this has been applied or installed. `terraform/check.sh` and
-`chart/check.sh` check what the module asks for and what the chart renders,
-and the kind's fields against its public source (`kubernetes/ingress-gce`,
-`pkg/apis/serviceattachment/v1`, commit `545190dd06e0`). What a cloud does
-with it is taken from Google's documentation and from that source, as read
-in December 2026. None of it was observed.
+This has been done once, on a deployment already installed in the private
+mode (GKE 1.36): the producer's steps as written here, and the consumer's
+from a second network with no route to the deployment's, one of whose
+subnets overlapped the deployment's node range. `git`, `git-lfs` and `sl`
+were used through the endpoints from the producer's region and from
+another one. The timings and client behaviour below are from that run.
+It did not show: a consumer in another project, clients that reach an
+endpoint over VPN or Interconnect, unpublishing, or a cluster without
+`reconcileConnections`. Those, and the limits quoted, are from Google's
+documentation and from the kind's public source (`kubernetes/ingress-gce`,
+`pkg/apis/serviceattachment/v1`, commit `545190dd06e0`), as read in
+December 2026. `terraform/check.sh` and `chart/check.sh` check what the
+module asks for and what the chart renders, and the kind's fields against
+that source.
 
 What publishing decides, and what it leaves alone:
 
@@ -611,9 +619,17 @@ What publishing decides, and what it leaves alone:
    Then upgrade again without the `--set`, which makes the attachments.
    The order matters because a load balancer's forwarding rule cannot be
    re-created once an attachment refers to it, and Google's documentation
-   describes clusters that re-create it to turn global access on (the
-   source read here changes it in place). A first install does both at
-   once.
+   describes clusters that re-create it to turn global access on. The
+   cluster this was run on changed the three rules in place, within 45 s
+   of the upgrade's start, and replaced no pod. A first install does both
+   at once.
+
+   A values file of your own that sets `networkPolicy.ingressFrom`
+   (`values/gke-private.yaml` shows one, for the pods of a namespace)
+   replaces Terraform's list: add the three NAT ranges to it before
+   either upgrade. Without them every published server times out for
+   consumers, and nothing on the producer's side shows it: clients inside
+   the network, the probes and `helm test` go on working.
 3. The cluster makes the attachments from the chart's objects, so their
    URIs are known only to the cluster, and only afterwards:
 
@@ -623,7 +639,9 @@ What publishing decides, and what it leaves alone:
    ```
 
    `helm` does not wait for them. An attachment reports errors until its
-   Service's load balancer exists, and is made once it does.
+   Service's load balancer exists, and is made once it does. On the
+   installed deployment the three were made one after the other, and all
+   had their URIs 70 s after the upgrade began.
 
 **What to hand a consumer**
 
@@ -631,7 +649,8 @@ The three URIs with the server each is for, the region, the three host
 names, `ca.crt`, and, as for any user, tokens and a place in the ACL.
 
 **What the consumer creates**, in its own project and network, for each of
-the three servers (Google's documented commands, not run here):
+the three servers (run as written, in a network with no route to the
+producer's):
 
 ```sh
 # An address in a subnet of the consumer's network, in the producer's region.
@@ -647,13 +666,20 @@ gcloud dns record-sets create git.DOMAIN. --zone=scm-git --type=A --ttl=300 --rr
 
 A zone for one host name answers for that name alone. Clients there then
 use `https://git.DOMAIN/...` as clients inside the deployment's network do,
-with `ca.crt` and a token. The endpoint shows as accepted on both sides
-once it is within the project's limit:
+with `ca.crt` and a token. An endpoint within the project's limit is
+accepted as it is created, and both sides see it at once:
 
 ```sh
-kubectl -n mononoke get serviceattachments.networking.gke.io mononoke-git-server \
-    -o jsonpath='{range .status.consumerForwardingRules[*]}{.status}{"\t"}{.forwardingRuleURL}{"\n"}{end}'
+# The consumer: ACCEPTED, or PENDING while it waits.
+gcloud compute forwarding-rules describe scm-git --region=REGION \
+    --format='value(pscConnectionStatus)'
+# The producer: every endpoint of an attachment, its project in its URL.
+gcloud compute service-attachments describe NAME --region=REGION --project=PROJECT \
+    --format='yaml(connectedEndpoints)'
 ```
+
+The cluster's object lists them as well
+(`status.consumerForwardingRules`), minutes late: do not go by it.
 
 **Accepting and removing consumers**
 
@@ -663,13 +689,20 @@ values, `helm upgrade`. The cluster updates the attachments in place.
 - A project added to the list: its endpoints that were waiting are
   accepted.
 - A limit raised or lowered applies to endpoints not yet accepted.
-  Lowering it ends no connection.
+  Lowering it ends no connection. An endpoint beyond the limit waits
+  (`PENDING` on both sides), and is accepted within a second when an
+  accepted endpoint of its project is deleted.
 - A project taken off the list: with `publish.reconcileConnections: true`,
-  the chart's default, its endpoints stop carrying traffic at once and
-  wait, as before they were accepted. With `false` they stay connected, and
-  the list decides about new endpoints only. Google documents the field
-  for GKE 1.36.0-gke.2459000 and later; on an older cluster it is not
-  applied. What is in force:
+  the chart's default, its endpoints stop carrying traffic and wait, as
+  before they were accepted. The cluster changes the attachments one
+  after the other: the three had changed 45, 55 and 65 s after the
+  `helm upgrade` began, and each endpoint stopped within seconds of its
+  attachment. Its clients are not refused: their connections go silent.
+  Health checks timed out, and a push in flight waited eight minutes for
+  an answer that never came, though the server had taken it. With `false`
+  the endpoints stay connected, and the list decides about new endpoints
+  only. Google documents the field for GKE 1.36.0-gke.2459000 and later;
+  on an older cluster it is not applied. What is in force:
 
   ```sh
   gcloud compute service-attachments list --project=PROJECT \
@@ -695,11 +728,24 @@ values, `helm upgrade`. The cluster updates the attachments in place.
   by one, and each pod counts for itself. `auth.failedLoginLimit: 0` turns
   the limit off for every client, published or not; there is no setting in
   between.
+
+  One client can therefore shut out everyone behind its endpoint. Thirty
+  requests with a wrong token, sent in five seconds, had the valid tokens
+  of two clients refused for the 55 s that were left of the minute; a
+  third client, inside the deployment's network, noticed nothing. A
+  client that tried a wrong token every two seconds had a quarter of the
+  others' requests refused for as long as it went on. `git` (2.56) waits
+  for the time the refusal names and then carries on; `sl` gives up
+  after 15 s with the server's message. A token made as in
+  [Add a user](#add-a-user) cannot be guessed at any rate of trying, so
+  unless you count on the limit for something else, turn it off for
+  published servers.
 - *`loadBalancerSourceRanges` and the network policy* admit each server's
   NAT subnet as a whole, beside the ranges they admitted before. A range no
   longer tells one consumer's clients from another's: which project may
   connect is the attachment's list. A consumer's own address ranges never
-  appear, and may overlap the deployment's.
+  appear, and may overlap the deployment's: a client whose address lay in
+  the deployment's node range was served like any other.
 - *Request logs* record the endpoint's NAT address as the client. Which
   endpoint and project an address belongs to:
 
