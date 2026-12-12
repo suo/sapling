@@ -432,9 +432,182 @@ run "internal_load_balancers" {
   }
 
   assert {
+    condition     = length(google_compute_subnetwork.psc_nat) == 0 && !can(output.helm_values.publish) && output.psc_nat_subnets == null && output.service_attachments_command == null
+    error_message = "Without consumer projects nothing is published: no NAT subnet, and nothing about publishing in the chart's values or the outputs."
+  }
+
+  assert {
     condition     = jsonencode(output.helm_values) == jsonencode(jsondecode(file("${path.module}/../../chart/mononoke/values/example-terraform-gke-private.json")))
     error_message = "The chart's example values must be what this module outputs: regenerate chart/mononoke/values/example-terraform-gke-private.json."
   }
+}
+
+# The servers published to networks that have no route to this one.
+run "published" {
+  command = apply
+
+  variables {
+    load_balancer = "internal"
+    psc_consumer_projects = {
+      "consumer-project-a" = 4
+      "consumer-project-b" = 2
+    }
+  }
+
+  override_resource {
+    target = google_compute_address.internal["mononoke"]
+    values = {
+      address = "10.10.0.10"
+    }
+  }
+
+  override_resource {
+    target = google_compute_address.internal["gitServer"]
+    values = {
+      address = "10.10.0.11"
+    }
+  }
+
+  override_resource {
+    target = google_compute_address.internal["lfsServer"]
+    values = {
+      address = "10.10.0.12"
+    }
+  }
+
+  assert {
+    condition = length(google_compute_subnetwork.psc_nat) == 3 && alltrue([
+      for subnet in google_compute_subnetwork.psc_nat :
+      subnet.purpose == "PRIVATE_SERVICE_CONNECT" && subnet.network == google_compute_network.this.id && subnet.region == "us-central1"
+    ])
+    error_message = "One NAT subnet per server, of the purpose service attachments take, in the servers' network and region."
+  }
+
+  assert {
+    condition     = { for key, subnet in google_compute_subnetwork.psc_nat : key => subnet.ip_cidr_range } == { mononoke = "10.14.0.0/24", gitServer = "10.14.1.0/24", lfsServer = "10.14.2.0/24" }
+    error_message = "The NAT subnets are the first three quarters of psc_nat_cidr."
+  }
+
+  assert {
+    condition     = length(distinct([for subnet in google_compute_subnetwork.psc_nat : subnet.name])) == 3 && output.psc_nat_subnets.gitServer == { name = "mononoke-psc-git-server", cidr = "10.14.1.0/24" }
+    error_message = "Each server has a NAT subnet of its own: a NAT subnet serves one service attachment."
+  }
+
+  assert {
+    condition     = output.helm_values.publish.enabled && output.helm_values.publish.consumers == [{ project = "consumer-project-a", connectionLimit = 4 }, { project = "consumer-project-b", connectionLimit = 2 }]
+    error_message = "The chart is given the projects that may connect, each with its limit."
+  }
+
+  assert {
+    condition     = output.helm_values.publish.natSubnets == { mononoke = ["mononoke-psc-mononoke"], gitServer = ["mononoke-psc-git-server"], lfsServer = ["mononoke-psc-lfs-server"] }
+    error_message = "The chart is given each server's NAT subnet by name."
+  }
+
+  assert {
+    condition = alltrue([
+      for name, service in output.helm_values.services :
+      service.service.annotations == { "networking.gke.io/load-balancer-type" = "Internal", "networking.gke.io/internal-load-balancer-allow-global-access" = "true" } && service.service.type == "LoadBalancer" && service.service.externalTrafficPolicy == "Local"
+    ])
+    error_message = "A published load balancer is internal, and open to all regions, as consumers' endpoints may be."
+  }
+
+  assert {
+    condition = alltrue([
+      for name, service in output.helm_values.services :
+      service.service.loadBalancerSourceRanges == tolist(["10.10.0.0/20", "10.12.0.0/16", google_compute_subnetwork.psc_nat[name].ip_cidr_range])
+    ])
+    error_message = "Each load balancer admits the node and pod ranges and its own NAT subnet, which connections through its attachment arrive from."
+  }
+
+  assert {
+    condition     = output.helm_values.networkPolicy.ingressFrom == [for cidr in ["10.10.0.0/20", "10.12.0.0/16", "10.14.0.0/24", "10.14.1.0/24", "10.14.2.0/24"] : { ipBlock = { cidr = cidr } }]
+    error_message = "The chart's network policy admits the NAT subnets beside the node and pod ranges, and nothing else."
+  }
+
+  assert {
+    condition     = output.helm_values.internalOnly.enabled && !output.helm_values.ingress.enabled && output.helm_values.tls.mode == "server"
+    error_message = "Publishing changes nothing else of the private mode."
+  }
+
+  assert {
+    condition     = length(google_compute_global_address.ingress) == 0 && length(google_compute_address.service) == 0 && alltrue([for address in google_compute_address.internal : address.address_type == "INTERNAL"])
+    error_message = "Publishing creates no external address."
+  }
+
+  assert {
+    condition     = strcontains(output.service_attachments_command, "kubectl -n mononoke get serviceattachments.networking.gke.io") && strcontains(output.service_attachments_command, ".status.serviceAttachmentURL")
+    error_message = "The attachments are made by the cluster: the output is the command that reads their URIs from it."
+  }
+
+  assert {
+    condition     = jsonencode(output.helm_values) == jsonencode(jsondecode(file("${path.module}/../../chart/mononoke/values/example-terraform-gke-private-published.json")))
+    error_message = "The chart's example values must be what this module outputs: regenerate chart/mononoke/values/example-terraform-gke-private-published.json."
+  }
+}
+
+# Publishing with clients in other subnets as well, and another NAT range.
+run "published_other_ranges" {
+  command = apply
+
+  variables {
+    load_balancer         = "internal"
+    internal_client_cidrs = ["10.50.0.0/16"]
+    psc_nat_cidr          = "192.168.8.0/26"
+    psc_consumer_projects = { "123456789012" = 12 }
+  }
+
+  assert {
+    condition     = output.helm_values.services.lfsServer.service.loadBalancerSourceRanges == tolist(["10.10.0.0/20", "10.12.0.0/16", "10.50.0.0/16", "192.168.8.32/28"]) && output.helm_values.publish.consumers == [{ project = "123456789012", connectionLimit = 12 }]
+    error_message = "The NAT subnets follow psc_nat_cidr, and a project may be named by number."
+  }
+}
+
+# A service attachment publishes an internal load balancer and no other.
+run "publishing_needs_internal_load_balancers" {
+  command = plan
+
+  variables {
+    load_balancer         = "network"
+    psc_consumer_projects = { "consumer-project-a" = 4 }
+  }
+
+  expect_failures = [var.psc_consumer_projects]
+}
+
+run "publishing_needs_a_limit" {
+  command = plan
+
+  variables {
+    load_balancer         = "internal"
+    psc_consumer_projects = { "consumer-project-a" = 0 }
+  }
+
+  expect_failures = [var.psc_consumer_projects]
+}
+
+# Every endpoint takes an address of its server's NAT subnet.
+run "publishing_needs_room_for_its_limits" {
+  command = plan
+
+  variables {
+    load_balancer         = "internal"
+    psc_nat_cidr          = "192.168.8.0/26"
+    psc_consumer_projects = { "consumer-project-a" = 8, "consumer-project-b" = 5 }
+  }
+
+  expect_failures = [google_compute_subnetwork.psc_nat]
+}
+
+run "nat_range_too_small_to_split" {
+  command = plan
+
+  variables {
+    load_balancer         = "internal"
+    psc_nat_cidr          = "192.168.8.0/28"
+    psc_consumer_projects = { "consumer-project-a" = 1 }
+  }
+
+  expect_failures = [var.psc_nat_cidr]
 }
 
 # Clients in other subnets, or in networks connected to this one.

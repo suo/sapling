@@ -367,6 +367,38 @@ variable "internal_client_cidrs" {
   }
 }
 
+variable "psc_consumer_projects" {
+  description = "With load_balancer internal: publish the servers to networks that have no route to this one, through a Private Service Connect service attachment per server. Each key is a project that may connect, by ID or number; its value is the most endpoints that project may have connected to one server. Empty publishes nothing. The cluster makes the attachments from the chart's objects; this module makes their NAT subnets, admits those subnets' ranges to the servers, and passes the projects on to the chart."
+  type        = map(number)
+  default     = {}
+
+  validation {
+    condition     = length(var.psc_consumer_projects) == 0 || var.load_balancer == "internal"
+    error_message = "Publishing through Private Service Connect needs load_balancer internal: a service attachment publishes an internal load balancer."
+  }
+
+  validation {
+    condition     = alltrue([for project in keys(var.psc_consumer_projects) : can(regex("^[a-z0-9][a-z0-9.:-]*[a-z0-9]$", project))])
+    error_message = "Each key must be a project ID or a project number."
+  }
+
+  validation {
+    condition     = alltrue([for limit in values(var.psc_consumer_projects) : limit >= 1 && floor(limit) == limit])
+    error_message = "Each limit must be a whole number of endpoints, 1 or more."
+  }
+}
+
+variable "psc_nat_cidr" {
+  description = "With psc_consumer_projects: the range that connections through the service attachments arrive from, in place of the clients' own addresses. It is split into four equal parts: a NAT subnet for each server's attachment, as a NAT subnet serves one attachment, and one part to spare. Each connected endpoint takes one address of its server's subnet, which has four fewer than its size. It must not overlap any other range of the network, the range reserved for the database's peering included."
+  type        = string
+  default     = "10.14.0.0/22"
+
+  validation {
+    condition     = can(cidrhost(var.psc_nat_cidr, 0)) && can(tonumber(split("/", var.psc_nat_cidr)[1]) <= 27 ? true : tobool("too small"))
+    error_message = "psc_nat_cidr must be an IPv4 range of /27 or larger, such as 10.14.0.0/22: each of its four parts is a subnet."
+  }
+}
+
 variable "enable_apis" {
   description = "Enable the Google Cloud APIs the module uses. The Service Usage and Cloud Resource Manager APIs must be on before the first apply either way."
   type        = bool

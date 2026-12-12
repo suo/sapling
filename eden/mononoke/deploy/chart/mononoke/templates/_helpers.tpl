@@ -460,6 +460,50 @@ the cache and 512Mi for the program itself.
 {{- end }}
 {{- end }}
 
+{{- /* Servers published to networks that have no route to this one. */}}
+{{- if .Values.publish.enabled }}
+{{- if not .Values.internalOnly.enabled }}
+{{- fail "publish needs internalOnly: a service attachment publishes a server's internal load balancer" }}
+{{- end }}
+{{- if ne .Values.publish.connectionPreference "ACCEPT_MANUAL" }}
+{{- fail (printf "publish.connectionPreference is %s: it must be ACCEPT_MANUAL, with which a consumer connects only if publish.consumers names its project" .Values.publish.connectionPreference) }}
+{{- end }}
+{{- if not .Values.publish.consumers }}
+{{- fail "publish.consumers is empty: name the projects that may connect, or set publish.enabled to false" }}
+{{- end }}
+{{- $projects := dict }}
+{{- range $consumer := .Values.publish.consumers }}
+{{- if hasKey $projects $consumer.project }}
+{{- fail (printf "publish.consumers names %s twice: a project has one limit" $consumer.project) }}
+{{- end }}
+{{- $_ := set $projects $consumer.project true }}
+{{- end }}
+{{- $subnets := dict }}
+{{- range $name, $kind := include "mononoke.serverKinds" . | fromYaml }}
+{{- $svc := index $.Values.services $name }}
+{{- if $svc.enabled }}
+{{- if ne $svc.service.type "LoadBalancer" }}
+{{- fail (printf "services.%s.service: publish needs a Service of type LoadBalancer, not %s: a service attachment publishes its internal load balancer" $name $svc.service.type) }}
+{{- end }}
+{{- range $annotation, $value := $.Values.publish.serviceAnnotations }}
+{{- if ne (toString (index (default dict $svc.service.annotations) $annotation)) (toString $value) }}
+{{- fail (printf "services.%s.service: publish needs the annotation %s: %s on the Service" $name $annotation $value) }}
+{{- end }}
+{{- end }}
+{{- $own := index $.Values.publish.natSubnets $name }}
+{{- if not $own }}
+{{- fail (printf "publish.natSubnets.%s is empty: name the subnet that connections through this server's attachment arrive from" $name) }}
+{{- end }}
+{{- range $subnet := $own }}
+{{- if hasKey $subnets $subnet }}
+{{- fail (printf "publish.natSubnets: %s is named for %s and for %s: a NAT subnet serves one service attachment" $subnet (get $subnets $subnet) $name) }}
+{{- end }}
+{{- $_ := set $subnets $subnet $name }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{- /* The database and its migration. */}}
 {{- if and .Values.development.mysql.enabled (eq .Values.migrations.mode "hook") }}
 {{- fail "development.mysql is created with the release, after a pre-install hook would need it: use migrations.mode initContainer" }}

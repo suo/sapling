@@ -437,6 +437,39 @@ internalOnly:
   enabled: false
   serviceAnnotations: {}
 
+# With internalOnly: publish each server to networks that have no route to
+# this one, through a service attachment on its internal load balancer. A
+# network connects by an endpoint of its own, and only a project named in
+# consumers may connect one. Publishing decides which networks reach the
+# servers' addresses, and nothing else: logins and ACLs are what they were.
+# The objects are a cloud's own (values/gke.yaml has GKE's). When enabled,
+# the chart refuses to render
+#   * without internalOnly, or a server whose Service is not a LoadBalancer
+#     with the annotations of internalOnly and of serviceAnnotations here;
+#   * a connectionPreference other than ACCEPT_MANUAL: a consumer connects
+#     because its project is named, and for no other reason;
+#   * an empty list of consumers;
+#   * a server without a NAT subnet, or one that another server names.
+publish:
+  enabled: false
+  # Annotations every published Service must have (values/gke-private.yaml).
+  serviceAnnotations: {}
+  connectionPreference: ACCEPT_MANUAL
+  # The projects that may connect, each with the most endpoints it may have
+  # connected to one server: [{project: ID or number, connectionLimit: N}].
+  consumers: []
+  # Hold connected endpoints to the list, not only new ones: taking a
+  # project off it ends that project's connections. With false they stay,
+  # and the list decides about new endpoints only. Null leaves the field
+  # out, for a cluster whose kind does not have it.
+  reconcileConnections: true
+  # For each server, the subnet that connections through its attachment
+  # arrive from, by name. A subnet serves one attachment.
+  natSubnets:
+    mononoke: []
+    gitServer: []
+    lfsServer: []
+
 # Fail an install or upgrade at once, with the name, when a Secret the chart
 # mounts does not exist, instead of leaving a pod or the migration waiting
 # for it. Needs the right to read Secrets; has no effect on `helm template`.

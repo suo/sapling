@@ -37,6 +37,14 @@ enable_nat           = false
 # Other subnets, and networks connected to this one, whose clients may
 # reach the servers. The node and pod ranges always may.
 internal_client_cidrs = []
+# Networks that have no route to this one are served through Private
+# Service Connect instead: name the projects that may connect, each with
+# the most endpoints it may have connected to one server (the README's
+# private mode section has the rest).
+# psc_consumer_projects = {
+#   "consumer-project-a" = 4
+#   "consumer-project-b" = 4
+# }
 
 cluster_zone      = "us-central1-a"
 node_machine_type = "e2-standard-2"

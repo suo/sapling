@@ -1,0 +1,139 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "ServiceAttachment of networking.gke.io/v1, the kind GKE makes a Private Service Connect service attachment from. Written from pkg/apis/serviceattachment/v1/types.go of kubernetes/ingress-gce at commit 545190dd06e0ed694529cb5ac9478ab5c7ab56e8, for chart/check.sh: the fields and their types, and nothing that is not there.",
+  "type": "object",
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "const": "networking.gke.io/v1"
+    },
+    "kind": {
+      "const": "ServiceAttachment"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "spec": {
+      "type": "object",
+      "required": [
+        "connectionPreference",
+        "natSubnets",
+        "resourceRef"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "connectionPreference": {
+          "type": "string"
+        },
+        "natSubnets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "resourceRef": {
+          "type": "object",
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "apiGroup": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          }
+        },
+        "proxyProtocol": {
+          "type": "boolean"
+        },
+        "reconcileConnections": {
+          "type": "boolean"
+        },
+        "consumerAllowList": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "project"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "connectionLimit": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "project": {
+                "type": "string"
+              },
+              "forceSendFields": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "nullFields": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "consumerRejectList": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "status": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "serviceAttachmentURL": {
+          "type": "string"
+        },
+        "forwardingRuleURL": {
+          "type": "string"
+        },
+        "consumerForwardingRules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "forwardingRuleURL": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "lastModifiedTimestamp": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}

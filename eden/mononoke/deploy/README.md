@@ -17,7 +17,7 @@ run, and how far it reaches, is under [What is checked](#what-is-checked).
 | `knobs/` | The production JustKnobs file, the checker that proves it complete, and why each value was chosen (`KNOBS.md`). |
 | `config/` | `render_config.py`: renders and validates the config bundle the servers load. |
 | `image/` | The Containerfile for the server and tools images, and the tools that go into them. |
-| `chart/mononoke/` | The Helm chart; `values/local.yaml`, `gke.yaml`, `gke-private.yaml`, `eks.yaml`, `small.yaml`. |
+| `chart/mononoke/` | The Helm chart; `values/local.yaml`, `gke.yaml`, `gke-private.yaml`, `eks.yaml`, `small.yaml`. `chart/schemas/` has the schema of a kind `chart/check.sh` validates. |
 | `terraform/gcp`, `terraform/aws` | The cluster, database, bucket, identities, DNS and certificate. |
 | `clients/` | What a user configures: `git`, `git-lfs` and `sl`. |
 | `local/` | Running it on one machine: the real servers from a rendered bundle (`smoke.sh`), and the chart's manifests under podman or kind. Also `kube-tunnel.py`, to reach a private deployment from outside its network. |
@@ -543,11 +543,242 @@ that admits every address.
   Networks outside this one do not see the private zone: forward the
   domain to Cloud DNS from their resolvers, or create the three records
   there from `dns_records`.
+- From a network with no route to this one, through Private Service
+  Connect: [Publish to networks with no route to this one](#publish-to-networks-with-no-route-to-this-one).
 - From the cluster's region. For clients in other regions of the network,
   add the annotation named in `values/gke-private.yaml`.
 - Pods of the same cluster are admitted by a selector, not by an address
   range: `values/gke-private.yaml` shows how to let a namespace in.
 - Each client is told about the CA, as above, and logs in with its token.
+
+### Publish to networks with no route to this one
+
+A network that is not connected to the deployment's reaches the servers
+through Private Service Connect. The deployment publishes each server's
+load balancer as a service attachment; the other network, the consumer,
+creates an endpoint for it: an address of its own that leads to that
+attachment and nowhere else. There are three attachments, one for each
+server, and a consumer needs an endpoint for each.
+
+This has been done once, on a deployment already installed in the private
+mode (GKE 1.36): the producer's steps as written here, and the consumer's
+from a second network with no route to the deployment's, one of whose
+subnets overlapped the deployment's node range. `git`, `git-lfs` and `sl`
+were used through the endpoints from the producer's region and from
+another one. The timings and client behaviour below are from that run.
+It did not show: a consumer in another project, clients that reach an
+endpoint over VPN or Interconnect, unpublishing, or a cluster without
+`reconcileConnections`. Those, and the limits quoted, are from Google's
+documentation and from the kind's public source (`kubernetes/ingress-gce`,
+`pkg/apis/serviceattachment/v1`, commit `545190dd06e0`), as read in
+December 2026. `terraform/check.sh` and `chart/check.sh` check what the
+module asks for and what the chart renders, and the kind's fields against
+that source.
+
+What publishing decides, and what it leaves alone:
+
+- Which networks can open a connection to the servers: those of the
+  projects named in `psc_consumer_projects`, through endpoints they create,
+  as many per server as the project's limit. The attachments accept a
+  consumer because its project is on the list (`ACCEPT_MANUAL`), and for no
+  other reason.
+- Nothing about who gets in. A client in a consumer's network logs in with
+  a token like any other client, and the ACLs apply to it. It uses the same
+  URLs, and the servers present the same certificate for the same names.
+
+**The producer's steps**
+
+1. In the Terraform variables, name the consumers:
+
+   ```hcl
+   psc_consumer_projects = {
+     "consumer-project-a" = 4
+     "consumer-project-b" = 4
+   }
+   ```
+
+   `terraform apply` creates three subnets and changes nothing else: a NAT
+   subnet for each server's attachment, the first three quarters of
+   `psc_nat_cidr` (`10.14.0.0/22` unless set). The range must be free in
+   the network. The range reserved for the database's peering was chosen
+   by Google when the network was made: look it up before the apply
+   (`gcloud compute addresses list --global --filter=purpose=VPC_PEERING`).
+   Then export the values again:
+   `terraform output -json helm_values > tf.values.json`.
+2. On a deployment that is already installed, upgrade twice. First with
+   `--set publish.enabled=false` after the values files: the load balancers
+   become reachable from every region of the network (global access), which
+   endpoints that are open to every region of theirs need, and admit the
+   NAT subnets. Check that it took:
+
+   ```sh
+   gcloud compute forwarding-rules list --project=PROJECT \
+       --filter='loadBalancingScheme=INTERNAL' --format='table(name,IPAddress,allowGlobalAccess)'
+   ```
+
+   Then upgrade again without the `--set`, which makes the attachments.
+   The order matters because a load balancer's forwarding rule cannot be
+   re-created once an attachment refers to it, and Google's documentation
+   describes clusters that re-create it to turn global access on. The
+   cluster this was run on changed the three rules in place, within 45 s
+   of the upgrade's start, and replaced no pod. A first install does both
+   at once.
+
+   A values file of your own that sets `networkPolicy.ingressFrom`
+   (`values/gke-private.yaml` shows one, for the pods of a namespace)
+   replaces Terraform's list: add the three NAT ranges to it before
+   either upgrade. Without them every published server times out for
+   consumers, and nothing on the producer's side shows it: clients inside
+   the network, the probes and `helm test` go on working.
+3. The cluster makes the attachments from the chart's objects, so their
+   URIs are known only to the cluster, and only afterwards:
+
+   ```sh
+   $(terraform output -raw service_attachments_command)
+   kubectl -n mononoke describe serviceattachments.networking.gke.io    # events, while they are made
+   ```
+
+   `helm` does not wait for them. An attachment reports errors until its
+   Service's load balancer exists, and is made once it does. On the
+   installed deployment the three were made one after the other, and all
+   had their URIs 70 s after the upgrade began.
+
+**What to hand a consumer**
+
+The three URIs with the server each is for, the region, the three host
+names, `ca.crt`, and, as for any user, tokens and a place in the ACL.
+
+**What the consumer creates**, in its own project and network, for each of
+the three servers (run as written, in a network with no route to the
+producer's):
+
+```sh
+# An address in a subnet of the consumer's network, in the producer's region.
+gcloud compute addresses create scm-git --region=REGION --subnet=SUBNET
+# The endpoint. --allow-psc-global-access opens it to clients in other regions.
+gcloud compute forwarding-rules create scm-git --region=REGION --network=NETWORK \
+    --address=scm-git --target-service-attachment=URI --allow-psc-global-access
+# The server's name, for that network only, at the endpoint's address.
+gcloud dns managed-zones create scm-git --visibility=private --networks=NETWORK \
+    --dns-name=git.DOMAIN. --description='git.DOMAIN at its endpoint'
+gcloud dns record-sets create git.DOMAIN. --zone=scm-git --type=A --ttl=300 --rrdatas=ADDRESS
+```
+
+A zone for one host name answers for that name alone. Clients there then
+use `https://git.DOMAIN/...` as clients inside the deployment's network do,
+with `ca.crt` and a token. An endpoint within the project's limit is
+accepted as it is created, and both sides see it at once:
+
+```sh
+# The consumer: ACCEPTED, or PENDING while it waits.
+gcloud compute forwarding-rules describe scm-git --region=REGION \
+    --format='value(pscConnectionStatus)'
+# The producer: every endpoint of an attachment, its project in its URL.
+gcloud compute service-attachments describe NAME --region=REGION --project=PROJECT \
+    --format='yaml(connectedEndpoints)'
+```
+
+The cluster's object lists them as well
+(`status.consumerForwardingRules`), minutes late: do not go by it.
+
+**Accepting and removing consumers**
+
+Change `psc_consumer_projects`, apply (only outputs change), export the
+values, `helm upgrade`. The cluster updates the attachments in place.
+
+- A project added to the list: its endpoints that were waiting are
+  accepted.
+- A limit raised or lowered applies to endpoints not yet accepted.
+  Lowering it ends no connection. An endpoint beyond the limit waits
+  (`PENDING` on both sides), and is accepted within a second when an
+  accepted endpoint of its project is deleted.
+- A project taken off the list: with `publish.reconcileConnections: true`,
+  the chart's default, its endpoints stop carrying traffic and wait, as
+  before they were accepted. The cluster changes the attachments one
+  after the other: the three had changed 45, 55 and 65 s after the
+  `helm upgrade` began, and each endpoint stopped within seconds of its
+  attachment. Its clients are not refused: their connections go silent.
+  Health checks timed out, and a push in flight waited eight minutes for
+  an answer that never came, though the server had taken it. With `false`
+  the endpoints stay connected, and the list decides about new endpoints
+  only. Google documents the field for GKE 1.36.0-gke.2459000 and later;
+  on an older cluster it is not applied. What is in force:
+
+  ```sh
+  gcloud compute service-attachments list --project=PROJECT \
+      --format='table(name,connectionPreference,reconcileConnections)'
+  ```
+
+- An empty list unpublishes. The attachments are deleted, and every
+  endpoint that was connected to them is closed for good.
+
+**What follows from the design**
+
+- *The servers see the NAT subnet, not the client.* Connections through an
+  attachment arrive from an address of its NAT subnet: one address for each
+  endpoint, whatever the number of clients behind it. The servers do not
+  read the PROXY protocol, which could carry the client's address, and the
+  attachments leave it off.
+- *The limit on failed logins* (`auth.failedLoginLimit`) counts by that
+  address, so for all clients of one endpoint together. After 20 failed
+  logins from them within a minute, a server pod answers every request
+  that carries credentials from that endpoint with 429 until the minute
+  that began with the first failure is over, requests with valid tokens
+  included. Clients inside the deployment's network are still counted one
+  by one, and each pod counts for itself. `auth.failedLoginLimit: 0` turns
+  the limit off for every client, published or not; there is no setting in
+  between.
+
+  One client can therefore shut out everyone behind its endpoint. Thirty
+  requests with a wrong token, sent in five seconds, had the valid tokens
+  of two clients refused for the 55 s that were left of the minute; a
+  third client, inside the deployment's network, noticed nothing. A
+  client that tried a wrong token every two seconds had a quarter of the
+  others' requests refused for as long as it went on. `git` (2.56) waits
+  for the time the refusal names and then carries on; `sl` gives up
+  after 15 s with the server's message. A token made as in
+  [Add a user](#add-a-user) cannot be guessed at any rate of trying, so
+  unless you count on the limit for something else, turn it off for
+  published servers.
+- *`loadBalancerSourceRanges` and the network policy* admit each server's
+  NAT subnet as a whole, beside the ranges they admitted before. A range no
+  longer tells one consumer's clients from another's: which project may
+  connect is the attachment's list. A consumer's own address ranges never
+  appear, and may overlap the deployment's: a client whose address lay in
+  the deployment's node range was served like any other.
+- *Request logs* record the endpoint's NAT address as the client. Which
+  endpoint and project an address belongs to:
+
+  ```sh
+  gcloud compute service-attachments describe NAME --region=REGION --show-nat-ips
+  ```
+
+  No log tells one client of an endpoint from another by address; the
+  identity a token logs in as does.
+- *The connection limit is per project and per server*, and counts
+  endpoints, not clients or their connections. An endpoint beyond it waits
+  and carries nothing. Requests are not limited there.
+- *Room in a NAT subnet.* Each accepted endpoint takes one address of its
+  server's subnet: 252 with the default range. Terraform refuses limits
+  that add up to more. A consumer that propagates its connections to
+  further networks takes an address for each of those as well, up to 250
+  per project unless the attachment says otherwise, which the chart's kind
+  cannot.
+- *Idle connections.* The NAT drops a TCP connection that carries nothing
+  for 20 minutes. Whether a long push or clone ever has such a pause has
+  not been tried.
+- *While published, a Service's address and port stay as they are.* The
+  cluster would have to re-create the forwarding rule, which the
+  attachment holds. Unpublish first.
+- *Deleting an attachment is final for its consumers.* `helm uninstall`, a
+  rebuilt cluster and an empty consumer list all delete attachments. The
+  endpoints that were connected stay closed, and a new attachment has a
+  new URI: each consumer deletes its endpoints and creates them again.
+  During an uninstall the Services report that their forwarding rule is
+  in use until the attachments are gone; the source read here removes
+  deleted attachments every two minutes.
+- *Unpublish in the cluster first, then in Terraform.* A NAT subnet cannot
+  be deleted while an attachment uses it.
 
 ### Test from outside the network
 

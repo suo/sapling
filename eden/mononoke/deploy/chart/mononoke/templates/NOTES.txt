@@ -21,6 +21,14 @@ internalOnly is on: the servers are reached from inside the network only, at the
 addresses of their Services (kubectl -n {{ .Release.Namespace }} get svc). From anywhere else,
 use kubectl port-forward.
 {{- end }}
+{{- if .Values.publish.enabled }}
+
+publish is on: the cluster makes a service attachment for each server, for the projects
+named in publish.consumers. Each has a URI once it is made, which a consumer connects to:
+
+  kubectl -n {{ .Release.Namespace }} get serviceattachments.networking.gke.io \
+      -o custom-columns=NAME:.metadata.name,URI:.status.serviceAttachmentURL
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 
 The network policies do nothing on a cluster that does not enforce NetworkPolicy.
